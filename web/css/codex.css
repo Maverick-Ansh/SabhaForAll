@@ -1,8 +1,8 @@
 /* Sabha Code Codex: 2-agent hierarchical code explorer (LOC triangles + dynamic nested brackets + multi-blocks) */
 
 @media (max-width: 760px) {
-  .tabbar { grid-template-columns: repeat(7, minmax(0, 1fr)) !important; }
-  .tab span { font-size: 9.5px; }
+  .tabbar { grid-template-columns: repeat(8, minmax(0, 1fr)) !important; }
+  .tab span { font-size: 9px; }
 }
 
 .cx-view {

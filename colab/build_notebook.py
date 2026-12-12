@@ -20,7 +20,7 @@ Your own **Dual-9B AI Council, Code Codex, Research & Paper Study Studio** runni
 - **Watch (default tab):** live lotus orbit of your agents, full transcript, and session timeline.
 - **Code Codex:** open any GitHub repo, `.ipynb`, PDF, or source file for line-by-line explanations, code-proven architecture maps, and Ask the Map.
 - **Council (Study):** read any arXiv paper with 4 interactive guides (*Atlas*, *Vernier*, *Lantern*, *Horizon*), KaTeX math, and exact highlights.
-- **Talk, Research, Desk & Nirmana:** multi-agent Talk with instant voice, continuous multi-wave research, verified file analysis, visual `MakeYourWorkFlow` plays, and `Fan Favourites`.
+- **Talk, Research, Desk, Nirmana & Ira:** multi-agent Talk with instant voice, continuous multi-wave research, verified file analysis, visual `MakeYourWorkFlow` plays & `Fan Favourites`, plus **Ira** — your personal executive agent with 5 animated Pixar-3D companions, free neural voice lip-sync, voice brain-dump scheduling, and Anthropic-style self-refining memory.
 
 ### How to run (even from your phone):
 1. Right panel → **Session options**: Accelerator **GPU T4 x2**, Internet **ON**.

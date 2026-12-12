@@ -93,5 +93,6 @@ if [ "$WORKER" != 1 ]; then
   # million-row sheet in seconds (Arrow); duckdb, polars, pypdf, huggingface_hub ship with the Kaggle and Colab images
   python3 -c "import fastexcel" 2>/dev/null || pip install -q fastexcel xlsxwriter >/dev/null 2>&1 || say "fastexcel install failed (openpyxl fallback)"
   python3 -c "import duckdb, polars, pypdf, huggingface_hub" 2>/dev/null || pip install -q duckdb polars pypdf huggingface_hub >/dev/null 2>&1
+  python3 -c "import edge_tts" 2>/dev/null || pip install -q edge-tts >/dev/null 2>&1 || say "edge-tts install skipped (browser voice fallback)"
 fi
 echo SETUP_OK

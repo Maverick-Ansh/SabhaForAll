@@ -38,6 +38,7 @@ your laptop / phone                     Colab or Kaggle box
    - **Talk:** chat with one or multiple agents (or run any Nirmana play directly in chat) with instant browser/box voice, inline `+ Agent` creation, and full box memory search. Flip the composer to Mission for long work.
    - **Council (Study):** give it an arXiv id or PDF; four interactive guides (*Atlas*, *Vernier*, *Lantern*, *Horizon*) walk you through the paper with KaTeX math and exact character highlights.
    - **Nirmana:** the workshop. Load any Hugging Face model (pack multiple small models or swap in a 27B across both GPUs), save reusable **Model Combinations**, wire visual multi-agent loops in **MakeYourWorkFlow**, or recruit curated plays & agents from **Fan Favourites**.
+   - **Ira (Personal Agent):** speak a whole brain-dump of tasks and Ira splits, schedules, and dispatches them across Code, Study, Research, Calendar (`.ics`), and autonomous Web Scout errands — powered by 5 selectable Pixar-3D living companions (*Ira, Aria, Diya, Chloe, Sora*), 9 free neural voices with millisecond `WordBoundary` lip-sync, Anthropic-style `/memories` + Dreaming consolidation, and $0 `ntfy` Urgent Phone Ring.
 
 Measured on a fresh Kaggle 2x T4 session: the link in ~1 min, agent tools and vLLM installed in ~4 min, single shared weight download for **Dual Qwen3.5-9B (4-bit)** (one per T4), then warm-up (~12–15 min total).
 

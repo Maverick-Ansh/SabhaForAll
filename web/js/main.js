@@ -12,6 +12,7 @@ import { createResearch, researchAvailable } from './research.js';
 import { createNirmana } from './nirmana.js';
 import { createDesk } from './desk.js';
 import { createCodex } from './codex.js';
+import { createIra } from './ira.js';
 import { createArchive } from './archive.js';
 import { createBoot } from './boot.js';
 import { openDrawer } from './drawer.js';
@@ -42,7 +43,7 @@ let helloHead = 0, helloSeen = false, pongSeen = false, conn = null, gateEl = nu
 initToken();
 
 // ---------- views ----------
-const views = { codex: createCodex(), research: createResearch(), desk: createDesk(), watch: createWatch(), talk: createTalk(), council: createStudy(), nirmana: createNirmana() };
+const views = { codex: createCodex(), research: createResearch(), desk: createDesk(), watch: createWatch(), talk: createTalk(), council: createStudy(), nirmana: createNirmana(), ira: createIra() };
 let topbar = null;
 const archive = createArchive({ onCount: (n) => topbar && topbar.setArchiveCount(n) });
 topbar = createTopbar({
@@ -87,7 +88,7 @@ function setMode(next) {
   inEl.classList.remove('entering'); void inEl.offsetWidth; inEl.classList.add('entering');
   views[mode].setActive(true);
 }
-const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana)\b/); return m ? m[1] : null; };
+const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana|ira)\b/); return m ? m[1] : null; };
 addEventListener('hashchange', () => { const m = modeFromHash(); if (m) setMode(m); });
 
 nav.go = setMode;
@@ -110,7 +111,7 @@ addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
   if (typing(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (document.querySelector('.modal, .drawer, .slideover, .r-sheet')) return;
-  const i = ['1', '2', '3', '4', '5', '6', '7'].indexOf(e.key);
+  const i = ['1', '2', '3', '4', '5', '6', '7', '8'].indexOf(e.key);
   if (i >= 0) { e.preventDefault(); setMode(MODES[i]); }
 });
 
@@ -187,7 +188,7 @@ async function boot() {
   initToken();
   setUnauthorizedHandler(showGate);
   initNotify();
-  const initial = modeFromHash();
+  const initial = modeFromHash() || (new URLSearchParams(location.search).get('voice') === '1' ? 'ira' : null);
   setMode(initial || 'watch');
   try {
     const snap = await get('/api/state');

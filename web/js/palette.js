@@ -42,6 +42,7 @@ export function openPalette() {
       { label: 'Go to Talk', hint: '5', ic: 'chat', kw: 'talk chat mode', run: () => nav.go('talk') },
       { label: 'Go to Council / Study', hint: '6', ic: 'crew', kw: 'council study paper guide mode', run: () => nav.go('council') },
       { label: 'Go to Nirmana', hint: '7', ic: 'loom', kw: 'nirmana models workflows favourites gpu mode', run: () => nav.go('nirmana') },
+      { label: 'Go to Ira (Personal Agent)', hint: '8', ic: 'mic', kw: 'ira personal agent voice schedule memory calendar phone mode', run: () => nav.go('ira') },
       { label: 'Browse all your work', hint: 'sidebar', ic: 'layers', kw: 'archive history past work sidebar browse', run: () => nav.openArchive && nav.openArchive() },
       { label: 'New mission…', hint: 'composer', ic: 'plus', kw: 'new mission dispatch compose', run: () => openComposerModal() },
       { label: 'Open crew', hint: 'agents', ic: 'crew', kw: 'crew agents persona', run: () => nav.openCrew('crew') },
