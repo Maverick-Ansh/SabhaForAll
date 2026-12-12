@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO = "https://github.com/Maverick-Ansh/sabha.git"
+REPO = "https://github.com/Maverick-Ansh/SabhaForAll.git"
 
 INTRO = {
     "kaggle": """

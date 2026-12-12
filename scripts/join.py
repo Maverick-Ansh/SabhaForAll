@@ -2,12 +2,12 @@
 
 Solo hub (1 cell):
     import os, urllib.request
-    exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/sabha/main/scripts/join.py").read())
+    exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py").read())
 
 Team GPU worker (3 lines, scoped join token — never shares the hub's master token):
     import os, urllib.request
     os.environ.update(SABHA_MODE="worker", SABHA_JOIN="https://....trycloudflare.com/#join=sjw_...")
-    exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/sabha/main/scripts/join.py").read())
+    exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py").read())
 
 Headless coordinator (no local GPU needed — run on a laptop or tiny VPS, pool Kaggle boxes):
     os.environ["SABHA_MODE"] = "coordinator"
@@ -17,7 +17,7 @@ import os
 import subprocess
 import sys
 
-REPO = os.environ.get("SABHA_REPO") or "https://github.com/Maverick-Ansh/sabha.git"
+REPO = os.environ.get("SABHA_REPO") or "https://github.com/Maverick-Ansh/SabhaForAll.git"
 BRANCH = os.environ.get("SABHA_BRANCH") or "main"
 BASE = os.environ.get("SABHA_BASE") or next(
     (d for d in ("/kaggle/working", "/content") if os.path.isdir(d)),

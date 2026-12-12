@@ -20,7 +20,7 @@ your laptop / phone                     Colab or Kaggle box
 
 ## Use it on your own Kaggle (3 steps, nothing to install)
 
-[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/sabha/blob/main/kaggle/sabha_kaggle.ipynb)
+[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb)
 
 1. Click **Open in Kaggle** above (you need a Kaggle account with a verified phone number, for GPUs and internet).
    In the notebook's right panel, **Session options**: Accelerator **GPU T4 x2**, Internet **on**.
@@ -66,7 +66,7 @@ Have a team with multiple Kaggle or Colab accounts? Pool all your GPUs into **on
    ```python
    import os, urllib.request
    os.environ.update(SABHA_MODE="worker", SABHA_JOIN="https://....trycloudflare.com/#join=sjw_...")
-   exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/sabha/main/scripts/join.py").read())
+   exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py").read())
    ```
 2. Teammates paste that 1 cell into their own Kaggle notebook (**GPU T4 x2**, **Internet ON**) and hit Run. Worker mode skips Node 24, `dsh`, and Drive/Desk setup for faster boot and auto-joins the hub.
 3. **Never lose your hub at 12 hours (Headless Coordinator):** run the hub on any laptop or tiny CPU server (`python -m sabha --coordinator --tunnel cloudflared`) and attach/rotate Kaggle GPU workers freely.

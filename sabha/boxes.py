@@ -108,7 +108,7 @@ class Boxes:
     def _repo_meta(self) -> tuple[str, str]:
         """(repo_url, branch) of this checkout, so join cells clone the same code the hub runs."""
         app = str(Path(__file__).resolve().parent.parent)
-        repo = os.environ.get("SABHA_REPO") or "https://github.com/Maverick-Ansh/sabha.git"
+        repo = os.environ.get("SABHA_REPO") or "https://github.com/Maverick-Ansh/SabhaForAll.git"
         branch = os.environ.get("SABHA_BRANCH") or ""
         try:
             r = subprocess.run(["git", "-C", app, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5)
