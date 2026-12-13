@@ -144,3 +144,10 @@ def test_numeric_support_is_per_source():
     evidence = {1: ["Pay by 21 June."], 2: ["Pay by 5 June. Escalate after 21 days."]}
     assert desk_review.supported_ids("Pay by 21 June.", [1, 2], evidence) == [1]
     assert desk_review.supported_ids("Pay by 15 June.", [1, 2], evidence) == []
+
+
+def test_model_output_formats():
+    points = [{"text": "Review owners", "sources": [1]}, {"text": "Escalate missing payments", "sources": [2]}]
+    assert desk_review.parse_points(json.dumps({"points": points})) == points
+    assert desk_review.parse_points(json.dumps(points)) == points
+    assert desk_review.parse_points("No usable JSON") == []

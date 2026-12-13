@@ -249,10 +249,27 @@ def supported_ids(text, ids, evidence):
     return result
 
 
-async def synthesize(desk, job, rows, stop):
-    """Reduce small batches, then compare their strongest points across the collection."""
+def parse_points(reply):
+    """Small models sometimes omit the outer object or wrap the list in a code fence."""
     from .desk import parse_json
 
+    parsed = parse_json(reply)
+    if isinstance(parsed.get("points"), list):
+        return parsed["points"]
+    if "text" in parsed and "sources" in parsed:
+        return [parsed]
+    start = reply.find("[")
+    if start < 0:
+        return []
+    try:
+        items, _ = json.JSONDecoder().raw_decode(reply[start:])
+        return items if isinstance(items, list) else []
+    except ValueError:
+        return []
+
+
+async def synthesize(desk, job, rows, stop):
+    """Reduce small batches, then compare their strongest points across the collection."""
     async def compare(evidence, step):
         prompt = json.dumps({"goal": job["goal"], "excerpts": evidence}, ensure_ascii=False)
         request = asyncio.create_task(desk._ask(job, SYSTEM, prompt, 900, step))
@@ -262,7 +279,7 @@ async def synthesize(desk, job, rows, stop):
                                          return_when=asyncio.FIRST_COMPLETED)
             if request not in done:
                 return []
-            raw = parse_json(request.result()).get("points")
+            raw = parse_points(request.result())
             valid = []
             for point in raw[:5] if isinstance(raw, list) else []:
                 if not isinstance(point, dict):
