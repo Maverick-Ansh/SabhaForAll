@@ -12,6 +12,7 @@
   <meta property="og:image" content="https://maverick-ansh.github.io/SabhaForAll/assets/ira/ira/idle.webp">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="theme-color" content="#090a10">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -762,20 +763,19 @@
   <header>
     <div class="wrap nav">
       <a class="brand" href="#">
-        <svg width="28" height="28" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-          <circle cx="18" cy="18" r="16" stroke="url(#lg1)" stroke-width="1.5" opacity=".55"/>
-          <path d="M18 6C21.5 11.5 23 15.8 18 22C13 15.8 14.5 11.5 18 6Z" fill="url(#lg1)"/>
-          <path d="M9 15C14.5 15.5 17.5 18.2 18 24.5C12.2 22.8 9.8 19.6 9 15Z" fill="url(#lg2)" opacity=".88"/>
-          <path d="M27 15C21.5 15.5 18.5 18.2 18 24.5C23.8 22.8 26.2 19.6 27 15Z" fill="url(#lg2)" opacity=".88"/>
-          <circle cx="18" cy="25.5" r="2.2" fill="#34d399"/>
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
           <defs>
-            <linearGradient id="lg1" x1="6" y1="6" x2="30" y2="30">
-              <stop stop-color="#c4b5fd"/><stop offset="1" stop-color="#38bdf8"/>
-            </linearGradient>
-            <linearGradient id="lg2" x1="9" y1="15" x2="27" y2="25">
-              <stop stop-color="#a78bfa"/><stop offset="1" stop-color="#34d399"/>
+            <linearGradient id="sabhaLotus" x1="0.15" y1="0" x2="0.85" y2="1">
+              <stop offset="0" stop-color="#E58AD0"/>
+              <stop offset="1" stop-color="#8B7CF6"/>
             </linearGradient>
           </defs>
+          <path d="M2.6 15.4C8 14.6 13 17.6 16 23C10 24.6 5 21.6 2.6 15.4Z" fill="url(#sabhaLotus)" fill-opacity="0.5"/>
+          <path d="M29.4 15.4C24 14.6 19 17.6 16 23C22 24.6 27 21.6 29.4 15.4Z" fill="url(#sabhaLotus)" fill-opacity="0.5"/>
+          <path d="M8.2 8.6C12.6 10.4 15.4 15.2 16 23C10.2 21 7.4 15.4 8.2 8.6Z" fill="url(#sabhaLotus)" fill-opacity="0.72"/>
+          <path d="M23.8 8.6C19.4 10.4 16.6 15.2 16 23C21.8 21 24.6 15.4 23.8 8.6Z" fill="url(#sabhaLotus)" fill-opacity="0.72"/>
+          <path d="M16 4C20 9 21.5 15 16 23C10.5 15 12 9 16 4Z" fill="url(#sabhaLotus)" fill-opacity="1"/>
+          <path d="M9.5 26.6Q16 28.8 22.5 26.6" fill="none" stroke="url(#sabhaLotus)" stroke-width="1.3" stroke-linecap="round" stroke-opacity="0.55"/>
         </svg>
         <span>Sabha</span>
         <span class="pill-beta">Open Launch</span>
@@ -905,6 +905,9 @@
                 <ol class="steps-ol" id="stepsList" style="margin-top:16px"></ol>
               </div>
               <div class="direct-btns" id="directBtns"></div>
+              <p style="margin:0;font-size:12px;color:var(--ink-3);line-height:1.5">
+                <strong style="color:var(--mint)">Zero tokens required to start.</strong> No HF token, GitHub token, or API key needed — all default models are public. Optional free <code>HF_TOKEN</code> secret enables automatic cloud backup across 12h resets.
+              </p>
             </div>
           </div>
         </div>
