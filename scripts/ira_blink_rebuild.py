@@ -67,8 +67,8 @@ def eye_mask(idle, old, e, s, brow):
     h, w = idle.shape[:2]
     yy, xx = np.mgrid[0:h, 0:w]
     dy = yy - e[1]
-    up = min(14 * s, e[1] - brow - 5 * s)  # stop short of the brow, or the fill drags its dark down
-    d = np.hypot((xx - e[0]) / (26 * s), dy / np.where(dy < 0, up, 16 * s))
+    up = min(20 * s, e[1] - brow - 6 * s)  # long lashes reach high; stop short of the brow all the same
+    d = np.hypot((xx - e[0]) / (28 * s), dy / np.where(dy < 0, up, 16 * s))
     lab = to_lab(idle[..., :3])
     ring = (d > 1.0) & (d < 1.4) & (dy > -up)
     dist = np.linalg.norm(lab[ring] - np.median(lab[ring], axis=0), axis=1)
@@ -92,7 +92,7 @@ def eye_mask(idle, old, e, s, brow):
     near = (l < sl - 18) | pale | odd
     mask = mask | (ndi.binary_dilation(mask, iterations=3) & near)
     mask = ndi.binary_dilation(mask, iterations=2) & (d < 1.0)
-    skin = ~(ndi.binary_dilation(l < sl - 20, iterations=1) | pale | odd)
+    skin = ~(ndi.binary_dilation(l < sl - 20, iterations=1) | pale | odd | (l > sl + 12))
     return mask, skin, d < 1.0
 
 
