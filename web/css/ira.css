@@ -68,9 +68,9 @@
 .is-moods::-webkit-scrollbar { display:none }
 .is-studio .is-moods button { flex:none; font-size:11px; padding:5px 11px; border-radius:20px; color:var(--ink-2); background:var(--soft) ; border-color:transparent }
 .is-studio .is-moods button:hover { color:var(--ink); background:var(--lilac-soft) }
-.is-audio { gap:7px }
+.is-audio { gap:7px; flex-wrap:wrap }
 .is-audio select { padding:8px 5px; font-size:12px; text-overflow:ellipsis }
-.is-audio select:first-child { flex:1 }
+.is-audio select:first-child { flex:1; min-width:130px }
 .is-audio label { font-size:12px }
 .is-presence .is-call { width:100%; min-height:45px; font-size:14px }
 .is-presence .is-call.is-on { background:var(--coral-soft); color:var(--coral-deep) }

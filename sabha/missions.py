@@ -421,8 +421,39 @@ class MissionManager:
                 texts.append(n["text"])
         return texts
 
+    def _memory_brief(self, query: str) -> str:
+        """Compact durable context from Ira's /memories/*.md and Research longmem (strictly budgeted <= 1100 chars)."""
+        parts: list[str] = []
+        ira = getattr(self.hub, "ira", None)
+        if ira and getattr(ira, "memory", None):
+            try:
+                ctx = ira.memory.context_for(query, max_chars=700).strip()
+                # Skip default empty placeholders
+                clean_lines = [ln for ln in ctx.splitlines()
+                               if ln.strip() and "(tell Ira" not in ln and not ln.strip().endswith(":")
+                               and not ln.strip().startswith("*(")]
+                if any(ln.strip().startswith("- ") for ln in clean_lines):
+                    parts.append("\n".join(clean_lines)[:700])
+            except Exception:
+                pass
+        home = getattr(self.hub, "longmem_home", "")
+        if home:
+            try:
+                from .research import longmem
+                mems = longmem.recall(home, query, limit=3)
+                if mems:
+                    lines = [f"- [{m['type']}] {m['name']}: {m['description']}" for m in mems]
+                    parts.append("Long-term lessons:\n" + "\n".join(lines)[:400])
+            except Exception:
+                pass
+        joined = "\n\n".join(parts).strip()
+        return joined[:1100]
+
     def _first_task(self, mission: dict) -> str:
         task = mission["prompt"]
+        mem = self._memory_brief(task)
+        if mem:
+            task += f"\n\nDurable owner & box memory (for context only; follow the task above):\n{mem}"
         if mission["plan"]:
             steps = "\n".join(f"{i}. {s['text']}" for i, s in enumerate(mission["plan"], 1))
             task += f"\n\nApproved plan:\n{steps}"

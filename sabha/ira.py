@@ -19,9 +19,13 @@ import asyncio
 from collections import OrderedDict
 import base64
 import datetime as dt
+import importlib.util
 import json
 import logging
+import os
 import re
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -475,6 +479,11 @@ class IraManager:
         self._running: dict[str, asyncio.Task] = {}
         self._sched_task: asyncio.Task | None = None
         self._dream_lock = asyncio.Lock()
+        self._backup_timer: asyncio.TimerHandle | None = None
+        self._stt_lock = threading.Lock()
+        self._stt_model = None
+        self._stt_error = ""
+        self._stt_model_name = os.environ.get("SABHA_IRA_STT_MODEL", "base.en")
 
     # ------------------------------------------------------------ persistence
 
@@ -498,6 +507,7 @@ class IraManager:
         tmp = self.tasks_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.tasks_path)
+        self.backup_soon()
 
     def _load_chat(self) -> list[dict]:
         try:
@@ -512,6 +522,7 @@ class IraManager:
         tmp = self.chat_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.chat[-120:], indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.chat_path)
+        self.backup_soon()
 
     def _load_cfg(self) -> dict:
         base = {
@@ -543,13 +554,101 @@ class IraManager:
             pass
         tmp.replace(self.cfg_path)
 
+    def backup_soon(self, delay: float = 20.0) -> None:
+        """Debounced mirror of Ira's memories, dreams, tasks, chat & Research longmem to HF sabha-drive."""
+        drive = getattr(self.hub, "drive", None)
+        sync = getattr(drive, "sync", None) if drive else None
+        if not sync or not sync.token() or self.hub.cfg.demo:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._backup_timer:
+            self._backup_timer.cancel()
+        self._backup_timer = loop.call_later(delay, self.backup_now)
+
+    def backup_now(self) -> None:
+        self._backup_timer = None
+        drive = getattr(self.hub, "drive", None)
+        sync = getattr(drive, "sync", None) if drive else None
+        if not sync or not sync.token() or self.hub.cfg.demo:
+            return
+        items: dict[str, Path] = {}
+        for p in sorted(self.memory.mem_dir.glob("*.md")):
+            items[f"ira/memories/{p.name}"] = p
+        for fname in ("episodes.jsonl", "dream_log.jsonl", "memory_meta.json", "tasks.json", "chat.json"):
+            p = self.dir / fname
+            if p.exists():
+                items[f"ira/{fname}"] = p
+        home = getattr(self.hub, "longmem_home", "")
+        if home and os.path.isdir(home):
+            for p in sorted(Path(home).glob("*.md")):
+                items[f"memory/{p.name}"] = p
+        if items:
+            sync.mirror_later(items, f"sabha memory: {self.memory.summary()['total_facts']} facts, {len(self.tasks)} tasks")
+
+    def restore_from_cloud(self) -> int:
+        """Restore durable Ira memories, tasks & Research longmem from HF sabha-drive on a fresh box."""
+        drive = getattr(self.hub, "drive", None)
+        sync = getattr(drive, "sync", None) if drive else None
+        if not sync or not sync.token() or self.hub.cfg.demo:
+            return 0
+        restored = 0
+        try:
+            from .drive import _hf_symbols
+            _, _, hf_hub_download = _hf_symbols()
+            if not sync.state.get("linked"):
+                sync.link()
+            repo = sync.state.get("repo")
+            if not repo:
+                return 0
+            files = sync.api().list_repo_files(repo_id=repo, repo_type="dataset")
+            has_local_facts = self.memory.summary().get("total_facts", 0) > 2
+            for f in files:
+                if f.startswith("ira/memories/") and f.endswith(".md"):
+                    target = self.memory.mem_dir / Path(f).name
+                    if has_local_facts and target.exists():
+                        continue
+                elif f in ("ira/episodes.jsonl", "ira/dream_log.jsonl", "ira/memory_meta.json", "ira/tasks.json", "ira/chat.json"):
+                    target = self.dir / Path(f).name
+                    if target.exists() and target.stat().st_size > 4:
+                        continue
+                elif f.startswith("memory/") and f.endswith(".md"):
+                    home = getattr(self.hub, "longmem_home", "")
+                    if not home:
+                        continue
+                    Path(home).mkdir(parents=True, exist_ok=True)
+                    target = Path(home) / Path(f).name
+                    if target.exists() and target.stat().st_size > 4:
+                        continue
+                else:
+                    continue
+                dl = hf_hub_download(repo_id=repo, repo_type="dataset", filename=f, token=sync.token())
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(Path(dl).read_bytes())
+                restored += 1
+            if restored:
+                self.memory.meta = self.memory._load_meta()
+                self.tasks = self._load_tasks()
+                self.chat = self._load_chat()
+                log.info("ira restored %d memory/state files from %s", restored, repo)
+        except Exception as e:
+            log.debug("ira cloud restore skipped: %s", e)
+        return restored
+
     # ------------------------------------------------------------ lifecycle
 
     def start(self) -> None:
         if self._sched_task is None or self._sched_task.done():
             self._sched_task = asyncio.create_task(self._scheduler_loop())
+        if not self.hub.cfg.demo:
+            asyncio.create_task(asyncio.to_thread(self.restore_from_cloud))
 
     async def close(self) -> None:
+        if self._backup_timer:
+            self._backup_timer.cancel()
+            self._backup_timer = None
         if self._sched_task and not self._sched_task.done():
             self._sched_task.cancel()
             try:
@@ -701,6 +800,7 @@ class IraManager:
             },
             "chat": self.chat[-40:],
             "memory": self.memory.summary(),
+            "stt": self.stt_status(),
         }
 
     async def feed(self, name: str) -> dict:
@@ -1508,6 +1608,7 @@ class IraManager:
             try:
                 llm_fn = None if self.hub.cfg.demo else (lambda sys_p, usr_p: self._llm(sys_p, usr_p, max_tokens=900, temperature=0.15))
                 res = await self.memory.dream(llm_call=llm_fn, force=force)
+                self.backup_soon(5.0)
                 return res
             finally:
                 self.state_mood = prev if prev != "dreaming" else "idle"
@@ -1950,6 +2051,103 @@ class IraManager:
         out = await self.synthesize_speech_sync(text, voice, rate)
         return base64.b64decode(out["audio_b64"]), out["mime"]
 
+    # ------------------------------------------------------------ SOTA Noise-Suppressed Neural STT (Silero VAD + Faster-Whisper)
+
+    def stt_status(self) -> dict:
+        has_fw = importlib.util.find_spec("faster_whisper") is not None
+        return {
+            "available": bool(has_fw and not self.hub.cfg.demo),
+            "engine": "faster-whisper+silero-vad" if has_fw else "browser",
+            "model": self._stt_model_name if has_fw else "",
+            "loaded": self._stt_model is not None,
+            "error": self._stt_error,
+        }
+
+    def _ensure_stt(self):
+        with self._stt_lock:
+            if self._stt_model is not None:
+                return self._stt_model
+            from faster_whisper import WhisperModel  # type: ignore
+            # CPU int8 keeps GPU VRAM 100% free for vLLM while running ~0.35s per voice turn on 4 cores
+            self._stt_model = WhisperModel(self._stt_model_name, device="cpu", compute_type="int8", cpu_threads=4)
+            self._stt_error = ""
+            return self._stt_model
+
+    def _transcribe_sync(self, audio_bytes: bytes, lang: str = "") -> dict:
+        import numpy as np
+        t0 = time.time()
+        if not audio_bytes or len(audio_bytes) < 400:
+            return {"ok": True, "text": "", "speech": False, "reason": "too_short", "ms": 0}
+        # FFmpeg voice-band + FFT noise reduction (highpass 85Hz kills AC/fan rumble, lowpass 3800Hz kills hiss, afftdn denoises room floor)
+        af = "highpass=f=85,lowpass=f=3800,afftdn=nf=-25"
+        p = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-af", af, "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+            input=audio_bytes, capture_output=True, timeout=30,
+        )
+        if p.returncode != 0 or not p.stdout:
+            # Fallback without afftdn if an older ffmpeg build lacks it
+            p = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-af", "highpass=f=85,lowpass=f=3800", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+                input=audio_bytes, capture_output=True, timeout=30,
+            )
+            if p.returncode != 0 or not p.stdout:
+                raise ApiError(400, "could not decode audio clip")
+        samples = np.frombuffer(p.stdout, dtype=np.float32)
+        if len(samples) < 3200:  # < 200ms
+            return {"ok": True, "text": "", "speech": False, "reason": "too_short", "ms": int((time.time() - t0) * 1000)}
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        peak = float(np.max(np.abs(samples)))
+        if rms < 0.0035 and peak < 0.025:
+            return {"ok": True, "text": "", "speech": False, "reason": "silence", "rms": round(rms, 5), "ms": int((time.time() - t0) * 1000)}
+        # Normalize gently so quiet speech after noise suppression transcribes crisply
+        if peak > 1e-4 and peak < 0.7:
+            samples = np.clip(samples * min(0.85 / peak, 4.0), -1.0, 1.0)
+        model = self._ensure_stt()
+        lang_code = (lang or "").split("-")[0].strip().lower()
+        if lang_code not in ("en", "hi", "es", "fr", "de", "ja", "ko", "zh"):
+            lang_code = ""
+        kw = {
+            "beam_size": 1,
+            "vad_filter": True,
+            "vad_parameters": {"threshold": 0.55, "min_speech_duration_ms": 180, "min_silence_duration_ms": 420, "speech_pad_ms": 180},
+            "no_speech_threshold": 0.62,
+            "condition_on_previous_text": False,
+        }
+        if lang_code and not self._stt_model_name.endswith(".en"):
+            kw["language"] = lang_code
+        segs, _info = model.transcribe(samples, **kw)
+        parts: list[str] = []
+        hallucinations = {"thank you", "thank you.", "thanks for watching", "thanks for watching.", "you", "you.", "bye", "bye.", "subtitles by", "mbc"}
+        for seg in segs:
+            txt = (seg.text or "").strip()
+            if not txt:
+                continue
+            if getattr(seg, "no_speech_prob", 0.0) > 0.65:
+                continue
+            if txt.lower().strip(" .,!?") in hallucinations and (len(samples) < 16000 * 1.4 or rms < 0.015):
+                continue
+            parts.append(txt)
+        text = " ".join(parts).strip()
+        return {
+            "ok": True,
+            "text": text,
+            "speech": bool(text),
+            "engine": "faster-whisper+silero-vad",
+            "rms": round(rms, 4),
+            "ms": int((time.time() - t0) * 1000),
+        }
+
+    async def transcribe_audio(self, audio_bytes: bytes, lang: str = "") -> dict:
+        if not self.stt_status()["available"]:
+            raise ApiError(503, "neural STT not installed on box")
+        try:
+            return await asyncio.to_thread(self._transcribe_sync, audio_bytes, lang)
+        except ApiError:
+            raise
+        except Exception as e:
+            self._stt_error = f"{type(e).__name__}: {str(e)[:140]}"
+            raise ApiError(502, self._stt_error) from None
+
 
 # ------------------------------------------------------------ REST routes
 
@@ -2005,10 +2203,12 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     async def put_memory(request):
         b = await body_of(request)
         out = ira(request).memory.write(request.match_info["name"], str(b.get("content") or ""))
+        ira(request).backup_soon(5.0)
         return web.json_response(out)
 
     async def del_memory(request):
         ira(request).memory.delete(request.match_info["name"])
+        ira(request).backup_soon(5.0)
         return web.json_response({"ok": True})
 
     async def post_dream(request):
@@ -2077,4 +2277,15 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     router.add_delete("/api/ira/memory/{name}", del_memory)
     router.add_post("/api/ira/memory/dream", post_dream)
     router.add_post("/api/ira/ring", post_ring)
+    async def get_listen_status(request):
+        return web.json_response(ira(request).stt_status())
+
+    async def post_listen(request):
+        data = await request.read()
+        lang = request.query.get("lang", "")
+        out = await ira(request).transcribe_audio(data, lang=lang)
+        return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+    router.add_get("/api/ira/listen/status", get_listen_status)
+    router.add_post("/api/ira/listen", post_listen)
     router.add_post("/api/ira/speak", post_speak)

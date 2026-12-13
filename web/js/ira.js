@@ -88,10 +88,33 @@ export function createIra() {
     speaking = false,
     dreaming = false,
     handsFree = false,
+    micActive = false,
+    sttBusy = false,
     recognition,
     stream,
+    filteredStream,
+    audioNodes = [],
+    recorder,
+    recChunks = [],
+    recStartedTs = 0,
     meterFrame,
-    restart;
+    restart,
+    endpointTimer,
+    cooldownTimer,
+    cooldownUntil = 0;
+  let noiseMode = localStorage.getItem('sabha.ira.noise') || 'strict';
+  let vadNoiseFloor = 0.015,
+    vadVoiceStreakMs = 0,
+    vadLastVoiceTs = 0,
+    vadSpeechSeen = false,
+    vadLastFrameTs = 0;
+  const NOISE_PROFILES = {
+    auto: { snr: 2.3, minVoice: 0.022, minRatio: 0.4, silenceMs: 980, startMs: 140 },
+    strict: { snr: 3.1, minVoice: 0.032, minRatio: 0.48, silenceMs: 900, startMs: 180 },
+    max: { snr: 4.3, minVoice: 0.048, minRatio: 0.56, silenceMs: 850, startMs: 220 },
+  };
+  const noiseCfg = () => NOISE_PROFILES[noiseMode] || NOISE_PROFILES.strict;
+  const useNeuralStt = () => Boolean(data?.stt?.available && typeof MediaRecorder !== 'undefined');
   let mode = 'chat',
     filter = 'All',
     feed = {},
@@ -134,6 +157,20 @@ export function createIra() {
     silence();
     saveConfig({ speech_rate: speed.value });
   });
+  const noiseFilter = select(
+    'Noise cancellation',
+    [
+      ['auto', 'Noise gate: Auto'],
+      ['strict', 'Noise gate: Strict'],
+      ['max', 'Noise gate: Max (fan/AC)'],
+    ],
+    () => {
+      noiseMode = noiseFilter.value;
+      localStorage.setItem('sabha.ira.noise', noiseMode);
+      show('Noise gate set to ' + noiseMode, 2500);
+    },
+  );
+  noiseFilter.value = noiseMode;
   const auto = h('input', {
     type: 'checkbox',
     onchange: () => {
@@ -142,7 +179,7 @@ export function createIra() {
     },
   });
   const stop = button('Stop voice', silence, 'is-stop');
-  const call = button('', () => (recognition && handsFree ? closeMic() : startMic(true)), 'is-primary is-call');
+  const call = button('', () => (micActive && handsFree ? closeMic() : startMic(true)), 'is-primary is-call');
   const meter = h(
     'div.is-meter',
     { 'aria-hidden': 'true' },
@@ -192,7 +229,7 @@ export function createIra() {
     caption,
     cast,
     moods,
-    h('div.is-audio', null, voice, speed, h('label', null, auto, 'Auto-voice')),
+    h('div.is-audio', null, voice, speed, noiseFilter, h('label', null, auto, 'Auto-voice')),
     call,
     meter,
     row(
@@ -220,20 +257,41 @@ export function createIra() {
       ? 'speaking'
       : dreaming
         ? 'dreaming'
-        : busy
+        : busy || sttBusy
           ? 'thinking'
-          : recognition
+          : micActive
             ? 'listening'
             : data?.mood || 'idle';
-    mood.textContent = state === 'idle' ? 'Ready' : state;
+    mood.textContent =
+      state === 'idle'
+        ? 'Ready'
+        : state === 'listening' && recorder?.state === 'recording'
+          ? 'hearing you'
+          : sttBusy
+            ? 'transcribing'
+            : state;
     stage.setState(state);
     stop.hidden = !speaking;
     send.disabled = busy;
-    call.textContent = handsFree ? 'End hands-free call' : 'Hands-free voice call';
-    mark(call, handsFree);
-    mark(mic, !!recognition);
-    mic.title = recognition ? 'Stop listening' : 'Speak';
-    meter.hidden = !recognition;
+    call.textContent = micActive && handsFree ? 'End hands-free call' : 'Hands-free voice call';
+    mark(call, micActive && handsFree);
+    mark(mic, micActive);
+    mic.title = micActive ? 'Stop listening' : 'Speak';
+    meter.hidden = !micActive;
+  }
+  function resumeCallAfterTurn() {
+    if (!micActive || !handsFree || !active) return;
+    clearTimeout(cooldownTimer);
+    cooldownUntil = Date.now() + 450;
+    cooldownTimer = setTimeout(() => {
+      if (!micActive || !handsFree || !active || speaking || busy || sttBusy) return;
+      if (useNeuralStt()) {
+        show('Listening (noise-filtered)…', 0);
+        status();
+      } else {
+        launchBrowserRec();
+      }
+    }, 450);
   }
   function silence() {
     voiceEpoch++;
@@ -241,6 +299,7 @@ export function createIra() {
     speaking = false;
     show('');
     status();
+    if (micActive && handsFree) resumeCallAfterTurn();
   }
   function speak(raw) {
     if (!active || !raw) return;
@@ -249,6 +308,8 @@ export function createIra() {
       .replace(/[#*_`>]/g, '')
       .trim();
     if (!stripEmotionTags(text)) return;
+    // Pause STT while Ira speaks so her own voice never echoes into the mic
+    pauseCaptureForTurn();
     speaking = true;
     status();
     const epoch = ++voiceEpoch,
@@ -273,99 +334,361 @@ export function createIra() {
           speaking = false;
           status();
           show('', 1);
+          resumeCallAfterTurn();
         }
       },
     );
   }
+  function pauseCaptureForTurn() {
+    clearTimeout(restart);
+    clearTimeout(endpointTimer);
+    vadVoiceStreakMs = 0;
+    vadSpeechSeen = false;
+    if (recognition) {
+      const old = recognition;
+      recognition = null;
+      try {
+        old.abort();
+      } catch {}
+    }
+    if (recorder && recorder.state !== 'inactive') {
+      const oldRec = recorder;
+      recorder = null;
+      recChunks = [];
+      try {
+        oldRec.onstop = null;
+        oldRec.stop();
+      } catch {}
+    }
+  }
   function closeMic() {
     clearTimeout(restart);
+    clearTimeout(endpointTimer);
+    clearTimeout(cooldownTimer);
+    micActive = false;
     handsFree = false;
-    const old = recognition;
-    recognition = null;
-    old?.abort();
+    sttBusy = false;
+    pauseCaptureForTurn();
     cancelAnimationFrame(meterFrame);
+    audioNodes.forEach((n) => {
+      try {
+        n.disconnect();
+      } catch {}
+    });
+    audioNodes = [];
     stream?.getTracks().forEach((t) => t.stop());
     stream = null;
+    filteredStream = null;
     stage.setMicLevel(0);
     mic.style.removeProperty('--volume');
+    show('');
     status();
   }
-  async function monitor(rec) {
-    const ctx = stage.unlock();
-    if (!ctx || !navigator.mediaDevices) return;
-    const tracks = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true },
-    });
-    if (recognition !== rec) return tracks.getTracks().forEach((t) => t.stop());
-    stream = tracks;
-    const analyser = ctx.createAnalyser();
-    ctx.createMediaStreamSource(stream).connect(analyser);
-    analyser.fftSize = 512;
-    const wave = new Float32Array(512);
-    const levels = Array(19).fill(0);
-    function measure() {
-      analyser.getFloatTimeDomainData(wave);
-      let sum = 0;
-      for (const v of wave) sum += v * v;
-      const volume = Math.min(1, Math.sqrt(sum / wave.length) * 9);
-      stage.setMicLevel(volume);
-      mic.style.setProperty('--volume', volume);
-      levels.shift();
-      levels.push(volume);
-      levels.forEach((v, i) => {
-        meter.children[i].style.transform = 'scaleY(' + (0.12 + v) + ')';
-      });
-      meterFrame = requestAnimationFrame(measure);
+  function pickMime() {
+    if (typeof MediaRecorder === 'undefined') return '';
+    for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4']) {
+      if (MediaRecorder.isTypeSupported(m)) return m;
     }
-    measure();
+    return '';
   }
-  function startMic(continuous) {
+  async function transcribeBlob(blob) {
+    if (!blob || blob.size < 600) return;
+    sttBusy = true;
+    show('Denoising & transcribing…', 0);
+    status();
+    try {
+      const lang = encodeURIComponent(navigator.language || 'en-US');
+      const res = await fetch(base + '/listen?lang=' + lang, {
+        method: 'POST',
+        headers: { ...auth(), 'Content-Type': blob.type || 'audio/webm' },
+        body: blob,
+      });
+      if (!res.ok) throw Error('STT HTTP ' + res.status);
+      const out = await res.json();
+      sttBusy = false;
+      const text = (out.text || '').trim();
+      if (out.speech && text && micActive) {
+        input.value = text;
+        fit();
+        if (!handsFree) closeMic();
+        await submit(text, { voice: true });
+      } else {
+        if (!handsFree) {
+          closeMic();
+          show('No clear speech detected (background noise filtered).', 3000);
+        } else if (micActive) {
+          show('Listening (noise-filtered)…', 0);
+          status();
+        }
+      }
+    } catch (e) {
+      sttBusy = false;
+      status();
+      if (micActive) {
+        toast('Studio STT unavailable, switching to browser speech');
+        if (data?.stt) data.stt.available = false;
+        if (handsFree) launchBrowserRec();
+        else closeMic();
+      }
+    }
+  }
+  function beginNeuralClip() {
+    if (!filteredStream || recorder || sttBusy || busy || speaking) return;
+    const mime = pickMime();
+    try {
+      const r = new MediaRecorder(filteredStream, mime ? { mimeType: mime } : undefined);
+      recorder = r;
+      recChunks = [];
+      recStartedTs = Date.now();
+      r.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
+      };
+      r.onstop = () => {
+        const chunks = recChunks;
+        recChunks = [];
+        if (recorder === r) recorder = null;
+        if (!micActive || busy || speaking) return;
+        const blob = new Blob(chunks, { type: mime || 'audio/webm' });
+        transcribeBlob(blob).catch(fail);
+      };
+      r.start(150);
+      show('Hearing you…', 0);
+      status();
+    } catch (e) {
+      recorder = null;
+      if (data?.stt) data.stt.available = false;
+      launchBrowserRec();
+    }
+  }
+  function finishNeuralClip() {
+    if (!recorder || recorder.state === 'inactive') return;
+    try {
+      recorder.stop();
+    } catch {}
+    status();
+  }
+  function launchBrowserRec() {
+    if (!micActive || busy || speaking || sttBusy) return;
     const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Speech) return toast('Speech recognition is unavailable in this browser.');
-    closeMic();
-    silence();
+    if (!Speech) return;
+    pauseCaptureForTurn();
     const rec = (recognition = new Speech());
-    handsFree = continuous;
-    if (continuous) setMode('chat');
-    rec.continuous = continuous;
+    // Single-utterance turn mode + silence endpointing prevents endless noisy run-on
+    rec.continuous = false;
     rec.interimResults = true;
     rec.lang = navigator.language || 'en-US';
-    rec.onspeechstart = () => {
-      if (rec === recognition && (speaking || busy)) silence();
+    let latestTranscript = '';
+    let committed = false;
+    const commitTurn = (fromFinal) => {
+      clearTimeout(endpointTimer);
+      if (committed || rec !== recognition || busy || speaking) return;
+      const text = latestTranscript.trim();
+      const words = text.split(/\s+/).filter(Boolean);
+      // Reject phantom single-word background noise when spectral VAD never confirmed voice
+      if (!text || (!vadSpeechSeen && !fromFinal && words.length < 2)) return;
+      if (!vadSpeechSeen && words.length === 1 && text.length <= 4) return;
+      committed = true;
+      pauseCaptureForTurn();
+      input.value = text;
+      fit();
+      if (!handsFree) closeMic();
+      submit(text, { voice: true }).catch(fail);
     };
     rec.onresult = (e) => {
-      if (rec !== recognition) return;
+      if (rec !== recognition || busy || speaking) return;
       let transcript = '',
-        final = false;
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        transcript += e.results[i][0].transcript;
-        final ||= e.results[i].isFinal;
+        hasFinal = false;
+      for (let i = 0; i < e.results.length; i++) {
+        const alt = e.results[i][0];
+        if (e.results[i].isFinal && typeof alt.confidence === 'number' && alt.confidence > 0 && alt.confidence < 0.35 && !vadSpeechSeen) {
+          continue;
+        }
+        transcript += alt.transcript;
+        hasFinal ||= e.results[i].isFinal;
       }
-      if (speaking) silence();
-      input.value = transcript.trim();
+      latestTranscript = transcript.trim();
+      if (!latestTranscript) return;
+      input.value = latestTranscript;
       fit();
-      if (final && !busy) submit().catch(fail);
+      clearTimeout(endpointTimer);
+      if (hasFinal) {
+        commitTurn(true);
+      } else {
+        const delay = /[.?!]$/.test(latestTranscript) ? 750 : 1150;
+        endpointTimer = setTimeout(() => commitTurn(false), delay);
+      }
     };
     rec.onerror = (e) => {
-      if (rec !== recognition || e.error === 'no-speech') return;
+      if (rec !== recognition) return;
+      if (e.error === 'no-speech' || e.error === 'aborted') return;
       closeMic();
       toast('Microphone stopped · ' + e.error);
     };
-    const begin = () => {
-      try {
-        rec.start();
-      } catch (e) {
-        closeMic();
-        fail(e);
-      }
-    };
     rec.onend = () => {
       if (rec !== recognition) return;
-      if (handsFree && active) restart = setTimeout(begin, 250);
-      else closeMic();
+      recognition = null;
+      if (!committed && latestTranscript.trim() && (vadSpeechSeen || latestTranscript.trim().split(/\s+/).length >= 2)) {
+        const text = latestTranscript.trim();
+        committed = true;
+        input.value = text;
+        fit();
+        if (!handsFree) closeMic();
+        submit(text, { voice: true }).catch(fail);
+        return;
+      }
+      if (micActive && handsFree && active && !busy && !speaking && !sttBusy) {
+        restart = setTimeout(launchBrowserRec, 280);
+      } else if (!handsFree && !committed) {
+        closeMic();
+      }
     };
-    begin();
-    if (recognition) monitor(rec).catch(() => toast('Live microphone meter unavailable'));
+    try {
+      rec.start();
+    } catch (e) {
+      closeMic();
+      fail(e);
+    }
+  }
+  async function setupAudioPipeline() {
+    const ctx = stage.unlock();
+    if (!ctx || !navigator.mediaDevices) return false;
+    const tracks = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    if (!micActive) {
+      tracks.getTracks().forEach((t) => t.stop());
+      return false;
+    }
+    stream = tracks;
+    const src = ctx.createMediaStreamSource(stream);
+    // Voice-band Studio DSP: 85Hz high-pass removes AC/fan rumble; 3800Hz low-pass strips hiss/clicks
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 85;
+    hp.Q.value = 0.707;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 3800;
+    lp.Q.value = 0.707;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -24;
+    comp.knee.value = 20;
+    comp.ratio.value = 4;
+    comp.attack.value = 0.005;
+    comp.release.value = 0.12;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.35;
+    const dest = ctx.createMediaStreamDestination();
+    src.connect(hp);
+    hp.connect(lp);
+    lp.connect(comp);
+    comp.connect(analyser);
+    comp.connect(dest);
+    audioNodes = [src, hp, lp, comp, analyser, dest];
+    filteredStream = dest.stream;
+
+    const wave = new Float32Array(analyser.fftSize);
+    const freq = new Uint8Array(analyser.frequencyBinCount);
+    const binHz = ctx.sampleRate / analyser.fftSize;
+    const loBin = Math.max(1, Math.floor(180 / binHz));
+    const hiBin = Math.min(freq.length - 1, Math.ceil(3400 / binHz));
+    const levels = Array(19).fill(0);
+    vadNoiseFloor = 0.014;
+    vadVoiceStreakMs = 0;
+    vadSpeechSeen = false;
+    vadLastFrameTs = performance.now();
+
+    function measure(ts) {
+      if (!micActive) return;
+      const dtMs = Math.min(80, Math.max(8, ts - vadLastFrameTs));
+      vadLastFrameTs = ts;
+      analyser.getFloatTimeDomainData(wave);
+      analyser.getByteFrequencyData(freq);
+      let sum = 0;
+      for (const v of wave) sum += v * v;
+      const rms = Math.sqrt(sum / wave.length);
+      let voiceSum = 0,
+        totalSum = 1e-3;
+      for (let i = 1; i < freq.length; i++) {
+        const val = freq[i] / 255;
+        totalSum += val;
+        if (i >= loBin && i <= hiBin) voiceSum += val;
+      }
+      const voiceAvg = voiceSum / Math.max(1, hiBin - loBin + 1);
+      const voiceRatio = voiceSum / totalSum;
+      const cfg = noiseCfg();
+      const gated = speaking || busy || sttBusy || Date.now() < cooldownUntil;
+
+      // Adapt room noise floor only when idle and quiet
+      if (!gated && !recorder) {
+        const alpha = voiceAvg < vadNoiseFloor ? 0.08 : 0.015;
+        vadNoiseFloor = Math.min(0.14, Math.max(0.006, vadNoiseFloor * (1 - alpha) + voiceAvg * alpha));
+      }
+      const thresh = Math.max(cfg.minVoice, vadNoiseFloor * cfg.snr);
+      const isVoice = !gated && voiceAvg > thresh && voiceRatio >= cfg.minRatio && rms > 0.008;
+
+      const vis = gated ? 0 : Math.min(1, Math.max(0, (voiceAvg - vadNoiseFloor) * 5.5));
+      stage.setMicLevel(vis);
+      mic.style.setProperty('--volume', vis);
+      levels.shift();
+      levels.push(vis);
+      levels.forEach((v, i) => {
+        meter.children[i].style.transform = 'scaleY(' + (0.12 + v) + ')';
+      });
+
+      const nowMs = Date.now();
+      if (isVoice) {
+        vadVoiceStreakMs += dtMs;
+        vadLastVoiceTs = nowMs;
+        if (vadVoiceStreakMs >= cfg.startMs) {
+          vadSpeechSeen = true;
+          if (useNeuralStt() && !recorder) beginNeuralClip();
+        }
+      } else {
+        vadVoiceStreakMs = Math.max(0, vadVoiceStreakMs - dtMs * 1.5);
+        if (useNeuralStt() && recorder && recorder.state === 'recording') {
+          const silentFor = nowMs - Math.max(vadLastVoiceTs, recStartedTs);
+          const clipLen = nowMs - recStartedTs;
+          const silenceLimit = handsFree ? cfg.silenceMs : 1200;
+          if ((vadSpeechSeen && silentFor >= silenceLimit) || clipLen >= 18000) {
+            finishNeuralClip();
+          }
+        }
+      }
+      meterFrame = requestAnimationFrame(measure);
+    }
+    meterFrame = requestAnimationFrame(measure);
+    return true;
+  }
+  async function startMic(continuous) {
+    const hasSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    if (!useNeuralStt() && !hasSpeech) return toast('Speech recognition is unavailable in this browser.');
+    closeMic();
+    // Silence any current TTS without triggering resume loop yet
+    voiceEpoch++;
+    stage.stopAudio();
+    speaking = false;
+    micActive = true;
+    handsFree = continuous;
+    if (continuous) setMode('chat');
+    status();
+    let audioOk = false;
+    try {
+      audioOk = await setupAudioPipeline();
+    } catch {
+      toast('Microphone permission denied or unavailable.');
+      closeMic();
+      return;
+    }
+    if (!micActive || !audioOk) return;
+    if (useNeuralStt()) {
+      show(continuous ? 'Studio call active (WebRTC + Silero VAD)…' : 'Speak now (noise-filtered)…', 0);
+      if (!continuous) beginNeuralClip();
+    } else {
+      show(continuous ? 'Hands-free call active (noise-gated)…' : 'Speak now…', 0);
+      launchBrowserRec();
+    }
     status();
   }
 
@@ -380,7 +703,11 @@ export function createIra() {
     },
   });
   const fit = autogrow(input, 144);
-  const mic = button([icon('mic', 18), 'Speak'], () => (recognition ? closeMic() : startMic(false)), 'is-mic');
+  const mic = button(
+    [icon('mic', 18), 'Speak'],
+    () => (micActive ? (useNeuralStt() && !handsFree && recorder?.state === 'recording' ? finishNeuralClip() : closeMic()) : startMic(false)),
+    'is-mic',
+  );
   const send = button('', () => submit(), 'is-primary');
   const modes = row(
     button('Direct chat', () => setMode('chat')),
@@ -413,32 +740,43 @@ export function createIra() {
   );
   const composer = h('div.is-composer', null, prompts, h('div.is-write', null, input, row(modes, mic, send)));
   const assistant = h('div.is-assistant', null, pulse, approvals, thread, composer);
-  async function submit(custom) {
+  async function submit(custom, opts = {}) {
     const text = custom || input.value.trim();
     if (!text || busy || !data) return;
-    silence();
+    const isVoice = Boolean(opts.voice || micActive);
+    const isInbox = Boolean(opts.inbox || (custom && !opts.voice));
+    // Pause mic during thinking so noise can NEVER bump voiceEpoch or drop Ira's answer!
+    pauseCaptureForTurn();
+    voiceEpoch++;
+    stage.stopAudio();
+    speaking = false;
     const epoch = voiceEpoch;
     busy = true;
     status();
-    if (!custom) {
+    if (!isInbox) {
       input.value = '';
       fit();
     }
     try {
-      const res = await post(base + '/' + (custom ? 'chat' : mode), {
+      const endpoint = isInbox ? 'chat' : handsFree ? 'chat' : mode;
+      const res = await post(base + '/' + endpoint, {
         text,
-        source: recognition ? 'voice' : 'text',
-        context: custom ? 'inbox' : undefined,
+        source: isVoice ? 'voice' : 'text',
+        context: isInbox ? 'inbox' : undefined,
       });
       const reply = res.message?.text || res.greeting || res.reply;
       if (active && epoch === voiceEpoch && (handsFree || auto.checked)) speak(reply);
-      else if (active && epoch === voiceEpoch) show(reply);
+      else {
+        if (active && epoch === voiceEpoch) show(reply);
+        resumeCallAfterTurn();
+      }
       await refresh();
     } catch (e) {
-      if (!custom && !input.value) {
+      if (!isInbox && !input.value) {
         input.value = text;
         fit();
       }
+      resumeCallAfterTurn();
       throw e;
     } finally {
       busy = false;

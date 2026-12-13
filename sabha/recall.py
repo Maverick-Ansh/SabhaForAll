@@ -149,6 +149,12 @@ class Recall:
             for mem in longmem.load_all(home):
                 add(f"longmem:{mem['name']}", "memory", f"Long-term memory ({mem['type']}): {mem['name']}",
                     f"{mem['description']}\n\n{mem['body']}", _mtime(os.path.join(home, mem["file"])))
+        ira_mem = Path(self.hub.cfg.data_dir) / "ira" / "memories"
+        if ira_mem.is_dir():
+            for p in sorted(ira_mem.glob("*.md")):
+                txt = _read(str(p), 30_000)
+                if txt.strip():
+                    add(f"ira:{p.name}", "memory", f"Personal memory ({p.stem})", txt, _mtime(str(p)))
         for wpath in sorted(glob.glob(os.path.join(getattr(self.hub.cfg, "research_repo", "") or "", "missions", "*", "REPORT.md"))):
             mid = os.path.basename(os.path.dirname(wpath))
             add(f"living:{mid}", "report", f"Living report of research run {mid}", _read(wpath), _mtime(wpath))
@@ -189,6 +195,9 @@ class Recall:
         sig.append(_mtime(str(taste.path)) if taste is not None else 0)
         home = getattr(self.hub, "longmem_home", "")
         sig.append(_mtime(os.path.join(home, "MEMORY.md")) if home else 0)
+        ira_mem = os.path.join(self.hub.cfg.data_dir, "ira", "memories")
+        if os.path.isdir(ira_mem):
+            sig += [_mtime(p) for p in sorted(glob.glob(os.path.join(ira_mem, "*.md")))]
         return tuple(sig)
 
     def fresh(self) -> None:
