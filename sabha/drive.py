@@ -160,7 +160,9 @@ class Drive:
             if not p.is_file() or p.name.startswith("."):
                 continue
             e = self.index.get(p.name)
-            if e is None or e.get("mtime") != p.stat().st_mtime or e.get("status") in ("new", "ingesting"):
+            if e is None or e.get("mtime") != p.stat().st_mtime or e.get("status") in ("new", "ingesting") or (
+                e.get("text_path") and (not Path(e["text_path"]).exists() or not e.get("text_id"))
+            ):
                 self._add(p.name, (e or {}).get("source", "box"))
         for name in [n for n, e in self.index.items() if e.get("source") != "kaggle" and not (self.files / n).exists()
                      and e.get("source") != "cloud"]:
@@ -187,15 +189,20 @@ class Drive:
 
     # ------------------------------------------------------------ uploads
 
-    def put_chunk(self, name: str, offset: int, total: int, data: bytes) -> dict:
+    def put_chunk(self, name: str, offset: int, total: int, data: bytes, *, create_only: bool = False, upload_id: str = "") -> dict:
         """Write one chunk of an upload. The last chunk moves the file in and starts ingest and the cloud push."""
         name = clean_name(name)
         if total <= 0 or total > MAX_FILE:
             raise ApiError(400, f"file size must be 1 byte to {MAX_FILE // 2**30} GB")
         if offset < 0 or offset + len(data) > total:
             raise ApiError(400, "chunk outside the file")
-        part = self.parts / (name + ".part")
+        if create_only and not re.fullmatch(r"[a-zA-Z0-9-]{8,64}", upload_id):
+            raise ApiError(400, "invalid upload ID")
+        part = self.parts / (name + ("." + upload_id if create_only else "") + ".part")
         with self.lock:
+            if create_only and (name in self.index or (self.files / name).exists()):
+                part.unlink(missing_ok=True)
+                raise ApiError(409, f"{name} already exists. Rename the file to keep both.")
             if offset == 0:
                 part.write_bytes(b"")
             elif not part.exists() or part.stat().st_size != offset:
@@ -230,11 +237,8 @@ class Drive:
             raise ApiError(400, "this file belongs to a Kaggle dataset attached to the notebook: detach it there")
         with self.lock:
             self.index.pop(name, None)
-            for p in [self.files / name, *self.cache.glob(slug(Path(name).stem, 60) + "*")]:
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+            self._clear_cache(e)
+            (self.files / name).unlink(missing_ok=True)
         if e.get("synced"):
             self.sync.delete_later(name)
         self._save()
@@ -270,11 +274,17 @@ class Drive:
             e["ingest_s"] = round(time.time() - t0, 1)
             self._changed(e)
 
+    def _clear_cache(self, e: dict) -> None:
+        paths = [e.get("text_path"), *(t.get("parquet") for t in e.get("tables", []))]
+        for path in paths:
+            if path and Path(path).parent.resolve() == self.cache.resolve():
+                Path(path).unlink(missing_ok=True)
+
     def _ingest(self, e: dict) -> None:
         src = self.path_of(e)
         stem = slug(Path(e["name"]).stem, 60)
-        for old in self.cache.glob(stem + "*"):
-            old.unlink(missing_ok=True)
+        self._clear_cache(e)
+        e.pop("warning", None)
         e["tables"], e["pages"], e["text_path"] = [], 0, ""
         ext = e["ext"]
         if ext in (".csv", ".tsv"):
@@ -287,7 +297,7 @@ class Drive:
         elif ext in (".xlsx", ".xlsm", ".xls", ".xlsb", ".ods"):
             self._excel(e, src, stem)
         elif ext == ".pdf":
-            self._pages(e, stem, _pdf_pages(src))
+            self._pages(e, stem, _pdf_pages(src, e))
         elif ext == ".docx":
             pages, tables = _docx(src)
             self._pages(e, stem, pages)
@@ -303,13 +313,17 @@ class Drive:
             self._pages(e, stem, _cut(text))
         unique_tables(self.index, e)
 
+    def _parquet_path(self, e: dict, name: str) -> Path:
+        key = hashlib.sha256(e["name"].encode()).hexdigest()[:20]
+        return self.cache / f"{key}-{name}.parquet"
+
     def _table_name(self, e: dict, stem: str, sheet: str) -> str:
         return stem if not sheet else f"{stem}__{slug(sheet, 30)}"
 
     def _table_duck(self, e: dict, src: Path, stem: str, reader: str, sheet: str = "") -> None:
         import duckdb
         name = self._table_name(e, stem, sheet)
-        out = self.cache / f"{name}.parquet"
+        out = self._parquet_path(e, name)
         con = duckdb.connect()
         try:
             con.execute("SET threads=2")
@@ -328,7 +342,7 @@ class Drive:
             if df is None or df.shape[0] == 0 or df.shape[1] == 0:
                 continue
             name = self._table_name(e, stem, sheet if multi else "")
-            out = self.cache / f"{name}.parquet"
+            out = self._parquet_path(e, name)
             df.write_parquet(out, compression="zstd")
             import duckdb
             con = duckdb.connect()
@@ -347,7 +361,7 @@ class Drive:
         df = pl.DataFrame({c: [r[i] for r in body] for i, c in enumerate(cols)})
         df = numeric_cast(df)
         name = self._table_name(e, stem, label)
-        out = self.cache / f"{name}.parquet"
+        out = self._parquet_path(e, name)
         df.write_parquet(out)
         import duckdb
         con = duckdb.connect()
@@ -358,7 +372,8 @@ class Drive:
 
     def _pages(self, e: dict, stem: str, pages: list[str]) -> None:
         pages = [p for p in pages]
-        out = self.cache / f"{stem}.pages.json"
+        e["text_id"] = hashlib.sha256(e["name"].encode()).hexdigest()[:20]
+        out = self.cache / f"{stem}-{e['text_id']}.pages.json"
         out.write_text(json.dumps([{"n": i + 1, "text": t} for i, t in enumerate(pages)], ensure_ascii=False), "utf-8")
         e["pages"] = len(pages)
         e["chars"] = sum(len(p) for p in pages)
@@ -529,16 +544,44 @@ def _cut(text: str) -> list[str]:
         if len(cur) + len(p) > PAGE_CHARS and cur:
             pages.append(cur.strip())
             cur = ""
-        cur += p + "\n\n"
+        offset = 0
+        while len(p) - offset > PAGE_CHARS:
+            cut = p.rfind(" ", offset + PAGE_CHARS // 2, offset + PAGE_CHARS)
+            if cut < 0:
+                cut = offset + PAGE_CHARS
+            pages.append(p[offset:cut].strip())
+            offset = cut
+        cur += p[offset:] + "\n\n"
     if cur.strip():
         pages.append(cur.strip())
     return pages or [""]
 
 
-def _pdf_pages(src: Path) -> list[str]:
+class _PDFWarnings(logging.Handler):
+    """Record partial extraction without leaking parser messages or other jobs' warnings."""
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.owner = threading.get_ident()
+        self.warned = False
+
+    def emit(self, record):
+        if record.thread == self.owner:
+            self.warned = True
+
+
+def _pdf_pages(src: Path, entry=None) -> list[str]:
     from pypdf import PdfReader
-    r = PdfReader(str(src))
-    return [(pg.extract_text() or "").strip() for pg in r.pages]
+    logger = logging.getLogger("pypdf")
+    handler = _PDFWarnings()
+    logger.addHandler(handler)
+    try:
+        with src.open("rb") as f:
+            pages = [(pg.extract_text() or "").strip() for pg in PdfReader(f).pages]
+        if entry is not None and handler.warned:
+            entry["warning"] = "PDF parser warning. Some text may be missing. Check the original."
+        return pages
+    finally:
+        logger.removeHandler(handler)
 
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"

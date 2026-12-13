@@ -29,7 +29,8 @@ def add_routes(router, hub_of, body_of) -> None:
         if not name:
             raise ApiError(400, "name is required")
         data = await request.read()
-        out = await asyncio.to_thread(hub_of(request).drive.put_chunk, name, offset, total, data)
+        out = await asyncio.to_thread(hub_of(request).drive.put_chunk, name, offset, total, data,
+                                      create_only="upload" in q, upload_id=q.get("upload", ""))
         return web.json_response(out)
 
     async def drive_delete(request):
@@ -89,6 +90,34 @@ def add_routes(router, hub_of, body_of) -> None:
     async def desk_get(request):
         return web.json_response(hub_of(request).desk.detail(request.match_info["id"]))
 
+    async def desk_page(request):
+        hub = hub_of(request)
+        job = hub.desk.job(request.match_info["id"])
+        name = request.query.get("name", "")
+        if job.get("mode") != "review" or name not in job["files"]:
+            raise ApiError(404, "Source is not in this review")
+        try:
+            page = int(request.query.get("page", ""))
+        except ValueError:
+            raise ApiError(400, "Page must be a number")
+        e = hub.drive.get(name)
+        if e.get("status") != "ready" or e.get("mtime") != job["versions"][name]:
+            raise ApiError(409, "Source has changed since review")
+
+        def read():
+            path = Path(e["text_path"])
+            if path.stat().st_size > 64 * 1024**2:
+                raise ApiError(413, "Document is too large for preview")
+            pages = _json.loads(path.read_text("utf-8"))
+            if page < 1 or page > len(pages):
+                raise ApiError(404, "Page not found")
+            return " ".join(pages[page - 1]["text"].split())
+
+        text = await asyncio.to_thread(read)
+        if e is not hub.drive.index.get(name) or e.get("mtime") != job["versions"][name]:
+            raise ApiError(409, "Source has changed since review")
+        return web.json_response({"text": text})
+
     async def desk_stop(request):
         b = await body_of(request)
         return web.json_response(hub_of(request).desk.stop(request.match_info["id"], str(b.get("how") or "finish")))
@@ -126,7 +155,10 @@ def add_routes(router, hub_of, body_of) -> None:
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                 for name in ("report.md", "findings.jsonl", "checks.json", "rewards.jsonl", "tasks.json", "job.json"):
                     if (d / name).exists():
-                        z.write(d / name, name)
+                        if name == "job.json":
+                            z.writestr(name, _json.dumps({k: v for k, v in desk.job(jid).items() if k != "key"}))
+                        else:
+                            z.write(d / name, name)
                 out = d / "work" / "out"
                 for p in out.rglob("*") if out.is_dir() else []:
                     if p.is_file() and p.stat().st_size < 200 * 2**20:
@@ -215,6 +247,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_get("/api/desk/exams", exam_list)
     router.add_get("/api/desk/exams/{id}", exam_get)
     router.add_get("/api/desk/jobs/{id}", desk_get)
+    router.add_get("/api/desk/jobs/{id}/page", desk_page)
     router.add_post("/api/desk/jobs/{id}/stop", desk_stop)
     router.add_post("/api/desk/jobs/{id}/resume", desk_resume)
     router.add_post("/api/desk/jobs/{id}/note", desk_note)

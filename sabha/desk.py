@@ -445,6 +445,8 @@ class Desk:
         self.home.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, dict] = {}
         self.loops: dict[str, asyncio.Task] = {}
+        self.review_slots = asyncio.Semaphore(2)
+        self.review_progress: dict[str, list[dict]] = {}
         self.stops: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, list[dict]] = {}  # one live list per job: the loop, notes and the demo worker share it
         for d in sorted(self.home.iterdir()) if self.home.is_dir() else []:
@@ -531,15 +533,31 @@ class Desk:
         for t in tasks:
             m = self.hub.store.missions.get(t.get("mission_id") or "")
             t["mission_status"] = m.get("status") if m else None
-        return {"job": brief(job), "tasks": tasks, "findings": self.findings(jid), "report": report,
+        sources = self.review_progress.get(jid)
+        if sources is None and job.get("mode") == "review":
+            sources = _read(self.dir(jid) / "review.json", [])
+        return {"job": brief(job), "sources": sources or [],
+                "tasks": tasks, "findings": self.findings(jid), "report": report,
                 "artifacts": self.artifacts(jid), "rewards": self.reward_summary(jid)}
 
     def create(self, body: dict) -> dict:
         goal = str(body.get("goal") or "").strip()[:4000]
-        files = [str(x) for x in (body.get("files") or []) if isinstance(x, str)][:200]
+        review = body.get("mode") == "review"
+        files = body.get("files", [])
+        if not isinstance(files, list) or not all(isinstance(x, str) and x for x in files):
+            raise ApiError(400, "files must be a list of file names")
+        files = list(dict.fromkeys(files))
+        if review and not files:
+            raise ApiError(400, "Select documents to review")
+        if len(files) > 200:
+            raise ApiError(400, "Select at most 200 files per job")
         for f in files:
             self.hub.drive.get(f)  # 404 for a file that is not in the drive
         ready = [e for e in self.hub.drive.index.values() if e.get("status") == "ready" and (not files or e["name"] in files)]
+        if len(ready) > 200:
+            raise ApiError(400, "Select at most 200 files per job")
+        if review and (len(ready) != len(files) or any(e["kind"] != "doc" for e in ready)):
+            raise ApiError(400, "Review needs loaded documents. Use analysis for tables.")
         if not ready:
             raise ApiError(400, "no ready files: upload a table or a document to the drive first (or wait for it to load)")
         try:
@@ -554,6 +572,11 @@ class Desk:
                "workers": workers, "created": now(), "started": now(), "ends_at": self._deadline(hours),
                "status": "running", "phase": "orienting", "wave": 0, "understanding": "", "next": "",
                "notes": [], "error": "", "stats": {}, "workers_ids": [], "key": secrets.token_hex(16), "key_since": 0}
+        if review:
+            job.update(mode="review", phase="reading", synthesis=body.get("synthesis") is True,
+                       versions={e["name"]: e["mtime"] for e in ready},
+                       title=goal[:70] or f"Review of {len(ready)} documents",
+                       stats={"done": 0, "tasks": len(ready)})
         d = self.dir(jid)
         (d / "work" / "out").mkdir(parents=True, exist_ok=True)
         self.jobs[jid] = job
@@ -568,6 +591,8 @@ class Desk:
 
     def note(self, jid: str, text: str) -> dict:
         job = self.job(jid)
+        if job.get("mode") == "review":
+            raise ApiError(400, "Start a new review to change the focus")
         text = str(text or "").strip()[:2000]
         if not text:
             raise ApiError(400, "text must be a non-empty string")
@@ -686,6 +711,14 @@ class Desk:
         job = self.jobs[jid]
         stop = self.stops[jid]
         try:
+            if job.get("mode") == "review":
+                from .desk_review import run
+                try:
+                    async with self.review_slots:
+                        await run(self, job, stop)
+                finally:
+                    self.review_progress.pop(jid, None)
+                return
             await self._wait_models(job, stop)
             self._ensure_workers(job)
             if not job.get("understanding") and not stop.is_set():
@@ -1181,5 +1214,5 @@ def _short_type(t: str) -> str:
 
 
 def brief(job: dict) -> dict:
-    return {k: job.get(k) for k in ("id", "title", "goal", "files", "hours", "workers", "created", "started", "ends_at",
+    return {k: job.get(k) for k in ("id", "title", "goal", "files", "mode", "synthesis", "hours", "workers", "created", "started", "ends_at",
                                     "ended", "status", "phase", "wave", "understanding", "next", "notes", "error", "stats")}

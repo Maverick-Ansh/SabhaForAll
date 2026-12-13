@@ -1,0 +1,28 @@
+﻿# Desk document review
+
+Open Desk, drop files, then choose **Review documents**. Select up to 200 ready documents. Search filters the selection controls. Clear shown and Select shown apply to the filtered list. If a filename already exists, rename the incoming file before retrying. Inspect the loading and failed counts before starting.
+
+Enter a few focus terms or leave the goal empty for general highlights. The default review runs on the Sabha hub without a model or an API key. Existing Drive cloud backup settings still apply. PDF extraction requires pypdf. Word documents containing tables may also require the existing Desk table dependencies. Use **Analyze & build** for spreadsheet analysis.
+
+## Reading the results
+
+- The brief ranks passages using focus terms, English signal words, length and numeric content. It shows recurring terms and examples of possible deadlines, actions, risks and decisions. These categories can miss synonyms or include false positives.
+- Click a numbered source in the brief, then **View page** to see the excerpt highlighted in the extracted text. PDF pages and PowerPoint slides start at one. Text and Word sections are generated during import. Page labels printed on the page may differ.
+- **Sources** searches filenames and selected excerpts. The attention filter includes missing text, empty pages and PDF parser warnings. Check originals for figures, scans and complex layouts. OCR is not included.
+- A duplicate means identical normalized extracted page text. It counts once in the brief. The export retains all source rows.
+- **Export** downloads a ZIP with the report, a CSV of cited excerpts and source records in JSON. Report content comes from uploaded files and may be sensitive. Removing an original does not erase existing job exports.
+- Stop and resume reuse the job checkpoint. On a hub restart the last incomplete group of up to ten documents can run again. A changed source needs a fresh review. The per-document limit is 64 MiB of cached page JSON. The initial import still uses the existing file parsers and limits.
+
+## Optional agent comparison
+
+Enabling model comparison sends the goal and up to two excerpts per distinct document to the configured Desk model in groups of ten. A final comparison uses representative passages from successful groups. Up to 21 model requests can run per 200-document review. Model costs and data handling depend on the configured provider. Use a local model to avoid metered API calls. If the model is unavailable, the extractive brief remains usable.
+
+Only source IDs in the prompt are accepted. The model's interpretation still needs human review. The brief displays up to eight observations. The JSON export includes all accepted observations. Demo mode uses mock models and only shows extracted evidence.
+
+## Validation
+
+Run `python -m pytest tests/test_desk_review.py -q` and `python tests/test_desk.py` from the repository root with Desk dependencies installed.
+
+A local Windows demo run used the [IPCC chapter on oceans and sea level](https://www.ipcc.ch/report/ar6/wg1/downloads/report/IPCC_AR6_WGI_Chapter09.pdf), [Financial Crisis Inquiry Report](https://www.govinfo.gov/content/pkg/GPO-FCIC/pdf/GPO-FCIC.pdf) and [9/11 Commission Report](https://www.9-11commission.gov/report/911Report.pdf). These PDFs cover 1,400 pages. The other 197 files were seven-page text slices drawn from those reports. This exercises batch handling and overlapping passages. It does not simulate 200 independent large PDFs.
+
+The run took 99.5 seconds including local HTTP upload, ingestion, stop and resume, review and export checks. All 1,000 excerpts matched whitespace-normalized text on the cited extracted pages. Two sources had warnings or empty pages. These measurements describe one run on a local machine. They measure extraction and matching, not interpretation quality or OCR accuracy.

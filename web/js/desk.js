@@ -18,10 +18,11 @@ const tokenQ = () => `token=${enc(getToken() || '')}`;
 
 async function uploadFile(file, onProgress) {
   let off = 0, last = null;
+  const upload = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
   if (!file.size) throw new Error('empty file');
   while (off < file.size) {
     const blob = file.slice(off, off + CHUNK);
-    const res = await fetch(`/api/drive/upload?name=${enc(file.name)}&offset=${off}&total=${file.size}`, {
+    const res = await fetch(`/api/drive/upload?name=${enc(file.name)}&upload=${upload}&offset=${off}&total=${file.size}`, {
       method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/octet-stream' } });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `${res.status}`);
@@ -50,7 +51,7 @@ export function createDesk() {
   // ---------- header
   const head = h('header.dk-head', null,
     h('div.dk-title', null, h('h1', null, 'Desk'),
-      h('p', null, 'Drop your spreadsheets and documents. The agents work on them for hours: they compute, check and build, and every finding carries its proof.')));
+      h('p', null, 'Review a collection of documents or ask agents to investigate your data.')));
 
   // ---------- the drive
   const fileInput = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { addFiles(fileInput.files); fileInput.value = ''; } });
@@ -69,20 +70,44 @@ export function createDesk() {
     h('div.dk-sec-h', null, h('h2', null, 'Your files'), h('span.dk-sec-n')),
     drop, cloud, fileList);
 
+  const batch = h('div.dk-hint', { role: 'status' });
+  const findFile = h('input.input', { type: 'search', placeholder: 'Find a file', 'aria-label': 'Find a file', oninput: paintDrive });
+  fileList.before(batch, findFile);
+  let uploading = false, drawTimer;
+  function scheduleDrive() {
+    if (!drawTimer) drawTimer = setTimeout(() => { drawTimer = null; paintDrive(); }, 180);
+  }
+
   async function addFiles(list) {
-    for (const f of Array.from(list || [])) {
-      uploads.set(f.name, { pct: 0, err: '' });
-      paintDrive();
-      try {
-        await uploadFile(f, (p) => { uploads.get(f.name).pct = p; paintDrive(); });
-        uploads.delete(f.name);
-        toast(`${f.name} added`, { tone: 'mint', sub: 'loading it for the agents' });
-      } catch (e) {
-        uploads.get(f.name).err = String(e.message || e);
-        toast(`Upload failed: ${f.name}`, { tone: 'coral', sub: String(e.message || e) });
+    const files = Array.from(list || []);
+    if (!files.length) return;
+    if (uploading) return toast('Wait for this upload to finish', { tone: 'sun' });
+    uploading = true;
+    const queue = files.map((file, i) => ({ file, i, pct: 0, err: '' }));
+    uploads.clear();
+    for (const item of queue) uploads.set(item.i, item);
+    let done = 0, failed = 0;
+    const update = () => setText(batch, `${done} of ${files.length} uploaded · ${failed} failed · ${queue.length} queued`);
+    update();
+    async function send() {
+      while (queue.length) {
+        const item = queue.shift();
+        try {
+          await uploadFile(item.file, p => { item.pct = p; scheduleDrive(); });
+          uploads.delete(item.i);
+          done++;
+        } catch (e) {
+          item.err = String(e.message || e);
+          failed++;
+        }
+        update();
+        scheduleDrive();
       }
-      refresh();
     }
+    await Promise.all([send(), send(), send()]);
+    uploading = false;
+    toast(`${done} uploaded · ${failed} failed`, { tone: failed ? 'sun' : 'mint' });
+    refresh();
   }
 
   function paintCloud(sync) {
@@ -133,12 +158,13 @@ export function createDesk() {
     setText(driveCard.querySelector('.dk-sec-n'), files.length ? `${files.length} · ${fmtBytes(data.drive.bytes || 0)}` : '');
     paintCloud(data.drive.sync);
     const rows = [];
-    for (const [name, u] of uploads) {
+    for (const u of uploads.values()) {
+      const name = u.file.name;
       rows.push(h('div.dk-file.up', null, h('span.dk-file-ic', null, icon('up', 15)),
         h('div.dk-file-b', null, h('div.dk-file-n', null, name),
-          u.err ? h('div.dk-file-m.bad', null, u.err) : h('div.dk-bar', null, h('i', { style: { width: `${Math.round(u.pct * 100)}%` } })))));
+          u.err ? h('div.dk-file-m.bad', null, u.err, !uploading ? h('button.btn.sm', { onclick: () => addFiles([...uploads.values()].map(x => x.file)) }, 'Retry failed') : null) : h('div.dk-bar', null, h('i', { style: { width: `${Math.round(u.pct * 100)}%` } })))));
     }
-    for (const f of files) rows.push(fileRow(f));
+    for (const f of files) if (f.name.toLowerCase().includes(findFile.value.toLowerCase())) rows.push(fileRow(f));
     if (!rows.length) rows.push(h('div.dk-empty', null, 'No files yet.'));
     replace(fileList, ...rows);
   }
@@ -175,22 +201,51 @@ export function createDesk() {
   let draftGoal = '', draftHours = 1, draftWorkers = 3, lastReadyKey = '';
   let draftNote = '', lastJobSig = '';
 
+  let mode = '', synthesis = false, query = '';
+  const excluded = new Set();
   function composer() {
-    const ready = (data && data.drive.files || []).filter((f) => f.status === 'ready');
-    const picked = new Set(ready.map((f) => f.name));
+    const all = data?.drive.files || [];
+    const docs = all.filter(f => f.kind === 'doc');
+    const review = mode ? mode === 'review' : docs.length > 0 && !all.some(f => f.kind === 'table');
+    const ready = all.filter(f => f.status === 'ready' && (!review || f.kind === 'doc'));
+    const picked = new Set(ready.filter(f => !excluded.has(f.name)).map(f => f.name));
     const goal = h('textarea.textarea.dk-goal', {
-      rows: 3,
-      placeholder: 'What should the agents get out of these files?  e.g. "Find where we lose money or break the expense policy, and what to fix first."  Leave it empty and they decide what matters.',
+      rows: 3, 'aria-label': 'Job goal',
+      placeholder: review ? 'Optional focus, e.g. renewal dates, payment terms or risks' : 'What should the agents investigate or build?',
       oninput: () => { draftGoal = goal.value; },
     });
     goal.value = draftGoal;
-    const chips = h('div.dk-chips', null, ready.map((f) => {
-      const b = h('button.dk-chip', { 'aria-pressed': 'true', title: f.name, onclick: () => {
-        if (picked.has(f.name)) picked.delete(f.name); else picked.add(f.name);
-        b.setAttribute('aria-pressed', String(picked.has(f.name)));
-      } }, icon(KIND_ICON[f.kind] || 'file', 12), truncate(f.name, 34));
-      return b;
-    }));
+    const count = h('span.dk-hint', { role: 'status' });
+    const chips = h('div.dk-chips');
+    const search = h('input.input', { type: 'search', placeholder: 'Filter sources by name', 'aria-label': 'Filter sources', value: query,
+      oninput: () => { query = search.value; render(); } });
+    const shown = () => ready.filter(f => f.name.toLowerCase().includes(query.toLowerCase()));
+    function select(name, on) {
+      if (on) { picked.add(name); excluded.delete(name); }
+      else { picked.delete(name); excluded.add(name); }
+    }
+    function update() {
+      setText(count, `${picked.size} of ${ready.length} selected · 200 max`);
+      start.disabled = !picked.size || picked.size > 200;
+    }
+    function render() {
+      replace(chips, shown().map(f => {
+        const b = h('button.dk-chip', { 'aria-pressed': String(picked.has(f.name)), title: f.name, onclick: () => {
+          select(f.name, !picked.has(f.name));
+          b.setAttribute('aria-pressed', String(picked.has(f.name)));
+          update();
+        } }, icon(KIND_ICON[f.kind] || 'file', 12), truncate(f.name, 34));
+        return b;
+      }));
+      update();
+    }
+    function bulk(on) {
+      for (const f of shown()) {
+        if (on && picked.size >= 200) break;
+        select(f.name, on);
+      }
+      render();
+    }
     const seg = (items, cur, set) => {
       const s = h('div.seg', null, items.map(([v, label]) => h('button', { 'aria-pressed': String(v === cur), onclick: (e) => {
         for (const b of s.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b === e.currentTarget));
@@ -200,24 +255,39 @@ export function createDesk() {
     };
     const start = h('button.btn.brand.dk-start', { onclick: async () => {
       if (!picked.size) { toast('Pick at least one file', { tone: 'sun' }); return; }
+      if (uploading) return toast('Wait for the batch to finish uploading', { tone: 'sun' });
       start.disabled = true;
       try {
-        const j = await post('/api/desk/jobs', { goal: goal.value.trim(), files: [...picked], hours: draftHours, workers: draftWorkers });
+        const j = await post('/api/desk/jobs', { mode: review ? 'review' : 'analysis', synthesis, goal: goal.value.trim(), files: [...picked], hours: review ? 1 : draftHours, workers: draftWorkers });
         draftGoal = '';
         toast('The desk is at work', { tone: 'mint', sub: j.title });
         openJob(j.id);
       } catch (e) { toast('Could not start', { tone: 'coral', sub: e.message }); }
       start.disabled = false;
-    } }, icon('play', 13), 'Start working');
+    } }, icon('play', 13), review ? 'Review documents' : 'Start working');
+    render();
+    const pending = all.filter(f => ['new', 'ingesting'].includes(f.status)).length;
+    const failed = all.filter(f => f.status === 'failed').length;
     return h('div.card.dk-new', null,
       h('div.dk-sec-h', null, h('h2', null, 'New job')),
-      ready.length ? null : h('div.dk-hint', null, 'Add a file first: it appears here once it is loaded.'),
+      seg([['review', 'Review documents'], ['analysis', 'Analyze & build']], review ? 'review' : 'analysis', v => {
+        mode = v;
+        replace(compSlot, composer());
+      }),
+      h('p.dk-hint', null, review ? 'Read up to 200 documents. Get key passages, risks, decisions and deadlines with page references. Tables use Analyze & build.' :
+        'Agents investigate your files with SQL and Python, verify findings and build deliverables.'),
       goal,
-      ready.length ? h('div.dk-field', null, h('label', null, 'Files'), chips) : null,
-      h('div.dk-field.row', null,
-        h('div', null, h('label', null, 'How long'), seg(LENGTHS, draftHours, (v) => { draftHours = v; })),
-        h('div', null, h('label', null, 'Agents'), seg([[1, '1'], [2, '2'], [3, '3'], [4, '4']], draftWorkers, (v) => { draftWorkers = v; }))),
-      h('div.dk-new-foot', null, h('span.dk-hint', null, 'They plan tasks, run SQL and Python, build files under out/, and the hub re-checks every number.'), start));
+      review ? h('label.dk-opt', null, h('input', { type: 'checkbox', checked: synthesis, onchange: e => { synthesis = e.target.checked; } }),
+        'Ask the configured model to compare excerpts. Model usage may incur costs.') : null,
+      pending || failed ? h('p.dk-hint', null, `${pending} loading · ${failed} failed. Only selected, ready files will be included.`) : null,
+      ready.length ? h('div.dk-field', null,
+        h('div.dk-tools', null, count, h('button.btn.sm', { onclick: () => bulk(true) }, 'Select shown'),
+          h('button.btn.sm', { onclick: () => bulk(false) }, 'Clear shown')), search, chips) :
+        h('p.dk-hint', null, review ? 'Add a PDF, DOCX, PPTX or text document to begin.' : 'Add a file to begin.'),
+      review ? null : h('div.dk-field.row', null,
+        h('div', null, h('label', null, 'How long'), seg(LENGTHS, draftHours, v => { draftHours = v; })),
+        h('div', null, h('label', null, 'Agents'), seg([[1, '1'], [2, '2'], [3, '3'], [4, '4']], draftWorkers, v => { draftWorkers = v; }))),
+      h('div.dk-new-foot', null, h('span.dk-hint', null, review ? 'Local extraction · CSV and JSON included' : 'Findings include reproducible evidence.'), start));
   }
 
   function jobCard(j) {
@@ -225,7 +295,7 @@ export function createDesk() {
     return h('button.card.dk-job', { type: 'button', onclick: () => openJob(j.id) },
       h('div.dk-job-top', null, statusPill(j), h('span.dk-job-when', null, fmtAgo(j.created))),
       h('div.dk-job-t', null, j.title),
-      h('div.dk-job-s', null, `${s.verified || 0} verified of ${s.findings || 0} findings · ${s.done || 0}/${s.tasks || 0} tasks · ${s.artifacts || 0} files`));
+      h('div.dk-job-s', null, j.mode === 'review' ? `${s.done}/${s.tasks} documents · ${s.errors || 0} unreadable` : `${s.verified || 0} verified of ${s.findings || 0} findings · ${s.done || 0}/${s.tasks || 0} tasks · ${s.artifacts || 0} files`));
   }
 
   function statusPill(j) {
@@ -236,7 +306,7 @@ export function createDesk() {
   function paintRight() {
     if (openId) { paintJob(); return; }
     const jobs = (data && data.jobs) || [];
-    const readyKey = ((data && data.drive && data.drive.files) || []).filter((f) => f.status === 'ready').map((f) => f.name).join('|');
+    const readyKey = ((data && data.drive && data.drive.files) || []).map(f => f.name + ':' + f.status).join('|');
     if (right.firstChild !== compSlot) replace(right, compSlot, jobsHead, jobsSlot);
     if (!compSlot.firstChild || (readyKey !== lastReadyKey && !compSlot.contains(document.activeElement))) {
       lastReadyKey = readyKey;
@@ -268,15 +338,17 @@ export function createDesk() {
         try { await post(`/api/desk/jobs/${enc(j.id)}/note`, { text }); toast('Sent to the desk', { tone: 'mint' }); load(); } catch (er) { toast('Not sent', { tone: 'coral', sub: er.message }); }
       } });
     note.value = draftNote;
-    const actions = live ? [
-      j.status === 'running' ? h('button.btn.sm', { onclick: () => stop('finish'), title: 'Start no new tasks; let running ones finish, then write the final report' }, icon('check', 13), 'Finish') : null,
+    const review = j.mode === 'review';
+    const actions = review && !live && j.status === 'finished' ? [] : live ? [
+      !review && j.status === 'running' ? h('button.btn.sm', { onclick: () => stop('finish'), title: 'Start no new tasks; let running ones finish, then write the final report' }, icon('check', 13), 'Finish') : null,
       h('button.btn.sm.danger', { onclick: () => stop('now') }, icon('stop', 12), 'Stop now'),
-    ] : [h('button.btn.sm', { onclick: async () => { try { await post(`/api/desk/jobs/${enc(j.id)}/resume`, { hours: 1 }); load(); } catch (e) { toast('Could not resume', { tone: 'coral', sub: e.message }); } } }, icon('play', 12), 'Work 1 h more')];
+    ] : [h('button.btn.sm', { onclick: async () => { try { await post(`/api/desk/jobs/${enc(j.id)}/resume`, { hours: 1 }); load(); } catch (e) { toast('Could not resume', { tone: 'coral', sub: e.message }); } } }, icon('play', 12), review ? 'Resume review' : 'Work 1 h more')];
     const mean = detail.rewards && detail.rewards.mean != null ? Math.round(detail.rewards.mean * 100) : null;
-    const tabs = [['report', 'Report'], ['findings', `Findings ${s.findings || 0}`], ['tasks', `Tasks ${s.tasks || 0}`], ['files', `Files ${s.artifacts || 0}`]];
+    const tabs = review ? [['report', 'Brief'], ['sources', `Sources ${detail.sources.length}`], ['files', 'Files']] : [['report', 'Report'], ['findings', `Findings ${s.findings || 0}`], ['tasks', `Tasks ${s.tasks || 0}`], ['files', `Files ${s.artifacts || 0}`]];
     const seg = h('div.seg.dk-tabs', null, tabs.map(([k, label]) => h('button', { 'aria-pressed': String(k === pane), onclick: () => { pane = k; paintJob(true); } }, label)));
     const body = h('div.dk-pane');
     if (pane === 'report') paintReport(body);
+    else if (pane === 'sources') paintSources(body);
     else if (pane === 'findings') paintFindings(body);
     else if (pane === 'tasks') paintTasks(body);
     else paintFiles(body);
@@ -289,13 +361,15 @@ export function createDesk() {
           j.wave ? h('span.dk-jv-left', null, `wave ${j.wave}`) : null),
         h('h2.dk-jv-t', null, j.title),
         j.goal && j.goal !== j.title ? h('p.dk-jv-goal', null, j.goal) : null,
+        review ? h('div.dk-stats', null, stat(`${s.done}/${s.tasks}`, 'processed'), !live ? [
+          stat(s.readable || 0, 'distinct', 'mint'), stat(s.duplicates || 0, 'duplicates'), stat(s.errors || 0, 'unreadable', 'coral'), stat(s.warnings || 0, 'check original', 'sun')] : null) :
         h('div.dk-stats', null,
           stat(s.verified || 0, 'verified', 'mint'), stat(s.partial || 0, 'partly', 'sun'), stat(s.unverified || 0, 'not verified', 'coral'),
           stat(`${s.done || 0}/${s.tasks || 0}`, 'tasks done'), stat(s.artifacts || 0, 'files built'),
           mean != null ? stat(`${mean}%`, 'proof score', null, 'Mean task reward: how much of what the agents claimed the hub could reproduce') : null),
         j.next ? h('div.dk-next', null, h('b', null, 'Now: '), j.next) : null,
         j.error ? h('div.dk-cloud-err', null, j.error) : null,
-        note),
+        review ? (!live && j.synthesis && !s.observations ? h('p.dk-hint', null, 'No model observations available. Showing source excerpts.') : null) : note),
       seg, body);
     if (right.firstChild !== jobEl) replace(right, jobEl);
   }
@@ -308,15 +382,75 @@ export function createDesk() {
     try { await post(`/api/desk/jobs/${enc(openId)}/stop`, { how }); load(); } catch (e) { toast('Could not stop', { tone: 'coral', sub: e.message }); }
   }
 
+  let sourceQuery = '', sourceFilter = '';
+  async function showPage(row, passage) {
+    const dialog = h('dialog.dk-page', { 'aria-label': 'Source page' });
+    const text = h('p', null, 'Loading…');
+    dialog.append(h('div.dk-sec-h', null, h('b', null, row.name + ' · p. ' + passage.page),
+      h('button.btn.sm', { onclick: () => dialog.close() }, 'Close')), text);
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+    try {
+      const page = await get(`/api/desk/jobs/${enc(openId)}/page?name=${enc(row.name)}&page=${passage.page}`);
+      const at = page.text.indexOf(passage.quote);
+      if (at < 0) return setText(text, 'Excerpt unavailable. Check the original document.');
+      const mark = h('mark', null, passage.quote);
+      replace(text, page.text.slice(0, at), mark, page.text.slice(at + passage.quote.length));
+      if (dialog.open) mark.scrollIntoView({ block: 'center' });
+    } catch (e) { setText(text, e.message); }
+  }
+
+  function paintSources(body) {
+    const rows = detail.sources || [];
+    const list = h('div.dk-sources');
+    const search = h('input.input', { type: 'search', value: sourceQuery, 'aria-label': 'Search excerpts',
+      placeholder: 'Search by filename, [source number] or excerpt', oninput: () => { sourceQuery = search.value; draw(); } });
+    const filters = h('select.input', { 'aria-label': 'Filter excerpts', onchange: e => { sourceFilter = e.target.value; draw(); } },
+      ['', 'Deadline', 'Action', 'Risk', 'Decision', 'Duplicates', 'Needs attention'].map(v =>
+        h('option', { value: v, selected: sourceFilter === v }, v || 'All sources')));
+    function draw() {
+      const cards = [];
+      const q = sourceQuery.trim().toLowerCase();
+      for (const r of rows) {
+        const title = `[${r.id}] ${r.name}`;
+        const evidence = (r.evidence || []).filter(e => !sourceFilter || ['Duplicates', 'Needs attention'].includes(sourceFilter) || e.tags.includes(sourceFilter));
+        if (sourceFilter === 'Duplicates' && !r.duplicate) continue;
+        if (sourceFilter === 'Needs attention' && !(r.error || r.blank || r.warning)) continue;
+        if (!evidence.length && !['', 'Needs attention'].includes(sourceFilter)) continue;
+        if (/^\[\d+\]$/.test(q) ? q !== '[' + r.id + ']' :
+            !title.toLowerCase().includes(q) && !evidence.some(e => e.quote.toLowerCase().includes(q))) continue;
+        cards.push(h('details.card.dk-source', { open: Boolean(q) },
+          h('summary', null, title, r.warning ? h('span.dk-hint', null, r.warning) : null, h('span.dk-hint', null, r.error || (r.duplicate ? `Same text as [${r.duplicate}]` :
+            `${r.pages} pages${r.blank ? ' · ' + r.blank + ' without text' : ''}`))),
+          evidence.map(e => h('blockquote', null, h('b', null, [`p. ${e.page}`, ...e.tags].join(' · ')), e.quote,
+            h('button.btn.sm', { onclick: () => showPage(r, e) }, 'View page')))));
+      }
+      replace(list, h('p.dk-hint', { role: 'status' }, `${cards.length} matching sources`), cards);
+    }
+    body.append(h('div.dk-tools', null, search, filters), list);
+    draw();
+  }
+
   function paintReport(body) {
     const j = detail.job;
     if (!detail.report) {
-      body.append(h('div.card.dk-report', null, h('div.dk-empty', null, j.understanding ? 'The first report comes after the first wave of tasks.' : 'Reading the files and planning the first tasks…'),
+      body.append(h('div.card.dk-report', null, h('div.dk-empty', null, j.mode === 'review' ? 'View Sources for processed documents.' : j.understanding ? 'The first report comes after the first wave of tasks.' : 'Reading the files and planning the first tasks…'),
         j.understanding ? h('p.dk-und', null, h('b', null, 'What the lead understood: '), j.understanding) : null));
       return;
     }
     const md = h('div.md.dk-md');
-    renderInto(md, detail.report);
+    if (j.mode === 'review') {
+      for (const line of detail.report.split('\n')) {
+        if (line === '## Source index') break;
+        if (line.startsWith('#')) md.append(h(line.startsWith('##') ? 'h2' : 'h1', null, line.replace(/^#+ /, '')));
+        else if (line) {
+          const parts = line.replace(/^- /, '').split(/(\[\d+\])/g);
+          md.append(h('p', null, parts.map(part => /^\[\d+\]$/.test(part) ?
+            h('button.btn.sm', { onclick: () => { sourceQuery = part; sourceFilter = ''; pane = 'sources'; paintJob(true); } }, part) : part)));
+        }
+      }
+    } else renderInto(md, detail.report);
     body.append(listenBar(j), h('div.card.dk-report', null, md));
   }
 
@@ -429,6 +563,7 @@ export function createDesk() {
 
   // ---------- data
   function openJob(id) {
+    sourceQuery = sourceFilter = '';
     openId = id; detail = null; pane = 'report'; filter = 'all'; lastJobSig = ''; draftNote = '';
     const want = id ? `#/desk/${id}` : '#/desk';
     if (location.hash !== want) history.replaceState(null, '', want);
@@ -440,7 +575,11 @@ export function createDesk() {
     clearTimeout(timer);
     try {
       data = await get('/api/desk');
-      if (openId) detail = await get(`/api/desk/jobs/${enc(openId)}`);
+      if (openId && !(detail?.job.id === openId && detail.job.mode === 'review' && detail.job.status === 'finished')) {
+        const id = openId;
+        const result = await get(`/api/desk/jobs/${enc(id)}`);
+        if (id === openId) detail = result;
+      }
       paintDrive();
       paintRight();
     } catch (e) {
