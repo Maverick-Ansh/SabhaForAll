@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sabha — Your AI council on free GPUs</title>
+<meta name="description" content="Run eight AI studios on Kaggle, Colab or your own Linux machine. Explore Sabha and copy a launch cell.">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=Geist+Mono&amp;display=swap" rel="stylesheet">
+<style>
+:root{--paper:#fff;--studio:#f6f6f6;--ink:#1a1a1a;--body:#474747;--muted:#707070;--line:#e0e0e0;--dot:#e6e6e6;--brand:#3e57da;--tint:#eef1fd;--ease:cubic-bezier(.16,1,.3,1);--mono:"Geist Mono",monospace;scroll-behavior:smooth}
+.dark,.night{--paper:#0a0504;--studio:#120b09;--ink:#f2f2f2;--body:#cccaca;--muted:#a39f9e;--line:#ffffff21;--dot:#ffffff12;--brand:#aab9ff;--tint:#232744;color-scheme:dark}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,figure,pre{margin:0}
+body{background:var(--paper);color:var(--ink);font:16px/1.55 Geist,Arial,sans-serif}
+button,a{font:inherit;color:inherit;cursor:pointer;text-decoration:none;transition:color .25s,background .25s}
+button{border:0;padding:0;background:none}
+a:hover,button:hover{color:var(--brand)}
+:focus-visible{outline:2px solid var(--brand);outline-offset:3px}
+.wrap{width:min(89%,1376px);margin:auto}
+.row,.logo,.btn,nav,header .wrap,footer .wrap,figcaption,.bar{display:flex;align-items:center;gap:22px}
+header .wrap,footer .wrap,figcaption,.bar{justify-content:space-between}
+header,.bar{border-bottom:1px solid var(--line)}
+header .wrap{height:80px;font-size:14px}
+.logo{font-size:25px;font-weight:600;letter-spacing:-1.3px;gap:9px}
+.logo img{width:37px}
+nav{gap:clamp(20px,3vw,54px)}
+.btn{display:inline-flex;justify-content:center;border:1px solid var(--line);background:var(--paper);padding:0 20px;height:49px;gap:20px;font-size:14px;font-weight:500;border-radius:4px}
+.solid{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.solid:hover{background:var(--brand);color:var(--paper);border-color:var(--brand)}
+header .btn{height:39px;padding:0 16px}
+#theme{display:grid;place-items:center;width:32px;height:38px}
+.hero{background:radial-gradient(var(--dot) .8px,transparent 1px) center/18px 18px;border-bottom:1px solid var(--line)}
+.hero .wrap{display:grid;grid-template-columns:44% 56%;align-items:center;min-height:clamp(640px,78vh,880px);padding:54px 0}
+.eyebrow,small,code,pre,.station,figcaption,.bar,th{font:12px/1.5 var(--mono)}
+.eyebrow,small,th{letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+.eyebrow{display:flex;align-items:center;gap:15px;color:var(--brand)}
+.eyebrow:before{content:"";width:30px;height:1px;background:currentColor}
+h1,h2,h3{font-weight:500;line-height:1.03;letter-spacing:-.06em}
+h1{font-size:clamp(72px,7.65vw,120px);margin:29px 0;letter-spacing:-.078em}
+em{color:var(--brand);font-style:normal}
+p{color:var(--body)}
+.intro{font-size:clamp(17px,1.36vw,21px);max-width:415px;letter-spacing:-.02em}
+.actions{margin-top:34px;gap:12px;flex-wrap:wrap}
+figure{min-width:0}
+#sphere{position:relative;aspect-ratio:1.32}
+canvas{width:100%;height:100%;display:block}
+.point{position:absolute;width:26px;height:26px;transform:translate(-50%,-50%)}
+.station{position:absolute;transform:translateY(-50%);padding:8px 4px;background:var(--paper);letter-spacing:-.04em;font-size:clamp(11px,.95vw,15px)}
+.station[aria-pressed=true]{color:white;background:#3e57da;padding-inline:9px}
+figcaption{border-top:1px solid var(--line);padding:17px 0 0;gap:10px;color:var(--body)}
+figcaption a{flex:1}
+#pause{width:32px;height:32px;border:1px solid var(--line);background:var(--paper)}
+section{padding:94px 0}
+h2{font-size:clamp(43px,5vw,80px);margin:21px 0 50px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line)}
+.grid article{padding:25px 22px 0;border-left:1px solid var(--line)}
+.grid article:first-child{padding-left:0;border:0}
+h3{font-size:31px;margin:32px 0 14px}
+.grid p{font-size:15px}
+.night{background:var(--paper);color:var(--ink)}
+.rail{display:flex;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+.rail button{flex:1;padding:16px 6px;color:var(--muted);white-space:nowrap}
+.rail button:hover,.rail button[aria-pressed=true]{box-shadow:inset 0 -2px var(--brand);color:var(--brand);background:var(--tint)}
+.stage,.launch{display:grid;grid-template-columns:32% 1fr;gap:6%;align-items:center;margin-top:44px}
+.stage h3{font-size:44px;margin-top:14px}
+.panel{min-width:0;border:1px solid var(--line);background:var(--studio)}
+.bar{padding:14px 20px;gap:10px}
+#demo{min-height:294px;display:grid;grid-template-columns:27% 1fr;font-size:14px}
+.choices{padding:20px 10px;border-right:1px solid var(--line)}
+.choices button{padding:10px;display:flex;align-items:center;text-align:left;width:100%;gap:7px;overflow-wrap:anywhere}
+.choices img{width:23px}
+.choices button[aria-pressed=true]{background:var(--tint);color:var(--brand)}
+#sample{padding:24px;display:flex;flex-direction:column;justify-content:center;gap:14px;min-width:0;overflow-wrap:anywhere}
+#sample img{height:146px;object-fit:contain}
+#sample strong{font-size:21px;letter-spacing:-.035em;font-weight:500}
+#sample code{white-space:pre-wrap;color:var(--brand)}
+#sample svg{height:135px;width:100%}
+mark{color:inherit;background:#3e57da66}
+.launch{align-items:start}
+ol{padding-left:21px;margin:0 0 25px}
+li{margin-bottom:13px;padding-left:6px}
+li::marker{color:var(--brand);font:13px var(--mono)}
+label{display:block;padding:7px 0;font-size:14px;cursor:pointer}
+input{accent-color:var(--brand);margin-right:10px}
+pre{padding:22px;white-space:pre-wrap;overflow-wrap:anywhere;min-height:225px;line-height:1.8;font-size:13px}
+.bar button[aria-pressed=true],.links a{color:var(--brand)}
+#copy{margin-left:auto;border:1px solid var(--line);padding:6px 12px}
+.links{flex-wrap:wrap;font-size:14px;margin-top:20px}
+#hardware{background:var(--studio)}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{border-bottom:1px solid var(--line);padding:19px 12px 19px 0}
+td:last-child{color:var(--body)}
+#hardware p{margin-top:28px;max-width:790px}
+footer .wrap{padding:38px 0;font-size:14px;flex-wrap:wrap}
+[hidden]{display:none!important}
+@media(max-width:1050px){
+.hero .wrap{grid-template-columns:1fr;padding:70px 0;gap:32px}
+figure{width:min(100%,700px);margin:auto}
+.intro{max-width:540px}
+.grid{grid-template-columns:1fr 1fr;gap:30px}
+.grid article{border:0;padding-left:0}
+.stage,.launch{grid-template-columns:1fr;gap:30px}
+nav{gap:15px}
+}
+@media(max-width:800px){
+nav{display:none}
+header .wrap{height:66px}
+.rail button{flex:1 0 25%;font-size:14px}
+#platform button{flex-basis:50%}
+section{padding:62px 0}
+h2{margin-bottom:32px}
+}
+@media(max-width:560px){
+.wrap{width:91%}
+h1{font-size:16vw}
+.hero .wrap{padding:48px 0 28px}
+.actions{gap:8px}
+.btn{padding:0 12px;gap:9px;font-size:13px}
+.row{gap:12px}
+.station{font-size:10px;padding:5px 2px}
+.station[aria-pressed=true]{padding-inline:4px}
+figcaption{font-size:11px;min-height:65px}
+.grid,#demo{grid-template-columns:1fr}
+.grid{gap:0}
+.grid article{padding:22px 0;border-bottom:1px solid var(--line)}
+h3{margin-top:8px}
+.choices{display:flex;flex-wrap:wrap;padding:8px;border:0;border-bottom:1px solid var(--line)}
+.choices button{width:auto;padding:7px;font-size:12px}
+#sample{padding:18px;min-height:234px}
+.bar,pre{padding:13px;font-size:11px}
+td,th{font-size:12px;padding-right:6px;overflow-wrap:anywhere}
+footer .row{flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){:root{scroll-behavior:auto}*{transition:none!important}}
+</style>
+<link rel="stylesheet" href="launch.css">
+</head>
+<body id="top">
+<header><div class="wrap">
+<a class="logo" href="#top"><img src="icon.svg" alt="">Sabha</a>
+<nav><a href="#studios">Studios</a><a href="#architecture">Architecture</a><a href="#hardware">Hardware</a><a href="https://github.com/Maverick-Ansh/SabhaForAll">GitHub ↗</a></nav>
+<div class="row"><button id="theme" aria-label="Dark theme" aria-pressed="false"><svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" fill="none"><circle cx="10" cy="10" r="8"/><path d="M10 2a8 8 0 0 0 0 16Z" fill="currentColor"/></svg></button><a class="btn solid" href="#launch">Launch <span>↓</span></a></div>
+</div></header>
+<main>
+<div class="hero"><div class="wrap">
+<div>
+<div class="eyebrow">Sabha · Open release</div>
+<h1>No GPU?<br><em>Same here.</em></h1>
+<p class="intro">Your agents sit in session. You hold the floor. Run an eight-studio AI council on free Kaggle or Colab GPUs from one private link.</p>
+<div class="row actions"><a class="btn solid" href="#launch">Launch in 2 cells <span>↓</span></a><a class="btn" href="https://github.com/Maverick-Ansh/SabhaForAll">Read on GitHub <span>↗</span></a></div>
+</div>
+<figure aria-label="Council sphere">
+<div id="sphere"><canvas aria-hidden="true"></canvas><div id="sphereControls"></div></div>
+<figcaption><em id="count"></em><a href="#studios" id="caption"></a><button id="pause" aria-label="Pause rotation">Ⅱ</button></figcaption>
+</figure>
+</div></div>
+<section id="architecture" class="wrap">
+<div class="eyebrow">01 / Architecture</div>
+<h2>One council, many machines.</h2>
+<div class="grid">
+<article><small>01</small><h3>Borrow</h3><p>Start on a Colab T4 or two Kaggle T4s. Pool more machines behind one endpoint, <code>/api/fleet/v1</code>.</p></article>
+<article><small>02</small><h3>Orchestrate</h3><p>Give <code>dsh</code> agents a task across eight studios. Connect them into reusable graphs in MakeYourWorkFlow.</p></article>
+<article><small>03</small><h3>Verify</h3><p>Trace a map back to code, read a research chapter or match a Desk excerpt to its source and check the file’s hash.</p></article>
+<article><small>04</small><h3>Persist</h3><p>Start without an API token. Add Hugging Face storage for saved work or sync research results to your Git repository.</p></article>
+</div>
+</section>
+<section id="studios" class="night"><div class="wrap">
+<div class="eyebrow">02 / Studios</div>
+<h2>Eight ways to work.</h2>
+<div class="rail" id="tabs" role="group" aria-label="Studios"></div>
+<div class="stage">
+<div><small id="mode"></small><h3 id="name"></h3><p id="description"></p></div>
+<div class="panel"><div class="bar"><span id="path"></span><small>Preview</small></div><div id="demo"><div class="choices"></div><div id="sample" aria-live="polite"></div></div></div>
+</div>
+</div></section>
+<section id="launch" class="wrap">
+<div class="eyebrow">03 / Launch</div>
+<h2>Two cells. One link. <em>Free GPUs.</em></h2>
+<div class="rail" id="platform" role="group" aria-label="Hardware"></div>
+<div class="launch">
+<div><a id="open" target="_blank" rel="noopener"></a><ol id="steps"></ol>
+<div id="extras"><small>Optional setup · Cell 1</small>
+<label><input type="checkbox" value="HF_TOKEN">Cloud sync · HF_TOKEN</label>
+<label><input type="checkbox" value="TAVILY_API_KEY">Tavily search</label>
+<label><input type="checkbox" value="NTFY_TOPIC">ntfy alerts</label>
+</div></div>
+<div class="panel"><div class="bar"><div class="row" id="cells"></div><div class="copies"><button id="copy" aria-live="polite">Copy Cell 1</button><button id="other">Copy Cell 2</button></div></div><pre><code id="source"></code></pre></div>
+</div>
+<div class="row links"><a id="kaggle" href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a><a id="colab" href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a></div>
+</section>
+<section id="hardware"><div class="wrap">
+<div class="eyebrow">04 / Hardware</div>
+<h2>Room to grow.</h2>
+<table aria-label="Model defaults by hardware">
+<thead><tr><th>Runtime</th><th>Default model</th><th>Layout</th></tr></thead>
+<tbody>
+<tr><td>Colab · 1× T4</td><td>Qwen3.5-9B</td><td>4-bit, shared across tasks</td></tr>
+<tr><td>Kaggle · 2× T4</td><td>Dual Qwen3.5-9B</td><td>4-bit, one per GPU</td></tr>
+<tr><td>Fleet · 2–4 boxes</td><td>Per worker</td><td>One hub routes requests</td></tr>
+<tr><td>Colab · A100</td><td>Qwen3.5-27B</td><td>4-bit on 40 GB, full precision on 80 GB</td></tr>
+<tr><td>Local Linux · Ollama</td><td>Selected by memory</td><td>CPU or GPU</td></tr>
+</tbody></table>
+<p>Free GPU availability varies. Kaggle sessions end after 12 hours. Add a write-enabled <code>HF_TOKEN</code> for cloud backup or download your work before the runtime ends. Keep the launch link private. Anyone with it can control the box.</p>
+</div></section>
+</main>
+<footer><div class="wrap"><a class="logo" href="#top"><img src="icon.svg" alt="">Sabha</a><div class="row"><a href="https://github.com/Maverick-Ansh/SabhaForAll">View source ↗</a><a href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a><a id="colab" href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a></div></div></footer>
+<script src="notebook.js"></script>
+<script>
+const $ = selector => document.querySelector(selector);
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+function buttons(parent, labels, select) {
+  parent.replaceChildren();
+  return labels.map((label,i)=>{
+    const b=document.createElement('button');
+    b.textContent=label;
+    b.onclick=()=>select(i);
+    parent.append(b);
+    return b;
+  });
+}
+function activate(group,i){
+  group.forEach((b,j)=>b.setAttribute('aria-pressed',j===i));
+}
+const studios = [
+  ['Watch','Follow every agent in orbit','Session',
+   'Watch agents move between tools around the lotus. Follow the full event stream or step back through the session timeline.',
+   [['Orbit','Reader → Files','Opening paper.pdf'],['Stream','Event stream','09:41:02   Reader   ·   Open paper.pdf\n09:41:06   Deep     ·   Search references'],['Timeline','Session timeline','09:40 ──●────●────────○ 09:45\n       Read  Search']]],
+  ['Code','Trace a line through the system','Codex',
+   'Open a repository, notebook or PDF. Vyakhya explains individual lines. Rachana builds system maps grounded in the code. Explore with SeeEverything and Ask the Map.',
+   [['Vyakhya','router.py  /  12','def route(task):\n    return pool.pick(task)','The pool selects a worker for this task.'],['Rachana','SeeEverything','Request ──→ Router ──→ Worker\n             L12         L38'],['Ask the Map','Where is the worker chosen?','router.py · Line 13\nreturn pool.pick(task)']]],
+  ['Council','Read a paper with four guides','Study',
+   'Bring an arXiv paper or PDF. Follow exact sentence highlights and KaTeX equations as four guides read alongside you.',
+   [['Atlas','The overview','The paper compares two training schedules.'],['Vernier','The numbers','Error falls from 8% to 6%.'],['Lantern','Paragraph by paragraph','The second schedule takes smaller steps.'],['Horizon','New directions','What happens with a longer training run?']]],
+  ['Research','Follow a question for hours','Continuous research',
+   'Agents work in waves for hours, condense findings into chapters and update a living REPORT.md. Long-term memory carries prior findings forward.',
+   [['Waves','How does context length affect recall?','Wave 01   Literature     Complete\nWave 02   Benchmarks     In progress'],['REPORT.md','Chapter 01 · Literature','Three sources compared. Next, check how each measures recall.'],['Memory','Long-term memory','Open question · Do the tasks use the same context window?']]],
+  ['Desk','Check findings against originals','Review guide',
+   'Review up to 500 documents. Match excerpts to their sources, compare repeated spreadsheet rows and investigate broken totals. A changed file blocks sign-off.',
+   [['Repeated row','Invoices.xlsx · Sheet check','Row     Invoice      Amount\n 12     INV-018       240.00\n 38     INV-018       240.00','Check both records before deciding.'],['Missing value','Invoices!D101','Invoice     Amount     Due date\nINV-047     120.00     —'],['Totals','Invoices · Total check','Listed     1,280.00\nRow sum    1,240.00\nGap           40.00'],['Deadline','Contract.pdf · Page 3','Payment is due within 30 days of delivery.','Source excerpt matched']]],
+  ['Talk','Bring agents into one thread','Multi-agent chat',
+   'Create an agent inline with + Agent, run a saved Nirmana play and search the box’s memory without leaving the conversation.',
+   [['Chat','Reader · Deep','You     Compare the two reports.\nReader  I found both in Drive.\nDeep    I’ll check the totals.'],['+ Agent','New agent','Name    Reviewer\nModel   reader'],['Plays','Run a Nirmana play','Reader → Reviewer → Editor'],['Memory','Search box memory','“reports” · 2 matches']]],
+  ['Nirmana','Shape your GPUs and workflows','Workshop',
+   'Load one large model or a swarm. Save Model Combinations, wire agents in MakeYourWorkFlow or start from Fan Favourites.',
+   [['Models','Model Combinations','GPU 0   T4   Qwen3.5-9B\nGPU 1   T4   Qwen3.5-9B'],['Workflow','MakeYourWorkFlow','Researcher ──→ Critic ──→ Writer'],['Favourites','Fan Favourites','Choose a saved play to open its graph.']]],
+  ['Ira','Plan the day with your chief of staff','Personal workspace',
+   'Choose a companion for your morning brief. Split a task into smaller steps and send agents on errands.',
+   ['Ira','Diya','Sora','Aria','Chloe'].map(name=>[name,name+' · Morning brief','Review the report, then check the open tasks.'])]
+];
+const names=studios.map(s=>s[0]);
+const tabs=buttons($('#tabs'),names,choose);
+function showStudio(i){
+  activate(tabs,i);
+  const [name,,mode,description,items]=studios[i];
+  $('#mode').textContent=mode;
+  $('#name').textContent=name;
+  $('#description').textContent=description;
+  $('#path').textContent='Sabha  /  '+name;
+  const choices=buttons($('.choices'),items.map(x=>x[0]),preview);
+  if(i===7) choices.forEach(b=>b.insertAdjacentHTML('afterbegin','<img alt="" src="assets/ira/'+b.textContent.toLowerCase()+'/badge.webp">'));
+  function preview(j){
+    activate(choices,j);
+    const [label,title,content,note]=items[j];
+    let art='';
+    if(i===7) art='<img alt="'+label+'" src="assets/ira/'+label.toLowerCase()+'/idle.webp">';
+    if(i===0 && j===0) art='<svg viewBox="-105 -78 210 156">'+
+      Array.from({length:8},(_,k)=>'<ellipse cy="-32" rx="17" ry="38" transform="rotate('+45*k+')" stroke="#aab9ff" fill="#aab9ff12"/>').join('')+
+      '<circle r="48" stroke="#bea4ff" fill="none" stroke-dasharray="2 4"/><circle r="9" cy="-48" fill="#cfb9ff"/><circle r="8" cx="48" fill="#789aff"/><image href="icon.svg" x="-14" y="-14" width="28" height="28"/></svg>';
+    if(i===2){
+      const paper=items.map((item,k)=>k===j?'<mark>'+item[2]+'</mark>':item[2]).join(' ');
+      art='<small>Paper · Training schedules</small><p>'+paper+'</p>';
+    }
+    $('#sample').innerHTML=art+'<strong>'+title+'</strong><code>'+(i===2?label:content)+'</code><p>'+(note||'')+'</p>';
+  }
+  preview(0);
+}
+
+
+// A rotating point cloud beneath a fixed network of studio anchors.
+const canvas=$('canvas'), ctx=canvas.getContext('2d');
+const anchors=[[.37,.224],[.267,.409],[.395,.562],[.352,.763],[.624,.21],[.716,.396],[.592,.527],[.654,.737]];
+const levels=[.14,.375,.625,.86];
+let active=0, angle=0, target=0, paused=reduced.matches, frame, last=0, visible=true;
+const stations=buttons($('#sphereControls'),names,choose);
+stations.forEach((b,i)=>{
+  b.className='station';
+  b.style.top=levels[i%4]*100+'%';
+  b.style[i<4?'left':'right']=i%4===0||i%4===3?'9%':'0';
+  b.onpointerenter=e=>{if(e.pointerType==='mouse')choose(i)};
+  b.onfocus=()=>choose(i);
+  const point=document.createElement('button');
+  point.className='point';
+  point.tabIndex=-1;
+  point.setAttribute('aria-label','Focus '+names[i]);
+  point.style.left=anchors[i][0]*100+'%';
+  point.style.top=anchors[i][1]*100+'%';
+  point.onclick=b.onclick;
+  point.onpointerenter=b.onpointerenter;
+  $('#sphere').append(point);
+});
+function choose(i){
+  target+=(i-active)*Math.PI/4;
+  if(paused) angle=target;
+  active=i;
+  activate(stations,i);
+  $('#count').textContent='0'+(i+1)+' / 08';
+  $('#caption').textContent=names[i]+' · '+studios[i][1];
+  showStudio(i);
+  draw();
+}
+function resize(){
+  const scale=Math.min(devicePixelRatio,2);
+  canvas.width=Math.round(canvas.clientWidth*scale);
+  canvas.height=Math.round(canvas.clientHeight*scale);
+  draw();
+}
+function draw(){
+  const w=canvas.width,h=canvas.height,r=h*.405;
+  if(!r)return;
+  const dark=document.documentElement.classList.contains('dark');
+  ctx.clearRect(0,0,w,h);
+  ctx.save();
+  ctx.translate(w/2,h/2);
+  ctx.scale(r,r);
+  const fill=ctx.createRadialGradient(-.35,-.43,.02,0,0,1);
+  fill.addColorStop(0,dark?'#283c84':'#f9fcff');
+  fill.addColorStop(.76,dark?'#14225e':'#dce6ff');
+  fill.addColorStop(1,dark?'#0e143d':'#b4c6ff');
+  ctx.fillStyle=fill;
+  ctx.beginPath();ctx.arc(0,0,1,0,7);ctx.fill();
+  ctx.strokeStyle=dark?'#aab9ff44':'#3e57da33';
+  ctx.lineWidth=.0025;
+  for(const radius of [1.035,1.12]){
+    ctx.beginPath();ctx.arc(0,0,radius,0,7);ctx.stroke();
+  }
+  // Sample latitude rings, tilting both the axis and the viewing plane.
+  ctx.fillStyle=dark?'#94b5ff':'#2449d5';
+  const rows=w<600?76:116;
+  for(let j=1;j<rows;j++){
+    const lat=Math.PI*j/rows, size=Math.sin(lat), y=Math.cos(lat);
+    const n=Math.round(2*rows*size);
+    for(let k=0;k<n;k++){
+      const lon=angle+2*Math.PI*k/n;
+      const x=size*Math.cos(lon),z=size*Math.sin(lon);
+      const v=.96*y-.28*z, depth=.28*y+.96*z;
+      const px=.936*x+.352*v,py=.936*v-.352*x;
+      const wave=.5+.5*Math.cos(7*lat+2*Math.sin(lon*3+lat));
+      ctx.globalAlpha=depth<0?.1:.44+.48*wave;
+      const d=(.46+.36*wave+.15*py)/rows;
+      ctx.fillRect(px,py,d,d);
+    }
+  }
+  ctx.restore();
+  const u=w/660;
+  const [ax,ay]=anchors[active];
+  anchors.forEach(([x,y],i)=>{
+    if(i===active)return;
+    ctx.beginPath();ctx.moveTo(ax*w,ay*h);
+    const bend=Math.hypot(x-ax,y-ay)*.35;
+    ctx.quadraticCurveTo((ax+x)*w/2,((ay+y)/2-bend)*h,x*w,y*h);
+    ctx.strokeStyle=dark?'#c3d0ff':'#2b48c9';
+    ctx.lineWidth=1.2*u;ctx.stroke();
+    const t=paused?.5:((angle/4+i/7)%1+1)%1;
+    ctx.fillStyle='white';ctx.beginPath();
+    ctx.arc((ax+(x-ax)*t)*w,(ay+(y-ay)*t-2*bend*t*(1-t))*h,2.1*u,0,7);ctx.fill();
+  });
+  anchors.forEach(([x,y],i)=>{
+    const left=i<4, level=levels[i%4], edge=(level<.2||level>.8)?.18:.09;
+    ctx.beginPath();ctx.moveTo(x*w,y*h);
+    ctx.lineTo((x+(left?-1:1)*Math.abs(level-y)*.76)*w,level*h);
+    ctx.lineTo((left?edge:1-edge)*w,level*h);
+    ctx.strokeStyle=dark?'#aab9ff':'#536ed6';ctx.lineWidth=u;ctx.stroke();
+    ctx.fillStyle='#294bcf';ctx.strokeStyle='white';ctx.lineWidth=2*u;
+    ctx.beginPath();ctx.arc(x*w,y*h,(i===active?7:5)*u,0,7);ctx.fill();ctx.stroke();
+    if(i===active){ctx.strokeStyle='#6486ff';ctx.beginPath();ctx.arc(x*w,y*h,12*u,0,7);ctx.stroke()}
+  });
+}
+function tick(now){
+  if(now-last>32){
+    const dt=Math.min(64,now-last);
+    last=now;
+    target+=dt*.00013;
+    angle+=(target-angle)*(1-Math.exp(-dt/220));
+    draw();
+  }
+  frame=requestAnimationFrame(tick);
+}
+function motion(){
+  cancelAnimationFrame(frame);
+  $('#pause').textContent=paused?'▷':'Ⅱ';
+  $('#pause').setAttribute('aria-label',paused?'Start rotation':'Pause rotation');
+  if(!paused && visible)frame=requestAnimationFrame(tick);
+  draw();
+}
+$('#pause').onclick=()=>{paused=!paused;motion()};
+reduced.onchange=()=>{paused=reduced.matches;motion()};
+$('#theme').onclick=()=>{
+  $('#theme').setAttribute('aria-pressed',document.documentElement.classList.toggle('dark'));
+  draw();
+};
+new ResizeObserver(resize).observe(canvas);
+new IntersectionObserver(([entry])=>{visible=entry.isIntersecting;motion()}).observe(canvas);
+choose(0);
+motion();
+if(!reduced.matches){
+  const reveal=new IntersectionObserver(entries=>entries.forEach(({target,isIntersecting})=>{
+    if(isIntersecting){
+      target.animate([{opacity:0,transform:'translateY(18px)'},{opacity:1,transform:'none'}],{duration:800,easing:'cubic-bezier(.16,1,.3,1)'});
+      reveal.unobserve(target);
+    }
+  }));
+  document.querySelectorAll('section h2,.grid,.stage,.launch').forEach(el=>reveal.observe(el));
+}
+
+const instructions=[
+  'In Colab, choose Runtime → Change runtime type → T4 GPU.',
+  'In Kaggle, enable Internet and choose GPU T4 ×2 in Session options.',
+  'Start your hub first. In Nirmana, copy a scoped join link. Use it in Cell 1 on a second Colab T4.',
+  'Open a local Jupyter notebook on Linux with Git, Python 3 and Internet access.'
+];
+let platform=0,cell=0,reset;
+const platforms=buttons($('#platform'),['Colab 1× T4','Kaggle 2× T4','Multi-box worker','Local Ollama'],i=>{
+  platform=i;cell=0;render();
+});
+const cells=buttons($('#cells'),['Cell 1 · Boot','Cell 2 · Status'],i=>{cell=i;render()});
+const statusCell=notebookStatus;
+function render(){
+  activate(platforms,platform);
+  activate(cells,cell);
+  const open=$('#open');
+  open.textContent=['Open Colab notebook ↗','Open Kaggle notebook ↗','Open Colab worker notebook ↗','Local setup guide ↗'][platform];
+  open.href=[$('#colab').href,$('#kaggle').href,$('#colab').href.replace('_colab.ipynb','_colab_worker.ipynb'),'https://github.com/Maverick-Ansh/SabhaForAll#readme'][platform];
+  $('#steps').innerHTML=[instructions[platform],platform===3?'Paste the two snippets into separate Python cells.':'Use the included cells or replace both with the copies here for custom settings.',platform===2?'Run Cell 1 to join. Then run Cell 2 in the same notebook and check Nirmana.':'Run Cell 1 to start Sabha. When it finishes, run Cell 2 in the same notebook for live status. Keep your link private.'].map(s=>'<li>'+s+'</li>').join('');
+  $('#extras').hidden=platform===2||cell===1;
+  const lines=['import os, urllib.request','from getpass import getpass','','os.environ["SABHA_KEEPALIVE"] = "0"'];
+  if(platform===2){
+    lines.push('join = getpass("Scoped join link: ").strip()','if "#join=sjw_" not in join:','    raise SystemExit("Use the scoped link from Nirmana.")','os.environ.update(SABHA_MODE="worker", SABHA_JOIN=join, SABHA_COLAB_SECRETS="0")');
+  }else{
+    if(platform===3)lines.push('os.environ["SABHA_ENGINE"] = "ollama"');
+    for(const input of document.querySelectorAll('#extras input:checked')){
+      lines.push('os.environ["'+input.value+'"] = getpass("'+input.value+': ").strip()');
+    }
+  }
+  if(!lines.some(line=>line.includes('getpass(')))lines.splice(1,1);
+  lines.push('','url = "https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py"','exec(urllib.request.urlopen(url).read())');
+  $('#source').textContent=cell?statusCell:lines.join('\n');
+  clearTimeout(reset);
+  $('#source').parentNode.scrollTop=0;
+  $('#copy').classList.toggle('second',!!cell);
+  $('#other').textContent=cell?'Copy Cell 1':'Copy Cell 2';
+  $('#copy').textContent=cell?'Copy Cell 2':'Copy Cell 1';
+}
+$('#extras').onchange=render;
+$('#other').onclick=()=>{cell=1-cell;render();$('#copy').click()};
+$('#copy').onclick=async()=>{
+  const source=$('#source');
+  try{
+    await navigator.clipboard.writeText(source.textContent);
+    $('#copy').textContent='Copied ✓';
+  }catch{
+    const range=document.createRange();
+    range.selectNodeContents(source);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    $('#copy').textContent='Selected · copy manually';
+  }
+  clearTimeout(reset);
+  reset=setTimeout(()=>$('#copy').textContent=cell?'Copy Cell 2':'Copy Cell 1',2500);
+};
+render();
+</script>
+<script src="welcome.js"></script>
+</body>
+</html>
