@@ -3,10 +3,34 @@ import { get, put, post, del, getToken } from './api.js';
 import { toast } from './notify.js';
 import { md } from './md.js';
 import { nav } from './nav.js';
-import { iraAvatar, createIraStage, stripEmotionTags, AVATAR_LIST, savedAvatarId } from './ira_avatar.js';
+import {
+  iraAvatar,
+  createIraStage,
+  stripEmotionTags,
+  AVATAR_LIST,
+  savedAvatarId,
+  EMOTIONS,
+  emotionLabel,
+} from './ira_avatar.js';
 
 const base = '/api/ira';
 const tabs = ['Assistant', 'Today & Tasks', 'Memory', 'Connections'];
+// One line per mood for the expression chips (acted, and spoken when Auto-voice is on).
+const MOOD_LINES = {
+  happy: '[happy] That honestly makes me so happy!',
+  laugh: '[laugh] Haha, okay, that was a good one!',
+  surprised: '[surprised] Whoa, wait, really?',
+  curious: '[curious] Ooh, tell me more about that.',
+  think: '[think] Hmm, let me think about that for a second.',
+  focused: '[focused] Alright, locking in. Let us get this done.',
+  concerned: '[concerned] Hey, that sounds hard. I am right here with you.',
+  sad: '[sad] Oh no. I am really sorry to hear that.',
+  playful: '[playful] Guess who already cleared half your list?',
+  proud: '[proud] You did it. I am so proud of you!',
+  shy: '[shy] Aw, stop it, you are making me blush.',
+  excited: '[excited] Yes! Let us go!',
+  warm: '[warm] It is always good to see you.',
+};
 const rates = [
   ['-10%', '0.9×'],
   ['+0%', '1.0×'],
@@ -98,7 +122,7 @@ export function createIra() {
     onCaption: show,
     onPoke: () => speak(avatar.intro),
     onEmotion: (v) => {
-      emotion.textContent = { idle: 'Calm', think: 'Curious' }[v] || v;
+      emotion.textContent = emotionLabel(v);
     },
   });
   stage.setActive(false);
@@ -138,6 +162,18 @@ export function createIra() {
       }),
     ),
   );
+  const moods = h(
+    'div.is-moods',
+    { role: 'group', 'aria-label': 'Try an expression' },
+    EMOTIONS.filter((e) => MOOD_LINES[e.id]).map((e) =>
+      button(e.label, () => {
+        const line = MOOD_LINES[e.id];
+        stage.act(e.id, 3600);
+        if (auto.checked) speak(line);
+        else show(line, 3600);
+      }),
+    ),
+  );
   function setCast(id) {
     avatar = AVATAR_LIST.find((a) => a.id === id) || AVATAR_LIST[0];
     stage.setAvatar(avatar.id);
@@ -155,6 +191,7 @@ export function createIra() {
     stage.el,
     caption,
     cast,
+    moods,
     h('div.is-audio', null, voice, speed, h('label', null, auto, 'Auto-voice')),
     call,
     meter,

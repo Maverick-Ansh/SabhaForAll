@@ -15,7 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sabha.ira_lipsync import build_timeline, parse_acted_text, word_to_visemes
+from sabha.ira_lipsync import build_timeline, detect_sentence_emotion, parse_acted_text, word_to_visemes
 from sabha.ira_memory import IraMemory
 from sabha.server import Config, Hub, create_app
 from sabha.util import ApiError
@@ -150,6 +150,14 @@ async def run() -> None:
             clean, cues = parse_acted_text("[warm] Hey Mom! [think] Look at the moon, [excited] awesome voice!")
             assert "[" not in clean and "Hey Mom!" in clean, clean
             assert cues == [(0, "warm"), (2, "think"), (6, "excited")], cues
+            # The face rig acts 13 moods; aliases normalise, unknown tags stay plain text.
+            clean2, cues2 = parse_acted_text("[surprised] Whoa! [caring] Oh no. [laughing] Haha [proud] nice [bogus] ok")
+            assert [e for _, e in cues2] == ["surprised", "concerned", "laugh", "proud"], cues2
+            assert "bogus" in clean2 and "[" not in clean2, clean2
+            assert detect_sentence_emotion("Sorry, that sounds rough.") == "concerned"
+            assert detect_sentence_emotion("Congrats, you nailed it!") == "proud"
+            assert detect_sentence_emotion("Wow, no way") == "surprised"
+            assert detect_sentence_emotion("Let me check that") == "think"
             assert word_to_visemes("mom")[0][0] == "closed" and word_to_visemes("moon")[1][0] == "oo"
             assert word_to_visemes("five")[0][0] == "fv" and word_to_visemes("see")[1][0] == "ee"
             assert word_to_visemes("awesome")[0][0] == "aa"

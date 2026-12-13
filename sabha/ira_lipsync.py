@@ -1,7 +1,8 @@
 """Production-grade Lip-Sync & Acting Timeline Engine for Ira.
 
 Converts Microsoft Edge Neural TTS (`edge-tts`) WordBoundary / SentenceBoundary timestamps
-+ inline acting cues ([warm], [excited], [think], [focused]) into millisecond-exact:
++ inline acting cues ([warm], [happy], [excited], [laugh], [think], [curious], [focused], [surprised],
+[concerned], [sad], [playful], [proud], [shy]) into millisecond-exact:
   - visemes:  [{t, d, v, open}]  where v in ('closed', 'fv', 'mid', 'ee', 'oo', 'aa')
   - emotions: [{t, d, emo}]      aligned to the exact spoken word milliseconds
   - words:    [{t, d, text}]     for synced word/caption highlighting
@@ -19,7 +20,11 @@ from __future__ import annotations
 
 import re
 
-TAG_RE = re.compile(r"\[(warm|excited|think|focused|idle|happy|curious)\]", re.I)
+# Moods the web face rig can act (web/js/ira_avatar.js MOODS), plus a few spoken aliases.
+EMOTIONS = ("idle", "warm", "happy", "excited", "laugh", "think", "curious", "focused",
+            "surprised", "concerned", "sad", "playful", "proud", "shy")
+ALIASES = {"calm": "idle", "thinking": "think", "laughing": "laugh", "caring": "concerned"}
+TAG_RE = re.compile(r"\[(" + "|".join(EMOTIONS + tuple(ALIASES)) + r")\]", re.I)
 
 OPENNESS = {
     "closed": 0.0,
@@ -93,19 +98,22 @@ RULES: list[tuple[str, str, float]] = [
 
 def norm_emotion(tag: str) -> str:
     t = str(tag or "").strip().lower()
-    if t in ("happy", "excited"):
-        return "excited"
-    if t in ("curious", "think"):
-        return "think"
-    if t == "focused":
-        return "focused"
-    if t == "warm":
-        return "warm"
-    return "idle"
+    t = ALIASES.get(t, t)
+    return t if t in EMOTIONS else "idle"
 
 
 def detect_sentence_emotion(text: str) -> str:
     s = str(text or "").lower()
+    if re.search(r"\b(haha+|hehe+|lol|lmao)\b", s):
+        return "laugh"
+    if re.search(r"\b(wow|whoa|woah|no way|oh my|seriously\?|really\?!)", s):
+        return "surprised"
+    if re.search(r"\b(sorry|unfortunately|oh no|that sounds (hard|tough|rough)|i understand|take care|get some rest|hang in there)", s):
+        return "concerned"
+    if re.search(r"\b(just kidding|guess what|wink|tease|sneaky)\b|;\)", s):
+        return "playful"
+    if re.search(r"\b(proud|nailed it|well done|congrats|congratulations|you did it)", s):
+        return "proud"
     if re.search(r"[!]|awesome|great|yay|let'?s go|amazing|love|excited|perfect|done|ship|ready|nice|sweet|crush|chillin|fantastic|boom|yo!", s):
         return "excited"
     if re.search(r"[?]|hmm|wonder|maybe|let me|check|compare|option|scout|find|search|what if|curious|peek", s):

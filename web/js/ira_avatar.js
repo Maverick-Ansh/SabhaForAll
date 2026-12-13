@@ -1,10 +1,17 @@
+// Ira face rig. Each companion is a set of painted 512x512 frames (idle, four expressions, blink).
+// One WebGL2 pass blends those frames region by region and drives a continuous face rig on top:
+// the real lips part along the measured lip seam (no pasted mouth sprites, so no white flashes),
+// the jaw drops, brows lift and knit, lids squint, eyes look around, cheeks blush.
+// Every channel runs through a critically damped spring, so speech and moods stay smooth at any
+// frame rate. Speech timing comes from the audio clock as it is actually heard.
+
 export const AVATAR_LIST = [
   {
     id: 'ira',
     name: 'Ira',
     role: 'Chief of Staff',
     voice: 'en-US-AvaMultilingualNeural',
-    intro: '[warm] Hey! I am Ira. [excited] Ready to organize your day, run your agents, and crush your goals!',
+    intro: '[warm] Hey! I am Ira. [excited] Ready to organize your day, run your agents, [playful] and keep them all in line!',
   },
   {
     id: 'aria',
@@ -12,14 +19,14 @@ export const AVATAR_LIST = [
     role: 'Warm Confidante',
     voice: 'en-US-EmmaMultilingualNeural',
     intro:
-      '[warm] Hey there, I am Aria! [think] Tell me what is on your mind, [excited] and let us turn it into a plan!',
+      '[warm] Hey there, I am Aria! [curious] Tell me what is on your mind, [happy] and let us turn it into a plan!',
   },
   {
     id: 'diya',
     name: 'Diya',
     role: 'Desi Executive',
     voice: 'en-IN-NeerjaExpressiveNeural',
-    intro: '[warm] Namaste! I am Diya. [excited] Drop your whole list of tasks and watch how fast we get it done!',
+    intro: '[warm] Namaste! I am Diya. [excited] Drop your whole list of tasks [proud] and watch how fast we get it done!',
   },
   {
     id: 'chloe',
@@ -35,25 +42,76 @@ export const AVATAR_LIST = [
     role: 'Tech Wingwoman',
     voice: 'en-US-AriaNeural',
     intro:
-      '[excited] Yo! Sora reporting in! [focused] Let us tear through some code, scout the web, and ship fast!',
+      '[excited] Yo! Sora reporting in! [focused] Let us tear through some code, scout the web, [playful] and ship fast!',
   },
 ];
 
-// Default mouth-patch coordinates (in 512x512 canvas space; also synced with visemes.json)
-const DEFAULT_PATCHES = {
-  ira: { x: 199, y: 126, w: 112, h: 84 },
-  aria: { x: 202, y: 187, w: 112, h: 84 },
-  diya: { x: 201, y: 196, w: 112, h: 84 },
-  chloe: { x: 195, y: 136, w: 112, h: 84 },
-  sora: { x: 201, y: 151, w: 112, h: 84 },
+// Face geometry in 512-px frame space, measured on each idle frame:
+// seam = lip line [left corner, centre, right corner], eyes = iris centres, brows = brow centres,
+// chin = depth of the chin below the lip line.
+const FACE = {
+  ira: { seam: [[231, 160.7], [254.5, 164.4], [278, 160.1]], eyes: [[228.2, 119.8], [282.8, 118.8]], brows: [[223, 92.5], [282, 91]], chin: 29 },
+  aria: { seam: [[235, 227.3], [258, 225.2], [281, 215.6]], eyes: [[229.2, 184.5], [276.2, 175.4]], brows: [[223, 166.4], [275, 155.5]], chin: 31 },
+  diya: { seam: [[230.5, 231], [259.2, 237.8], [288, 230.8]], eyes: [[228.2, 181], [291.2, 181]], brows: [[221, 150], [295, 150]], chin: 34 },
+  chloe: { seam: [[228, 172.9], [251.5, 173.8], [275, 163.3]], eyes: [[222.2, 127.6], [279.2, 122.6]], brows: [[214.2, 103.6], [274, 95.5]], chin: 27 },
+  sora: { seam: [[235, 189], [258.5, 190.1], [282, 179.4]], eyes: [[230.2, 145.2], [283.2, 139.2]], brows: [[222, 121.8], [281, 113.5]], chin: 28 },
+};
+// Signature rim-light tint per companion (linear RGB for the shader).
+const RIMS = {
+  ira: [0.66, 0.48, 0.98],
+  aria: [0.24, 0.84, 0.94],
+  diya: [0.98, 0.72, 0.26],
+  chloe: [0.42, 0.64, 0.99],
+  sora: [0.92, 0.45, 0.98],
 };
 
-const VALID_AV = new Set(AVATAR_LIST.map((a) => a.id));
-const TAG_RE = /\[(warm|excited|think|focused|idle|happy|curious)\]/gi;
-const EMO_KEYS = ['idle', 'warm', 'focused', 'think', 'excited', 'blink'];
-const VIS_KEYS = ['closed', 'fv', 'mid', 'ee', 'oo', 'aa'];
+// Moods the companions can act. `frames` blends the painted expression frames; the rest drives the rig:
+// smile/smirk move the mouth corners, brow/browL/browR lift brows, inner lifts (+) or knits (-) the inner
+// brows, widen/squint shape the lids, gaze is where the eyes rest, roll tilts the head, rest is a mouth
+// shape held while silent. `once` names a one-shot gesture played when the mood starts.
+const MOODS = {
+  idle: { label: 'Calm' },
+  warm: { label: 'Warm', frames: { warm: 1 }, smile: 0.2, blush: 0.2, roll: -0.25 },
+  happy: { label: 'Happy', frames: { warm: 1 }, smile: 0.55, squint: 0.35, blush: 0.45, brow: 0.2, roll: -0.35, once: 'nod' },
+  excited: { label: 'Excited', frames: { excited: 1 }, smile: 0.35, brow: 0.55, widen: 0.2, blush: 0.3, once: 'pop' },
+  laugh: { label: 'Laughing', frames: { excited: 1 }, smile: 0.6, squint: 0.55, blush: 0.55, brow: 0.3, once: 'laugh' },
+  think: { label: 'Thinking', frames: { think: 1 }, browL: 0.55, browR: 0.1, gaze: [-0.55, -0.7], roll: 0.7 },
+  curious: { label: 'Curious', browL: 0.9, browR: 0.2, widen: 0.3, smile: 0.1, gaze: [0.35, -0.25], roll: 1, lean: 0.35 },
+  focused: { label: 'Focused', frames: { focused: 1 }, brow: -0.35, inner: -0.55, squint: 0.2 },
+  surprised: { label: 'Surprised', brow: 1, widen: 0.85, rest: { open: 0.34, round: 0.85 }, once: 'jolt' },
+  concerned: { label: 'Caring', smile: -0.55, inner: 1, brow: 0.1, gaze: [0, 0.35], roll: 0.4, slow: true },
+  sad: { label: 'Sad', smile: -1, inner: 1.15, squint: 0.15, gaze: [0.1, 0.7], roll: 0.55, chin: -0.6, slow: true },
+  playful: { label: 'Playful', frames: { warm: 1 }, smile: 0.3, smirk: 0.7, browL: 0.55, browR: -0.1, roll: -0.65, once: 'wink' },
+  proud: { label: 'Proud', frames: { warm: 1 }, smile: 0.35, squint: 0.25, brow: 0.15, chin: 1 },
+  shy: { label: 'Shy', frames: { warm: 1 }, smile: 0.25, blush: 1, gaze: [0.7, 0.55], roll: 0.75 },
+};
+const ALIAS = { calm: 'idle', thinking: 'think', laughing: 'laugh', caring: 'concerned', sorry: 'concerned', wink: 'playful', smile: 'happy', wow: 'surprised' };
+export const EMOTIONS = Object.entries(MOODS).map(([id, m]) => ({ id, label: m.label }));
+export function normEmotion(tag) {
+  const t = String(tag || '').trim().toLowerCase();
+  const id = ALIAS[t] || t;
+  return MOODS[id] ? id : 'idle';
+}
+export const emotionLabel = (id) => MOODS[normEmotion(id)].label;
 
-// Shared image cache so avatar switching is instant on second click
+const VALID_AV = new Set(AVATAR_LIST.map((a) => a.id));
+const TAG_RE = /\[(warm|excited|think|thinking|focused|idle|calm|happy|curious|laugh|laughing|surprised|sad|concerned|caring|playful|proud|shy)\]/gi;
+const FRAMES = ['idle', 'warm', 'focused', 'think', 'excited', 'blink'];
+const VIS_KEYS = ['closed', 'fv', 'mid', 'ee', 'oo', 'aa'];
+// Mouth shape per viseme: [open, wide, round, teeth, press].
+const SHAPES = {
+  closed: [0, 0, 0, 0, 1],
+  fv: [0.1, 0.12, 0, 1, 0],
+  mid: [0.3, 0.1, 0.05, 0.7, 0],
+  ee: [0.24, 0.8, 0, 0.9, 0],
+  oo: [0.42, 0, 1, 0.1, 0],
+  aa: [0.82, 0.18, 0, 0.5, 0],
+  rest: [0, 0, 0, 0, 0.12], // a pause: lips meet softly instead of pressing
+};
+// The backend marks both m/b/p and silences as 'closed'; only short ones are real lip presses.
+const shapeOf = (seg) => (seg.v === 'closed' && seg.d > 170 ? SHAPES.rest : SHAPES[seg.v] || SHAPES.mid);
+
+// Shared image cache so avatar switching is instant on second click.
 const imgCache = new Map();
 function loadImg(src) {
   let entry = imgCache.get(src);
@@ -61,9 +119,13 @@ function loadImg(src) {
   const img = new Image();
   img.decoding = 'async';
   entry = { img, ready: false };
-  img.onload = () => {
-    entry.ready = true;
-  };
+  entry.done = new Promise((resolve) => {
+    img.onload = () => {
+      entry.ready = true;
+      resolve(true);
+    };
+    img.onerror = () => resolve(false);
+  });
   img.src = src;
   imgCache.set(src, entry);
   return entry;
@@ -81,16 +143,22 @@ export function stripEmotionTags(text) {
     .trim();
 }
 
+// Mirror of sabha/ira_lipsync.detect_sentence_emotion, for text spoken without acting tags.
 export function detectEmotion(sentence) {
   const s = String(sentence || '').toLowerCase();
+  if (/\b(haha+|hehe+|lol|lmao)\b|😂|🤣/.test(s)) return 'laugh';
+  if (/\b(wow|whoa|woah|no way|oh my|seriously\?|really\?!)/.test(s)) return 'surprised';
+  if (/\b(sorry|unfortunately|oh no|that sounds (hard|tough|rough)|i understand|take care|get some rest|hang in there)/.test(s))
+    return 'concerned';
+  if (/\b(just kidding|guess what|wink|tease|sneaky)\b|;\)/.test(s)) return 'playful';
+  if (/\b(proud|nailed it|well done|congrats|congratulations|you did it)/.test(s)) return 'proud';
   if (
     /[!]|awesome|great|yay|let'?s go|amazing|love|excited|perfect|done|ship|ready|nice|sweet|crush|chillin|fantastic|boom|yo!/.test(
       s,
     )
   )
     return 'excited';
-  if (/[?]|hmm|wonder|maybe|let me|check|compare|option|scout|find|search|what if|curious|peek/.test(s))
-    return 'think';
+  if (/[?]|hmm|wonder|maybe|let me|check|compare|option|scout|find|search|what if|curious|peek/.test(s)) return 'think';
   if (
     /analyz|code|repo|bug|error|deadline|urgent|important|warning|schedule|remind|budget|strategy|focus|plan|task|priority|map|debug|log/.test(
       s,
@@ -115,28 +183,28 @@ export function savedAvatarId() {
   }
 }
 
-// Compute 60fps RMS amplitude envelope directly from decoded AudioBuffer PCM samples (0ms latency!)
-function buildRmsEnvelope(audioBuffer, fps = 60) {
+// Loudness envelope at 100 fps straight from the decoded PCM, lightly smoothed and normalised to the
+// clip's own peak so quiet and loud voices open the mouth equally.
+function buildRmsEnvelope(audioBuffer, fps = 100) {
   const ch = audioBuffer.getChannelData(0);
   const step = Math.max(1, Math.floor(audioBuffer.sampleRate / fps));
   const n = Math.ceil(ch.length / step);
-  const env = new Float32Array(n);
+  const raw = new Float32Array(n);
   let peak = 0.08;
   for (let i = 0; i < n; i++) {
     const start = i * step;
     const end = Math.min(ch.length, start + step);
     let sum = 0;
-    for (let j = start; j < end; j++) {
-      const s = ch[j];
-      sum += s * s;
-    }
-    const rms = Math.sqrt(sum / Math.max(1, end - start));
-    env[i] = rms;
-    if (rms > peak) peak = rms;
+    for (let j = start; j < end; j++) sum += ch[j] * ch[j];
+    raw[i] = Math.sqrt(sum / Math.max(1, end - start));
+    if (raw[i] > peak) peak = raw[i];
   }
-  // Normalize dynamically against voice loudness so quiet & loud voices trigger equally crisp lip-sync
-  const scale = 1.0 / Math.max(0.09, peak * 0.85);
-  for (let i = 0; i < n; i++) env[i] = Math.min(1.0, env[i] * scale);
+  const env = new Float32Array(n);
+  const scale = 1 / Math.max(0.09, peak * 0.85);
+  for (let i = 0; i < n; i++) {
+    const v = 0.25 * raw[Math.max(0, i - 1)] + 0.5 * raw[i] + 0.25 * raw[Math.min(n - 1, i + 1)];
+    env[i] = Math.min(1, v * scale);
+  }
   return { env, fps };
 }
 
@@ -147,7 +215,7 @@ function base64ToArrayBuffer(b64) {
   return bytes.buffer;
 }
 
-// Compact circular Pixar face avatar (for top nav tab, mobile tabbar, and chat bubbles)
+// Compact circular avatar (top nav tab, mobile tab bar, chat bubbles).
 export function iraAvatar(size = 24, state = 'idle', avatarId = null) {
   const id = VALID_AV.has(avatarId) ? avatarId : savedAvatarId();
   const wrap = document.createElement('span');
@@ -178,122 +246,366 @@ export function iraAvatar(size = 24, state = 'idle', avatarId = null) {
   return wrap;
 }
 
-// Coordinates measured from the blink/idle differences in each pack.
-const eyes = {
-  ira: [224, 286, 118],
-  aria: [225, 276, 178],
-  diya: [222, 293, 179],
-  chloe: [219, 278, 122],
-  sora: [225, 281, 141],
-};
-// Signature futuristic rim-light tint per companion (normalized RGB for GPU shader)
-const RIMS = {
-  ira: [0.66, 0.48, 0.98],
-  aria: [0.24, 0.84, 0.94],
-  diya: [0.98, 0.72, 0.26],
-  chloe: [0.42, 0.64, 0.99],
-  sora: [0.92, 0.45, 0.98],
-};
-const clamp = (x) => Math.max(0, Math.min(1, x));
+const clamp = (x, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
 const ease = (x) => clamp(x) ** 2 * (3 - 2 * clamp(x));
-function surface(w = 512, h = 512) {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
+const smooth = (a, b, x) => ease((x - a) / (b - a));
+const lerp = (a, b, t) => a + (b - a) * t;
+// Critically damped spring, integrated implicitly: stable for any frame time, never overshoots.
+const spring = () => ({ x: 0, v: 0 });
+function follow(s, target, omega, dt) {
+  const f = 1 + 2 * dt * omega,
+    hoo = dt * omega * omega,
+    hhoo = dt * hoo,
+    inv = 1 / (f + hhoo);
+  const x = (f * s.x + dt * s.v + hhoo * target) * inv;
+  s.v = (s.v + hoo * (target - s.x)) * inv;
+  s.x = x;
+  return x;
 }
 
-// Inverse-map the composite in one GPU pass. All zones share the same continuous UV field.
-function rig(source, host) {
-  const canvas = surface();
-  const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false });
-  function fallback() {
-    const flat = surface(),
-      ctx = flat.getContext('2d');
-    host.replaceChildren(flat);
-    return ({ mouth: [, y], pose: [x, pitch, tilt, breath], motion: [jaw, nod, lean] }) => {
-      ctx.clearRect(0, 0, 512, 512);
-      // Continuous strip boundaries keep the neck joined even without WebGL.
-      let top = 0;
-      for (let row = 0; row < 512; row += 4) {
-        const head = 1 - ease((row - y - 26) / 103);
-        const chin = Math.exp(-(((row - y - 24) / 28) ** 2));
-        const dx = head * (x * 6 + tilt * (row - y - 60)) - (1 - head) * x * 2;
-        const bottom = Math.round(row + 4 + head * (pitch * 4 + nod) + jaw * chin * 3 - breath * (1 - head) * 3);
-        const spread = head * lean * 6;
-        ctx.drawImage(source, 0, row, 512, 4, dx - spread, top, 512 + 2 * spread, bottom - top);
-        top = bottom;
-      }
-    };
-  }
-  if (!gl) return fallback();
-  const program = gl.createProgram();
-  function compile(kind, code) {
-    const shader = gl.createShader(kind);
-    gl.shaderSource(shader, '#version 300 es\n' + code);
-    gl.compileShader(shader);
-    gl.attachShader(program, shader);
-    gl.deleteShader(shader);
-  }
-  compile(gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}');
-  compile(
-    gl.FRAGMENT_SHADER,
-    `
-    precision highp float;
-    uniform sampler2D image;
-    uniform vec4 pose, motion;
-    uniform vec2 mouth;
-    uniform vec3 eye, rim;
-    out vec4 color;
-    float bell(vec2 q){ return exp(-dot(q,q)); }
-    void main() {
-      vec2 p=vec2(gl_FragCoord.x,512.-gl_FragCoord.y);
-      vec2 d=p-mouth;
-      float head=1.-smoothstep(26.,129.,d.y);
-      vec2 pivot=d-vec2(0.,65.);
-      vec2 shift=pose.xy*vec2(6.,4.) + vec2(0.,motion.y);
-      shift+=pose.z*vec2(-pivot.y,pivot.x) + pivot*motion.z*.027;
-      shift.x+=pose.x*bell(d/vec2(78.,120.))*3.;
-      p-=mix(vec2(-pose.x*2.,-pose.w*3.),shift,head);
-      d=p-mouth;
-      float chin=bell((d-vec2(0.,26.))/vec2(52.,27.));
-      float cheek=bell((vec2(abs(d.x),d.y)-vec2(39.,-10.))/vec2(19.,22.));
-      p.y-=motion.x*(chin*3.8-cheek*1.7);
-      vec2 gaze=vec2(min(abs(p.x-eye.x),abs(p.x-eye.y)),p.y-eye.z);
-      p-=pose.xy*bell(gaze/vec2(12.,9.))*1.55;
-      vec2 uv=p/512.;
-      color=texture(image,uv);
-      float edgeL=max(0.,color.a-texture(image,uv+vec2(pose.x>0.?-.005:.005,0.)).a);
-      float edgeR=max(0.,color.a-texture(image,uv+vec2(pose.x>0.?.004:-.004,-.002)).a);
-      color.rgb+=edgeL*rim*(.26+motion.w*.95+abs(pose.x)*.32);
-      color.rgb+=edgeR*mix(rim,vec3(.52,.94,1.),.45)*(.14+motion.w*.45);
-    }`,
-  );
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return fallback();
-  gl.useProgram(program);
-  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  const loc = (k) => gl.getUniformLocation(program, k);
-  const [pose, motion, mouth, eye, rim] = ['pose', 'motion', 'mouth', 'eye', 'rim'].map(loc);
-  host.replaceChildren(canvas);
-  let backup;
-  canvas.onwebglcontextlost = () => {
-    backup = fallback();
-  };
-  return (params) => {
-    if (backup) return backup(params);
-    gl.uniform4fv(pose, params.pose);
-    gl.uniform4fv(motion, params.motion);
-    gl.uniform2fv(mouth, params.mouth);
-    gl.uniform3fv(eye, params.eye);
-    gl.uniform3fv(rim, params.rim || RIMS.ira);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+// Per-companion rig constants derived from FACE.
+function faceRig(id) {
+  const f = FACE[id] || FACE.ira;
+  const [[lx, ly], [cx, cy], [rx, ry]] = f.seam;
+  // Parabola through the three seam points, centred on the seam centre: y = cy + b*dx + a*dx^2.
+  const dl = lx - cx,
+    dr = rx - cx;
+  const a = ((ry - cy) / dr - (ly - cy) / dl) / (dr - dl);
+  const b = (ly - cy) / dl - a * dl;
+  const hw = (rx - lx) / 2;
+  const eyeDist = Math.hypot(f.eyes[1][0] - f.eyes[0][0], f.eyes[1][1] - f.eyes[0][1]);
+  const scale = 0.5 * (eyeDist / 56 + hw / 23.5);
+  return {
+    seam: [cx, cy, b, a],
+    geo: [hw, f.chin, 0, 0],
+    eyeL: [...f.eyes[0], ...f.brows[0]],
+    eyeR: [...f.eyes[1], ...f.brows[1]],
+    scale,
+    rim: RIMS[id] || RIMS.ira,
   };
 }
+
+const VERT = 'void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}';
+const FRAG = `
+precision highp float;
+precision highp sampler2DArray;
+uniform sampler2DArray frames;   // 0 idle, 1 warm, 2 focused, 3 think, 4 excited, 5 blink
+uniform float px;                // frame-space units per device pixel
+uniform vec4 pose;               // look x, look y, roll, breath
+uniform vec4 motion;             // nod px, lean, glow, face scale
+uniform vec4 emo;                // expression frame weights (sum <= 1)
+uniform float own;               // how much the expression frames keep their own mouth (0 while talking)
+uniform vec2 lids;               // eyelid closure, left and right
+uniform vec4 seam;               // lip line: centre x, centre y, slope, curvature
+uniform vec4 geo;                // mouth half width, chin depth
+uniform vec4 shape;              // open, wide, round, teeth
+uniform vec4 mood;               // smile, smirk, press, unused
+uniform vec4 eyeL, eyeR;         // iris xy, brow xy
+uniform vec4 brow;               // lift left, lift right, inner (+ lifts, - knits)
+uniform vec4 eyeFx;              // widen, squint, gaze x, gaze y
+uniform vec4 fx;                 // blush
+uniform vec3 rim;
+out vec4 color;
+
+float bell(vec2 q) { return exp(-dot(q, q)); }
+float seamAt(float dx) { return seam.y + seam.z * dx + seam.w * dx * dx; }
+vec4 layer(vec2 uv, float i) { return texture(frames, vec3(uv, i)); }
+
+vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
+  float s = motion.w;
+  q.y += lift * 3.2 * s * bell((q - e.zw) / (vec2(13., 8.) * s));
+  vec2 inner = e.zw + vec2(-side * 9., 1.) * s;
+  q.y += brow.z * 2.6 * s * bell((q - inner) / (vec2(8., 7.) * s));
+  vec2 d = (q - e.xy) / s;
+  float w = bell(d / vec2(12., 9.));
+  float pivot = e.y + 3.5 * s;
+  float squash = 0.3 * eyeFx.y - 0.17 * eyeFx.x + 0.85 * smoothstep(0., 0.9, lid);
+  q.y = pivot + (q.y - pivot) * (1. + squash * w);
+  q.x = e.x + (q.x - e.x) * (1. - 0.08 * eyeFx.x * w);
+  q -= eyeFx.zw * 2. * s * bell(d / vec2(6.5, 5.5));
+  return q;
+}
+
+void main() {
+  vec2 o = vec2(gl_FragCoord.x * px, 512. - gl_FragCoord.y * px);
+  float s = motion.w;
+  vec2 mouth = seam.xy;
+
+  // Head and body pose: the head turns and nods about a pivot under the chin, the body breathes.
+  vec2 p = o;
+  vec2 d = p - mouth;
+  float head = 1. - smoothstep(26. * s, 129. * s, d.y);
+  vec2 pivot = d - vec2(0., 65. * s);
+  vec2 shift = pose.xy * vec2(6., 4.) + vec2(0., motion.x);
+  shift += pose.z * vec2(-pivot.y, pivot.x) + pivot * motion.y * 0.027;
+  shift.x += pose.x * bell(d / (vec2(78., 120.) * s)) * 3.;
+  p -= mix(vec2(-pose.x * 2., -pose.w * 3.), shift, head);
+
+  // Mouth corners lift for a smile (one side more for a smirk) and drop for a frown.
+  vec2 q = p;
+  float hw = geo.x;
+  float dx = q.x - mouth.x;
+  float v0 = q.y - seamAt(dx);
+  float side = dx / hw;
+  float corner = min(side * side, 1.3) * exp(-pow(max(abs(side) - 1., 0.) * 1.6, 2.));
+  q.y += (mood.x + mood.y * clamp(side, -1., 1.)) * 3. * s * corner * exp(-pow(v0 / (9. * s), 2.));
+  // Lips stretch wide for ee and pucker in for oo.
+  float k = 0.11 * shape.y - 0.32 * shape.z;
+  q.x = mouth.x + dx / (1. + k * bell(vec2(dx / (1.5 * hw), v0 / (11. * s))));
+  dx = q.x - mouth.x;
+  float sy = seamAt(dx);
+  float v = q.y - sy;
+
+  // The lips part along the seam: upper lip rises a little, lower lip and jaw drop more.
+  float hp = hw * (1. - 0.4 * shape.z);
+  float tt = dx / hp;
+  float prof = pow(max(0., 1. - tt * tt), mix(0.8, 0.45, shape.z));
+  float reach = shape.x * hw * 0.56;
+  float gap = reach * prof;
+  float gUp = gap * 0.3, gDn = gap * 0.7;
+  float edge;
+  if (v < 0.) {
+    float h = -v, hs = max(h - gUp, 0.);
+    for (int i = 0; i < 4; i++) hs = max(h - gUp * (1. - smoothstep(0., 9.5 * s, hs)), 0.);
+    q.y = sy - hs;
+    edge = gUp - h;
+  } else {
+    float lipT = 14. * s, chin = geo.y;
+    float jaw = reach * 0.7 * exp(-pow(dx / (1.6 * hw), 2.));
+    float ds = max(v - gDn, 0.);
+    for (int i = 0; i < 6; i++) {
+      float D = mix(gDn, jaw, smoothstep(0., lipT, ds)) * mix(1., 0.5, smoothstep(lipT, chin, ds))
+              * (1. - smoothstep(chin - 2. * s, chin + 14. * s, ds));
+      ds = mix(ds, max(v - D, 0.), 0.7);
+    }
+    q.y = sy + ds;
+    edge = gDn - v;
+  }
+  // Lips press thin on m, b, p and push out fuller on oo.
+  float lv = q.y - sy;
+  q.y = sy + lv * (1. + (mood.z * 0.28 - shape.z * 0.16) * exp(-pow(lv / (5. * s), 2.)) * exp(-side * side));
+
+  q = eyeRig(q, eyeL, -1., brow.x, lids.x);
+  q = eyeRig(q, eyeR, 1., brow.y, lids.y);
+
+  // Expression frames own the whole face, except the mouth while she talks: that stays the rigged
+  // neutral mouth, so a painted grin never fights the lip sync.
+  vec2 uv = q / 512.;
+  float m = smoothstep(1., 0.55, length(vec2(dx / (hw * 1.75), (v - 2. * s) / (16. * s))));
+  vec4 w = emo * mix(1., own, m);
+  vec4 c = layer(uv, 0.) * (1. - w.x - w.y - w.z - w.w);
+  if (w.x > 0.002) c += layer(uv, 1.) * w.x;
+  if (w.y > 0.002) c += layer(uv, 2.) * w.y;
+  if (w.z > 0.002) c += layer(uv, 3.) * w.z;
+  if (w.w > 0.002) c += layer(uv, 4.) * w.w;
+  float bl = smoothstep(0.45, 0.95, lids.x) * smoothstep(1., 0.6, length((q - eyeL.xy) / (vec2(19., 14.) * s)));
+  float br = smoothstep(0.45, 0.95, lids.y) * smoothstep(1., 0.6, length((q - eyeR.xy) / (vec2(19., 14.) * s)));
+  float b = max(bl, br);
+  if (b > 0.002) c = mix(c, layer(uv, 5.), b);
+
+  if (fx.x > 0.002) {
+    float bw = bell((q - eyeL.xy - vec2(-3., 21.) * s) / (vec2(13., 8.) * s))
+             + bell((q - eyeR.xy - vec2(3., 21.) * s) / (vec2(13., 8.) * s));
+    c.rgb = mix(c.rgb, c.rgb * vec3(1., 0.74, 0.76) + vec3(0.06, 0., 0.02) * c.a, fx.x * 0.6 * bw);
+  }
+
+  // Inside the mouth: warm dark cavity, tongue, softly shaded teeth. Nothing is pure white.
+  if (gap > 0.04) {
+    c.rgb *= 1. - 0.15 * exp(-pow(max(-edge, 0.) / (1.2 * s), 2.)) * min(gap / 3., 1.);
+    if (edge > -1.5 * px) {
+      float kk = clamp((v + gUp) / gap, 0., 1.);
+      float at = abs(tt);
+      float open = smoothstep(0.8, 3.2, gap / s);
+      vec3 cav = mix(vec3(0.42, 0.14, 0.15), vec3(0.2, 0.05, 0.07), (1. - at * at) * open) * (0.68 + 0.32 * kk);
+      vec2 tq = vec2(dx / (hp * 0.6), (v - gDn + gap * 0.05) / (gap * 0.45 + 0.01));
+      cav = mix(cav, vec3(0.72, 0.33, 0.36) * (0.8 + 0.2 * kk), smoothstep(0.3, 0.65, shape.x) * smoothstep(1., 0.65, length(tq)) * 0.85);
+      float th = min(gap * 0.4, 2.6 * s) * shape.w * (1. - smoothstep(0.3, 0.62, at));
+      vec3 enamel = vec3(0.86, 0.82, 0.78) * (0.7 + 0.3 * (1. - at * at)) * mix(0.78, 1., smoothstep(0., th * 0.7 + 0.01, v + gUp));
+      cav = mix(cav, enamel, smoothstep(-0.6 * px, 0.6 * px, th - (v + gUp)) * step(0.06, th) * smoothstep(1., 2.6, gap / s));
+      float lt = min(gap * 0.16, 1.4 * s) * smoothstep(0.62, 0.95, shape.x) * (1. - smoothstep(0.2, 0.4, at));
+      cav = mix(cav, vec3(0.72, 0.68, 0.64) * (0.75 + 0.2 * (1. - at * at)), smoothstep(-0.6 * px, 0.6 * px, lt - (gDn - v)) * step(0.06, lt));
+      c.rgb = mix(c.rgb, cav * c.a, smoothstep(-0.7 * px, 0.7 * px, edge));
+    }
+  }
+
+  float off = pose.x > 0. ? -0.005 : 0.005;
+  float rimA = max(0., c.a - layer(uv + vec2(off, 0.), 0.).a);
+  float rimB = max(0., c.a - layer(uv + vec2(-off * 0.8, -0.002), 0.).a);
+  c.rgb += rimA * rim * (0.26 + motion.z * 0.95 + abs(pose.x) * 0.32);
+  c.rgb += rimB * mix(rim, vec3(0.52, 0.94, 1.), 0.45) * (0.14 + motion.z * 0.45);
+  color = c * (1. - smoothstep(425., 512., o.y));
+}`;
+
+// GPU renderer: all frames of one companion live in a texture array, so a frame costs one draw call
+// and a handful of uniforms; nothing is re-uploaded while she talks.
+function gpuRenderer(canvas) {
+  const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false, alpha: true });
+  if (!gl) return null;
+  const program = gl.createProgram();
+  for (const [kind, code] of [
+    [gl.VERTEX_SHADER, VERT],
+    [gl.FRAGMENT_SHADER, FRAG],
+  ]) {
+    const sh = gl.createShader(kind);
+    gl.shaderSource(sh, '#version 300 es\n' + code);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.warn('ira face shader:', gl.getShaderInfoLog(sh));
+      return null;
+    }
+    gl.attachShader(program, sh);
+    gl.deleteShader(sh);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+  gl.useProgram(program);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 10, gl.RGBA8, 512, 512, FRAMES.length);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // Premultiply on the CPU once per companion: browsers disagree on UNPACK_PREMULTIPLY_ALPHA for
+  // texture arrays, and straight alpha would bleed the white transparent pixels into the outline.
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  const scratch = document.createElement('canvas');
+  scratch.width = scratch.height = 512;
+  const sctx = scratch.getContext('2d', { willReadFrequently: true });
+  const U = {};
+  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim'])
+    U[k] = gl.getUniformLocation(program, k);
+  let lost = false;
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    lost = true;
+  });
+  return {
+    kind: 'gpu',
+    get lost() {
+      return lost;
+    },
+    upload(images) {
+      FRAMES.forEach((k, i) => {
+        sctx.clearRect(0, 0, 512, 512);
+        sctx.drawImage(images[k].img, 0, 0, 512, 512);
+        const px = new Uint8Array(sctx.getImageData(0, 0, 512, 512).data.buffer);
+        for (let j = 0; j < px.length; j += 4) {
+          const a = px[j + 3] / 255;
+          px[j] = px[j] * a + 0.5;
+          px[j + 1] = px[j + 1] * a + 0.5;
+          px[j + 2] = px[j + 2] * a + 0.5;
+        }
+        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      });
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    },
+    draw(f, r) {
+      if (lost) return;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform1f(U.px, 512 / canvas.width);
+      gl.uniform4fv(U.pose, f.pose);
+      gl.uniform4f(U.motion, f.nod, f.lean, f.glow, r.scale);
+      gl.uniform4fv(U.emo, f.emo);
+      gl.uniform1f(U.own, f.own);
+      gl.uniform2fv(U.lids, f.lids);
+      gl.uniform4fv(U.seam, r.seam);
+      gl.uniform4fv(U.geo, r.geo);
+      gl.uniform4fv(U.shape, f.shape);
+      gl.uniform4fv(U.mood, f.mood);
+      gl.uniform4fv(U.eyeL, r.eyeL);
+      gl.uniform4fv(U.eyeR, r.eyeR);
+      gl.uniform4fv(U.brow, f.brow);
+      gl.uniform4fv(U.eyeFx, f.eyeFx);
+      gl.uniform4f(U.fx, f.blush, 0, 0, 0);
+      gl.uniform3fv(U.rim, r.rim);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+  };
+}
+
+// Canvas 2D fallback for browsers without WebGL2: painted frames blended by weight, per-eye blinks,
+// and the old mouth sprites cross-faded by the same smooth shape channels.
+function flatRenderer(canvas) {
+  const ctx = canvas.getContext('2d');
+  const patch = document.createElement('canvas');
+  patch.width = 112;
+  patch.height = 84;
+  const lips = patch.getContext('2d');
+  const mask = document.createElement('canvas');
+  mask.width = 112;
+  mask.height = 84;
+  const m = mask.getContext('2d');
+  m.scale(56, 42);
+  const fade = m.createRadialGradient(1, 1, 0, 1, 1, 1);
+  fade.addColorStop(0, 'white');
+  fade.addColorStop(0.63, 'white');
+  fade.addColorStop(0.84, 'rgba(255,255,255,.48)');
+  fade.addColorStop(1, 'transparent');
+  m.fillStyle = fade;
+  m.fillRect(0, 0, 2, 2);
+  let images = {};
+  return {
+    kind: 'flat',
+    lost: false,
+    upload(next) {
+      images = next;
+    },
+    draw(f, r, id) {
+      const k = canvas.width / 512;
+      ctx.setTransform(k, 0, 0, k, 0, 0);
+      ctx.clearRect(0, 0, 512, 512);
+      ctx.save();
+      ctx.translate(f.pose[0] * 4, f.pose[1] * 3 + f.nod * 0.6);
+      ctx.drawImage(images.idle.img, 0, 0);
+      ['warm', 'focused', 'think', 'excited'].forEach((key, i) => {
+        if (f.emo[i] > 0.002) {
+          ctx.globalAlpha = f.emo[i];
+          ctx.drawImage(images[key].img, 0, 0);
+        }
+      });
+      for (const [lid, e] of [
+        [f.lids[0], r.eyeL],
+        [f.lids[1], r.eyeR],
+      ]) {
+        if (lid < 0.05) continue;
+        ctx.save();
+        ctx.globalAlpha = smooth(0.3, 0.9, lid);
+        ctx.beginPath();
+        ctx.ellipse(e[0], e[1], 19 * r.scale, 14 * r.scale, 0, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.drawImage(images.blink.img, 0, 0);
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+      const [open, wide, round, teeth] = f.shape;
+      const vis = open < 0.05 ? 'closed' : round > 0.5 ? 'oo' : wide > 0.5 ? 'ee' : open < 0.16 && teeth > 0.7 ? 'fv' : open > 0.55 ? 'aa' : 'mid';
+      const sprite = images['m_' + vis];
+      if (vis !== 'closed' && sprite?.ready && images.m_closed?.ready) {
+        const p = DEFAULT_PATCHES[id];
+        lips.clearRect(0, 0, 112, 84);
+        lips.globalAlpha = 1;
+        lips.drawImage(images.m_closed.img, 0, 0);
+        lips.globalAlpha = smooth(0.04, 0.3, open);
+        lips.drawImage(sprite.img, 0, 0);
+        lips.globalAlpha = 1;
+        lips.globalCompositeOperation = 'destination-in';
+        lips.drawImage(mask, 0, 0);
+        lips.globalCompositeOperation = 'source-over';
+        ctx.drawImage(patch, p.x, p.y);
+      }
+      ctx.restore();
+    },
+  };
+}
+// Mouth-sprite placement, used only by the 2D fallback (kept in sync with assets/ira/visemes.json).
+const DEFAULT_PATCHES = {
+  ira: { x: 199, y: 126 },
+  aria: { x: 202, y: 187 },
+  diya: { x: 201, y: 196 },
+  chloe: { x: 195, y: 136 },
+  sora: { x: 201, y: 151 },
+};
 
 function clauses(text) {
   const parts = [];
@@ -311,6 +623,46 @@ function clauses(text) {
   return parts;
 }
 
+// Coarticulated mouth target at time `ms` of a viseme track: each shape starts easing into the next one
+// a little before the boundary, the way real lips anticipate the coming sound.
+function shapeAt(track, ms, out) {
+  let lo = 0,
+    hi = track.length - 1,
+    i = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (track[mid].t <= ms) {
+      i = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  const cur = track[i] || { t: 0, d: 1e9, v: 'closed' };
+  const next = track[i + 1];
+  const a = shapeOf(cur);
+  const end = cur.t + cur.d;
+  let b = SHAPES.rest,
+    w = smooth(end - 30, end + 60, ms);
+  if (next && next.t <= end + 60) {
+    b = shapeOf(next);
+    w = smooth(cur.t + cur.d * 0.55, end + 25, ms);
+  }
+  for (let k = 0; k < 5; k++) out[k] = lerp(a[k], b[k], w);
+  return out;
+}
+
+// Letters to a rough viseme track, for browser speech that only reports word boundaries.
+function wordTrack(word, t0) {
+  const track = [];
+  let t = t0;
+  for (const ch of String(word).toLowerCase().replace(/[^a-z]/g, '').slice(0, 9)) {
+    const v = /[bmp]/.test(ch) ? 'closed' : /[fv]/.test(ch) ? 'fv' : /[ouw]/.test(ch) ? 'oo' : /[eiy]/.test(ch) ? 'ee' : /a/.test(ch) ? 'aa' : 'mid';
+    if (track.length && track.at(-1).v === v) track.at(-1).d += 45;
+    else track.push({ t, d: 70, v });
+    t += 62;
+  }
+  return track;
+}
+
 export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) {
   let id = VALID_AV.has(avatarId) ? avatarId : savedAvatarId();
   let state = 'idle',
@@ -322,34 +674,40 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   root.className = 'ira-stage';
   root.dataset.avatar = id;
   root.dataset.state = state;
-  // Futuristic holographic celestial astrolabe ring behind every companion
+  root.dataset.emotion = emotion;
+  // Holographic astrolabe rings behind every companion. Each ring is its own element, so the
+  // compositor spins it without repainting.
   const svgNS = 'http://www.w3.org/2000/svg';
-  const holo = document.createElementNS(svgNS, 'svg');
-  holo.setAttribute('class', 'ira-holo');
-  holo.setAttribute('viewBox', '0 0 320 320');
-  holo.setAttribute('aria-hidden', 'true');
   const svgEl = (tag, attrs) => {
     const el = document.createElementNS(svgNS, tag);
     for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
     return el;
   };
-  const outerRing = svgEl('g', { class: 'ira-holo-outer' });
-  outerRing.append(
-    svgEl('circle', { cx: 160, cy: 160, r: 148, fill: 'none', stroke: 'currentColor', 'stroke-width': 0.9, 'stroke-dasharray': '46 12 4 10 18 14', opacity: 0.42 }),
-    svgEl('circle', { cx: 160, cy: 160, r: 136, fill: 'none', stroke: 'currentColor', 'stroke-width': 0.6, 'stroke-dasharray': '2 9', opacity: 0.34 }),
-    svgEl('path', { d: 'M160 8L163 15 160 22 157 15Z', fill: 'currentColor', opacity: 0.8 }),
-    svgEl('path', { d: 'M160 298L163 305 160 312 157 305Z', fill: 'currentColor', opacity: 0.55 }),
-    svgEl('circle', { cx: 308, cy: 160, r: 2.4, fill: 'currentColor', opacity: 0.72 }),
-    svgEl('circle', { cx: 12, cy: 160, r: 2.1, fill: 'currentColor', opacity: 0.52 }),
+  const ring = (cls, children) => {
+    const svg = svgEl('svg', { class: 'ira-holo-ring ' + cls, viewBox: '0 0 320 320', 'aria-hidden': 'true' });
+    svg.append(...children);
+    return svg;
+  };
+  const holo = document.createElement('div');
+  holo.className = 'ira-holo';
+  holo.setAttribute('aria-hidden', 'true');
+  holo.append(
+    ring('ira-holo-outer', [
+      svgEl('circle', { cx: 160, cy: 160, r: 148, fill: 'none', stroke: 'currentColor', 'stroke-width': 0.9, 'stroke-dasharray': '46 12 4 10 18 14', opacity: 0.42 }),
+      svgEl('circle', { cx: 160, cy: 160, r: 136, fill: 'none', stroke: 'currentColor', 'stroke-width': 0.6, 'stroke-dasharray': '2 9', opacity: 0.34 }),
+      svgEl('path', { d: 'M160 8L163 15 160 22 157 15Z', fill: 'currentColor', opacity: 0.8 }),
+      svgEl('path', { d: 'M160 298L163 305 160 312 157 305Z', fill: 'currentColor', opacity: 0.55 }),
+      svgEl('circle', { cx: 308, cy: 160, r: 2.4, fill: 'currentColor', opacity: 0.72 }),
+      svgEl('circle', { cx: 12, cy: 160, r: 2.1, fill: 'currentColor', opacity: 0.52 }),
+    ]),
+    ring('ira-holo-inner', [
+      svgEl('circle', { cx: 160, cy: 160, r: 120, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.1, 'stroke-dasharray': '64 26 8 18', opacity: 0.35 }),
+      svgEl('path', { d: 'M56 106A118 118 0 0 1 264 106', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3, opacity: 0.45 }),
+      svgEl('circle', { cx: 244, cy: 76, r: 2.2, fill: 'currentColor', opacity: 0.85 }),
+      svgEl('circle', { cx: 76, cy: 244, r: 1.8, fill: 'currentColor', opacity: 0.6 }),
+    ]),
   );
-  const innerRing = svgEl('g', { class: 'ira-holo-inner' });
-  innerRing.append(
-    svgEl('circle', { cx: 160, cy: 160, r: 120, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.1, 'stroke-dasharray': '64 26 8 18', opacity: 0.35 }),
-    svgEl('path', { d: 'M56 106A118 118 0 0 1 264 106', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3, opacity: 0.45 }),
-    svgEl('circle', { cx: 244, cy: 76, r: 2.2, fill: 'currentColor', opacity: 0.85 }),
-    svgEl('circle', { cx: 76, cy: 244, r: 1.8, fill: 'currentColor', opacity: 0.6 }),
-  );
-  holo.append(outerRing, innerRing);
+  const [outerRing, innerRing] = holo.children;
   const frame = document.createElement('button');
   frame.className = 'ira-stage-frame';
   frame.type = 'button';
@@ -359,24 +717,59 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     if (typeof line === 'string') sayCaption(line);
   };
   root.append(holo, frame);
-  const composite = surface(),
-    ctx = composite.getContext('2d'),
-    render = rig(composite, frame);
-  const patch = surface(112, 84),
-    lips = patch.getContext('2d');
-  const mask = surface(112, 84),
-    alpha = mask.getContext('2d');
-  alpha.scale(56, 42);
-  const fade = alpha.createRadialGradient(1, 1, 0, 1, 1, 1);
-  fade.addColorStop(0, 'white');
-  fade.addColorStop(0.63, 'white');
-  fade.addColorStop(0.84, 'rgba(255,255,255,.48)');
-  fade.addColorStop(1, 'transparent');
-  alpha.fillStyle = fade;
-  alpha.fillRect(0, 0, 2, 2);
-  const images = {};
+
+  let canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 512;
+  frame.append(canvas);
+  let renderer = gpuRenderer(canvas);
+  function useFlat() {
+    const next = document.createElement('canvas');
+    next.width = next.height = canvas.width;
+    canvas.replaceWith(next);
+    canvas = next;
+    renderer = flatRenderer(canvas);
+    shown = null;
+    images = {};
+    load();
+  }
+  if (!renderer) {
+    canvas.width = canvas.height = 512;
+    renderer = flatRenderer(canvas);
+  }
+  // Render at the device resolution of the stage (sharper than scaling a 512 bitmap in CSS).
+  const resize = new ResizeObserver(([entry]) => {
+    const css = entry.contentRect.width;
+    if (!css) return;
+    const size = Math.round(clamp(css * (window.devicePixelRatio || 1), 256, 1024));
+    if (canvas.width !== size) canvas.width = canvas.height = size;
+  });
+  resize.observe(frame);
+
+  // Frames for the chosen companion; the GPU keeps showing the previous one until all have loaded.
+  let shown = null,
+    rig = faceRig(id),
+    images = {},
+    loading = 0;
   function load() {
-    for (const k of [...EMO_KEYS, ...VIS_KEYS.map((v) => 'm_' + v)]) images[k] = loadImg(avatarAsset(id, k));
+    const want = id,
+      ticket = ++loading;
+    const keys = renderer.kind === 'flat' ? [...FRAMES, ...VIS_KEYS.map((v) => 'm_' + v)] : FRAMES;
+    const next = Object.fromEntries(keys.map((k) => [k, loadImg(avatarAsset(want, k))]));
+    Promise.all(FRAMES.map((k) => next[k].done)).then((ok) => {
+      if (ticket !== loading || !ok.every(Boolean)) return;
+      const swap = () => {
+        if (ticket !== loading) return;
+        images = next;
+        renderer.upload(images);
+        shown = want;
+        rig = faceRig(want);
+        canvas.classList.remove('is-swapping');
+      };
+      if (shown && shown !== want) {
+        canvas.classList.add('is-swapping');
+        setTimeout(swap, 150);
+      } else swap();
+    });
   }
   load();
   function setAvatar(next) {
@@ -393,8 +786,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
 
   let ac,
     session,
-    browserWord = 'closed',
-    browserUntil = 0,
+    browser = null,
     captionUntil = 0,
     captionMood;
   function unlock() {
@@ -409,10 +801,18 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     }
   }
   for (const event of ['pointerdown', 'keydown']) window.addEventListener(event, unlock, { once: true });
+  // The moment the listener actually hears, on the audio clock (accounts for output latency,
+  // which is large on Bluetooth headsets).
+  function heard() {
+    const ts = ac.getOutputTimestamp?.();
+    if (ts && ts.contextTime > 0 && ts.performanceTime > 0)
+      return ts.contextTime + Math.max(0, performance.now() - ts.performanceTime) / 1000;
+    return ac.currentTime - (ac.outputLatency || ac.baseLatency || 0);
+  }
   function stopAudio() {
     const old = session;
     session = null;
-    browserUntil = 0;
+    browser = null;
     if (!old) return;
     old.abort.abort();
     if (old.utterance) window.speechSynthesis?.cancel();
@@ -425,10 +825,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     }
   }
   // Three concurrent decoders, one ordered scheduling cursor. No onended round-trip between clips.
-  async function stream(text, fetchClause, rate, done) {
+  async function stream(text, fetchClause, rate, done, whole = false) {
     stopAudio();
     const q = (session = { abort: new AbortController(), clips: [], end: 0 });
-    const chunks = clauses(text);
+    const chunks = whole ? [text] : clauses(text);
     let index = 0;
     const finish = () => {
       if (session !== q) return;
@@ -444,8 +844,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       q.gain = ac.createGain();
       q.analyser = ac.createAnalyser();
       q.analyser.fftSize = 1024;
-      q.analyser.smoothingTimeConstant = 0.54;
-      q.wave = new Float32Array(1024);
+      q.analyser.smoothingTimeConstant = 0.6;
       q.bins = new Uint8Array(512);
       q.analyser.connect(q.gain).connect(ac.destination);
       async function decode(chunk) {
@@ -467,14 +866,14 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         const src = (clip.src = ac.createBufferSource());
         src.buffer = clip.buffer;
         src.connect(q.analyser);
-        // Retain short natural pauses, discard encoder padding between requests.
+        // Keep short natural pauses, drop encoder padding between requests.
         const first = clip.env.findIndex((v) => v >= 0.055);
         let last = clip.env.length - 1;
         while (last > first && clip.env[last] < 0.055) last--;
-        clip.offset = Math.max(0, (first - 1) / 60);
+        clip.offset = Math.max(0, (first - 2) / clip.fps);
         const duration =
-          first < 0 ? src.buffer.duration : Math.min(src.buffer.duration, (last + 5) / 60) - clip.offset;
-        clip.start = Math.max(ac.currentTime, q.end);
+          first < 0 ? src.buffer.duration : Math.min(src.buffer.duration, (last + 8) / clip.fps) - clip.offset;
+        clip.start = Math.max(ac.currentTime + 0.02, q.end);
         clip.end = q.end = clip.start + duration;
         q.clips.push(clip);
         src.onended = () => {
@@ -494,9 +893,12 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         if (!window.speechSynthesis || !rest) return finish();
         const u = (q.utterance = new SpeechSynthesisUtterance(rest));
         u.rate = 1 + parseInt(rate, 10) / 100;
-        u.onstart = () => sayCaption(rest);
+        u.onstart = () => sayCaption(rest, firstTag(chunks.slice(index).join(' ')));
         u.onboundary = (e) => pulseBrowserWord(rest.slice(e.charIndex).split(/\s/)[0]);
-        u.onerror = u.onend = finish;
+        u.onerror = u.onend = () => {
+          browser = null;
+          finish();
+        };
         speechSynthesis.speak(u);
       };
       if (q.clips.length) q.clips.at(-1).src.onended = fallback;
@@ -504,55 +906,61 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     }
   }
   function pulseBrowserWord(word) {
-    browserUntil = performance.now() + 150;
-    browserWord = /^[bmp]/i.test(word)
-      ? 'closed'
-      : /^[fv]/i.test(word)
-        ? 'fv'
-        : /[ou]/i.test(word)
-          ? 'oo'
-          : /[ei]/i.test(word)
-            ? 'ee'
-            : 'aa';
+    const now = performance.now();
+    const track = wordTrack(word, now);
+    browser = { track, until: (track.at(-1)?.t || now) + 140 };
   }
-  function sayCaption(text, emo = detectEmotion(text), ms = 5000) {
-    captionMood = emo;
+  function sayCaption(text, emo, ms = 5000) {
+    captionMood = normEmotion(emo || firstTag(text) || detectEmotion(text));
     captionUntil = performance.now() + ms;
     onCaption?.(stripEmotionTags(text), ms);
   }
+  function firstTag(text) {
+    const m = /\[([a-z]+)\]/i.exec(String(text || ''));
+    return m && normEmotion(m[1]) !== 'idle' ? m[1] : null;
+  }
+
+  // ---- what the voice is doing right now
   const bands = [0, 0, 0];
-  function sample(q, clip) {
-    const { analyser, wave, bins } = q;
-    analyser.getFloatTimeDomainData(wave);
-    analyser.getByteFrequencyData(bins);
-    let power = 0;
-    for (const v of wave) power += v * v;
-    let start = 1;
-    for (let i = 0; i < 3; i++) {
-      const end = Math.min(512, Math.ceil(([320, 2200, 8500][i] * 1024) / ac.sampleRate));
-      let sum = 0;
-      for (let j = start; j < end; j++) sum += bins[j];
-      bands[i] = sum / Math.max(1, end - start) / 255;
-      start = end;
-    }
-    const time = ac.currentTime - clip.start + clip.offset;
-    const rms = clip.env[Math.floor(time * clip.fps)] || 0;
-    const hit = (track) => track?.find((v) => v.t <= time * 1000 && time * 1000 < v.t + v.d);
-    const energy = rms < 0.055 ? 0 : clamp(0.65 * rms + 2 * Math.sqrt(power / wave.length));
-    const vis = hit(clip.payload.visemes)?.v ?? (bands[2] > 0.32 ? 'fv' : bands[0] > bands[1] ? 'oo' : 'mid');
+  const visShape = [0, 0, 0, 0, 0];
+  function envAt(clip, sec) {
+    const f = sec * clip.fps,
+      i = Math.floor(f);
+    const a = clip.env[i] || 0,
+      b = clip.env[i + 1] || 0;
+    return lerp(a, b, f - i);
+  }
+  function listen(q, clip) {
+    const time = heard() - clip.start + clip.offset;
+    const ahead = time + 0.045; // lips lead the sound slightly
+    const env = envAt(clip, time);
     if (!clip.captioned) {
       clip.captioned = true;
       onCaption?.(clip.payload.text, 0);
     }
-    return { energy, vis: energy ? vis : 'closed', emo: hit(clip.payload.emotions)?.emo };
+    q.analyser.getByteFrequencyData(q.bins);
+    let start = 1;
+    for (let i = 0; i < 3; i++) {
+      const end = Math.min(512, Math.ceil(([320, 2200, 8500][i] * 1024) / ac.sampleRate));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += q.bins[j];
+      bands[i] = sum / Math.max(1, end - start) / 255;
+      start = end;
+    }
+    const track = clip.payload.visemes;
+    if (track?.length) shapeAt(track, ahead * 1000, visShape);
+    else {
+      const guess = bands[2] > 0.32 ? 'fv' : bands[0] > bands[1] ? 'oo' : 'mid';
+      SHAPES[env > 0.06 ? guess : 'closed'].forEach((v, k) => (visShape[k] = v));
+    }
+    const hit = clip.payload.emotions?.find((v) => v.t <= time * 1000 && time * 1000 < v.t + v.d);
+    return { env, emo: hit ? normEmotion(hit.emo) : null, voiced: env > 0.05 };
   }
 
+  // ---- parallax
   let tx = 0,
-    ty = 0,
-    x = 0,
-    y = 0,
-    vx = 0,
-    vy = 0;
+    ty = 0;
+  const look = { x: spring(), y: spring() };
   function attachParallax(host) {
     function move(e) {
       if (e.pointerType === 'touch') return;
@@ -570,124 +978,254 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       host.removeEventListener('pointerleave', reset);
     };
   }
-  let prev = 0,
-    blinkAt = performance.now() + 2200,
-    double = false,
-    nextLook = 0;
-  let vis = 'closed',
-    lastVis = vis,
-    changed = 0,
-    jaw = 0,
-    nod = 0,
-    level = 0,
-    lean = 0,
-    tilt = 0;
-  const weights = { warm: 0, focused: 0, think: 0, excited: 0 };
+
+  // ---- animation state
+  const S = {
+    open: spring(), wide: spring(), round: spring(), teeth: spring(), press: spring(),
+    smile: spring(), smirk: spring(), browL: spring(), browR: spring(), inner: spring(),
+    widen: spring(), squint: spring(), blush: spring(), roll: spring(), lean: spring(),
+    gazeX: spring(), gazeY: spring(), nod: spring(), flash: spring(), talk: spring(), level: spring(),
+  };
+  const weights = Object.fromEntries(Object.keys(MOODS).map((k) => [k, k === 'idle' ? 1 : 0]));
+  let prev = performance.now(),
+    blinkAt = prev + 1800,
+    blinkDouble = false,
+    wink = null,
+    laughUntil = 0,
+    saccadeAt = 0,
+    sacX = 0,
+    sacY = 0,
+    envSlow = 0,
+    lastBeat = 0,
+    lastFlash = 0,
+    lastVoiced = 0,
+    acting = null,
+    hold = null,
+    glow = 0,
+    spinA = 0,
+    spinB = 0,
+    cssPulse = -1;
+  const cssBands = [-1, -1, -1];
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const frameOut = { pose: [0, 0, 0, 0], emo: [0, 0, 0, 0], lids: [0, 0], shape: [0, 0, 0, 0], mood: [0, 0, 0, 0], brow: [0, 0, 0, 0], eyeFx: [0, 0, 0, 0], own: 1, nod: 0, lean: 0, glow: 0, blush: 0 };
+
+  function startMood(next, now) {
+    const once = MOODS[next].once;
+    if (once === 'pop') S.nod.v -= 60;
+    else if (once === 'jolt') {
+      S.nod.v -= 80;
+      S.flash.v += 30;
+    } else if (once === 'nod') S.nod.v += 40;
+    else if (once === 'laugh') laughUntil = now + 2300;
+    else if (once === 'wink') wink = { side: 1, at: now };
+    if (Math.random() < 0.45 && blinkAt - now > 400) blinkAt = now + 60;
+  }
+
   function tick(now) {
     if (!enabled) return;
     raf = requestAnimationFrame(tick);
-    if (!images.idle.ready || !root.getClientRects().length) return;
-    const dt = Math.min(0.033, (now - prev) / 1000),
+    if (renderer.lost) useFlat();
+    if (!shown) return;
+    if (!root.getClientRects().length) {
+      prev = now;
+      return;
+    }
+    const dt = clamp((now - prev) / 1000, 0.001, 0.05),
       t = now / 1000;
     prev = now;
-    vx += ((tx - x) * 118 - vx * 19) * dt;
-    vy += ((ty - y) * 118 - vy * 19) * dt;
-    x += vx * dt;
-    y += vy * dt;
-    const clip = session?.clips.find((c) => ac.currentTime >= c.start && ac.currentTime < c.end);
-    if (!clip) bands.fill(0);
-    const voice = clip ? sample(session, clip) : { energy: 0, vis: now < browserUntil ? browserWord : 'closed' };
-    const energy = state === 'listening' ? mic : voice.energy;
-    nod += (Math.max(0, voice.energy - level) * 11 - nod) * dt * 12;
-    level += (energy - level) * dt * 14;
-    lean += ((state === 'listening' ? 0.7 + mic : 0) - lean) * dt * 7;
-    if (now > nextLook + 1650) nextLook = now + 7000 + Math.random() * 12000;
+    const still = reduced.matches;
+    follow(look.x, tx, 9, dt);
+    follow(look.y, ty, 9, dt);
+
+    // Voice: real audio clip, browser speech, or nothing.
+    const at = session?.clips?.length ? heard() : 0;
+    const clip = session?.clips?.find((c) => at >= c.start && at < c.end);
+    let voice = { env: 0, emo: null, voiced: false };
+    if (clip) voice = listen(session, clip);
+    else {
+      bands.fill(0);
+      if (browser && now < browser.until) {
+        shapeAt(browser.track, now, visShape);
+        voice = { env: 0.7, emo: null, voiced: true };
+      } else SHAPES.closed.forEach((v, k) => (visShape[k] = v));
+    }
+    if (voice.voiced) lastVoiced = now;
+    const talking = now - lastVoiced < 380;
+    follow(S.talk, talking ? 1 : 0, talking ? 22 : 7, dt);
+    follow(S.level, voice.env, 18, dt);
+
+    // Mood: explicit preview > acting cue in the audio > app state > caption > calm.
+    const preview = acting && now < acting.until ? acting.emo : null;
     const mood =
+      preview ||
       voice.emo ||
-      (state === 'thinking'
-        ? 'think'
-        : state === 'listening'
-          ? 'warm'
-          : now < captionUntil
-            ? captionMood
-            : now > nextLook
-              ? 'think'
-              : 'idle');
+      (state === 'thinking' ? 'think' : state === 'listening' ? 'warm' : now < captionUntil ? captionMood : 'idle');
     if (emotion !== mood) {
       emotion = mood;
+      root.dataset.emotion = mood;
+      startMood(mood, now);
       onEmotion?.(mood);
     }
-    const age = now - blinkAt;
-    const blink = state === 'dreaming' ? 1 : age < 55 ? ease(age / 55) : 1 - ease((age - 55) / 95);
-    if (age > 150) {
-      double = !double && Math.random() < 0.17;
-      blinkAt = now + (double ? 120 : 2400 + Math.random() * 3500);
-    }
-    ctx.clearRect(0, 0, 512, 512);
-    ctx.drawImage(images.idle.img, 0, 0);
+    const tau = MOODS[mood].slow ? 0.5 : 0.24;
+    const p = { smile: 0, smirk: 0, browL: 0, browR: 0, inner: 0, widen: 0, squint: 0, blush: 0, roll: 0, lean: 0, gx: 0, gy: 0, chin: 0, open: 0, round: 0 };
+    const fw = { warm: 0, focused: 0, think: 0, excited: 0 };
+    let restW = 0;
     for (const key in weights) {
-      weights[key] = clamp(weights[key] + (key === mood ? 1 : -1) * dt * 4.8);
-      if (weights[key] && images[key].ready) {
-        ctx.globalAlpha = ease(weights[key]);
-        ctx.drawImage(images[key].img, 0, 0);
+      weights[key] += ((key === mood ? 1 : 0) - weights[key]) * (1 - Math.exp(-dt / tau));
+      const w = weights[key];
+      if (w < 0.001) continue;
+      const m = MOODS[key];
+      p.smile += w * (m.smile || 0);
+      p.smirk += w * (m.smirk || 0);
+      p.browL += w * ((m.brow || 0) + (m.browL || 0));
+      p.browR += w * ((m.brow || 0) + (m.browR || 0));
+      p.inner += w * (m.inner || 0);
+      p.widen += w * (m.widen || 0);
+      p.squint += w * (m.squint || 0);
+      p.blush += w * (m.blush || 0);
+      p.roll += w * (m.roll || 0);
+      p.lean += w * (m.lean || 0);
+      p.gx += w * (m.gaze?.[0] || 0);
+      p.gy += w * (m.gaze?.[1] || 0);
+      p.chin += w * (m.chin || 0);
+      if (m.rest) {
+        p.open += w * m.rest.open;
+        p.round += w * m.rest.round;
+        restW += w;
+      }
+      for (const f in m.frames || {}) fw[f] += w * m.frames[f];
+    }
+    const fsum = fw.warm + fw.focused + fw.think + fw.excited;
+    const fk = fsum > 1 ? 1 / fsum : 1;
+
+    // Speech prosody: stressed syllables nod the head and now and then flash the brows.
+    envSlow += (voice.env - envSlow) * (1 - Math.exp(-dt / 0.28));
+    const onset = voice.env - envSlow;
+    if (clip && onset > 0.26 && now - lastBeat > 360) {
+      lastBeat = now;
+      if (!still) S.nod.v += 18 + 30 * onset;
+      if (onset > 0.36 && now - lastFlash > 1700) {
+        lastFlash = now;
+        S.flash.v += 20;
       }
     }
-    if (blink && images.blink.ready) {
-      ctx.globalAlpha = blink;
-      ctx.drawImage(images.blink.img, 0, 0);
+
+    // Mouth: the viseme shape while talking, the mood's resting shape while silent.
+    const talk = S.talk.x;
+    const sp = hold?.shape;
+    const gain = clip ? 0.74 + 0.56 * voice.env : 1;
+    const gate = clip ? smooth(0.025, 0.08, voice.env) : 1;
+    const openT = sp ? sp[0] : lerp(p.open, visShape[0] * gain * gate, talk);
+    follow(S.open, openT, 45, dt);
+    follow(S.wide, sp ? sp[1] : lerp(0, visShape[1], talk), 30, dt);
+    follow(S.round, sp ? sp[2] : lerp(p.round, visShape[2], talk), 28, dt);
+    follow(S.teeth, sp ? sp[3] : lerp(0, visShape[3], talk), 34, dt);
+    follow(S.press, sp ? sp[4] : visShape[4] * talk, 50, dt);
+    follow(S.smile, p.smile + 0.08 * talk, 7, dt);
+    follow(S.smirk, p.smirk, 7, dt);
+
+    // Brows, lids, gaze, blush, head.
+    follow(S.flash, 0, 9, dt);
+    follow(S.browL, p.browL, 14, dt);
+    follow(S.browR, p.browR, 14, dt);
+    follow(S.inner, p.inner, 9, dt);
+    follow(S.widen, p.widen, 12, dt);
+    follow(S.squint, p.squint, 10, dt);
+    follow(S.blush, p.blush, 3, dt);
+    if (now > saccadeAt) {
+      saccadeAt = now + (talking ? 900 : 1300) + Math.random() * (talking ? 1800 : 3200);
+      const r = talking ? 0.18 : 0.38;
+      sacX = (Math.random() * 2 - 1) * r;
+      sacY = (Math.random() * 2 - 1) * r * 0.6;
     }
-    const eye = eyes[id];
-    ctx.globalAlpha = (1 - blink) * (0.48 + 0.13 * Math.sin(t * 3));
-    ctx.fillStyle = '#fff';
-    for (const cx of [eye[0], eye[1]]) {
-      ctx.beginPath();
-      ctx.arc(cx - 2 + x, eye[2] - 3 + y, 1.6, 0, Math.PI * 2);
-      ctx.fill();
+    follow(S.gazeX, clamp(p.gx + sacX + look.x.x * 0.55, -1, 1), 46, dt);
+    follow(S.gazeY, clamp(p.gy + sacY + look.y.x * 0.45, -1, 1), 46, dt);
+    follow(S.roll, p.roll + (still ? 0 : 0.25 * Math.sin(t * 0.77) + 0.35 * talk * Math.sin(t * 1.13)), MOODS[mood].slow ? 2.4 : 4, dt);
+    follow(S.lean, p.lean + (state === 'listening' ? 0.7 + mic : 0), 6, dt);
+    const laugh = now < laughUntil ? smooth(0, 300, laughUntil - now) : 0;
+    follow(S.nod, -2.2 * p.chin + (still ? 0 : 0.5 * talk * Math.sin(t * 1.7)), 9, dt);
+
+    // Eyelids: natural blinks (sometimes doubled), the playful wink, closed while dreaming.
+    let lid = 0;
+    const age = now - blinkAt;
+    if (age >= 0) {
+      lid = age < 70 ? ease(age / 70) : age < 100 ? 1 : 1 - ease((age - 100) / 110);
+      if (age > 210) {
+        blinkDouble = !blinkDouble && Math.random() < 0.15;
+        blinkAt = now + (blinkDouble ? 140 : 2200 + Math.random() * 3600);
+      }
     }
-    ctx.globalAlpha = 1;
-    const p = DEFAULT_PATCHES[id];
-    if (vis !== voice.vis) {
-      lastVis = vis;
-      vis = voice.vis;
-      changed = now;
+    const lids = [lid, lid];
+    if (wink) {
+      const wa = now - wink.at;
+      const wl = wa < 90 ? ease(wa / 90) : wa < 420 ? 1 : 1 - ease((wa - 420) / 150);
+      lids[wink.side] = Math.max(lids[wink.side], wl);
+      if (wa > 570) wink = null;
     }
-    const blend = ease((now - changed) / 28);
-    if (images.m_closed.ready && images['m_' + vis]?.ready) {
-      lips.clearRect(0, 0, p.w, p.h);
-      const old = images['m_' + lastVis];
-      if (blend < 1 && old?.ready && vis !== 'closed') lips.drawImage(old.img, 0, 0);
-      lips.globalAlpha = vis === 'closed' ? 1 : blend;
-      lips.drawImage(images['m_' + vis].img, 0, 0);
-      lips.globalAlpha = 1;
-      lips.globalCompositeOperation = 'destination-in';
-      lips.drawImage(mask, 0, 0);
-      lips.globalCompositeOperation = 'source-over';
-      ctx.drawImage(patch, p.x, p.y);
+    if (state === 'dreaming') lids[0] = lids[1] = 1;
+    if (hold?.lids) [lids[0], lids[1]] = hold.lids;
+
+    // Pack the frame.
+    const breath = still ? 0 : Math.sin(t * 1.47);
+    const f = frameOut;
+    f.pose[0] = still ? 0 : look.x.x + 0.13 * Math.sin(t * 0.8);
+    f.pose[1] = still ? 0 : look.y.x - 0.25 * breath;
+    f.pose[2] = still ? 0 : S.roll.x * 0.045 + 0.009 * Math.sin(t * 0.77);
+    f.pose[3] = breath;
+    f.nod = still ? 0 : S.nod.x + laugh * 1.3 * Math.sin(t * 27);
+    f.lean = still ? 0 : S.lean.x;
+    glow += (S.level.x + bands[2] * 0.4 - glow) * (1 - Math.exp(-dt / 0.08));
+    f.glow = glow;
+    f.emo[0] = fw.warm * fk;
+    f.emo[1] = fw.focused * fk;
+    f.emo[2] = fw.think * fk;
+    f.emo[3] = fw.excited * fk;
+    f.own = (1 - talk) * (1 - clamp(restW * 2.5));
+    f.lids[0] = lids[0];
+    f.lids[1] = lids[1];
+    f.shape[0] = clamp(S.open.x, 0, 1.1);
+    f.shape[1] = clamp(S.wide.x, -0.2, 1);
+    f.shape[2] = clamp(S.round.x, 0, 1);
+    f.shape[3] = clamp(S.teeth.x, 0, 1);
+    f.mood[0] = S.smile.x;
+    f.mood[1] = S.smirk.x;
+    f.mood[2] = clamp(S.press.x, 0, 1);
+    f.brow[0] = S.browL.x + S.flash.x;
+    f.brow[1] = S.browR.x + S.flash.x;
+    f.brow[2] = S.inner.x;
+    f.eyeFx[0] = S.widen.x;
+    f.eyeFx[1] = clamp(S.squint.x + 0.5 * laugh, 0, 1);
+    f.eyeFx[2] = S.gazeX.x;
+    f.eyeFx[3] = S.gazeY.x;
+    f.blush = clamp(S.blush.x, 0, 1);
+    if (hold?.frame) Object.assign(f, hold.frame);
+    renderer.draw(f, rig, shown);
+    lastFrame = f;
+
+    // Rings spin faster while she talks; the speed eases, so they never jump.
+    if (!still) {
+      spinA = (spinA + dt * (360 / 34) * (1 + 0.9 * talk)) % 360;
+      spinB = (spinB - dt * (360 / 22) * (1 + talk)) % 360;
+      outerRing.style.transform = `rotate(${spinA.toFixed(2)}deg)`;
+      innerRing.style.transform = `rotate(${spinB.toFixed(2)}deg)`;
     }
-    const open = { closed: 0, fv: 0.15, mid: 0.54, ee: 0.32, oo: 0.66, aa: 1 }[vis] || 0;
-    jaw += (open * (0.5 + voice.energy) - jaw) * dt * 28;
-    tilt += (weights.think * 0.043 - weights.warm * 0.023 - tilt) * dt * 5;
-    const still = reduced.matches,
-      breath = still ? 0 : Math.sin(t * 1.47);
-    render({
-      mouth: [p.x + p.w / 2, p.y + p.h / 2],
-      eye,
-      rim: RIMS[id] || RIMS.ira,
-      pose: still
-        ? [0, 0, 0, 0]
-        : [x + 0.13 * Math.sin(t * 0.8), y - 0.25 * breath, tilt + 0.009 * Math.sin(t * 0.77), breath],
-      motion: [jaw, still ? 0 : nod, still ? 0 : lean, level + bands[2] * 0.4],
-    });
+    // Cheap CSS glow: only opacity/transform depend on these, and they are written only on change.
     const shimmer = !still && ['thinking', 'dreaming'].includes(state) ? 0.5 + 0.5 * Math.sin(t * 3) : 0;
-    root.style.setProperty('--pulse', String(level + 0.05 * breath + 0.2 * shimmer));
-    for (let i = 0; i < 3; i++) root.style.setProperty('--band' + i, String(bands[i]));
+    const pulse = Math.round((glow + 0.05 * breath + 0.2 * shimmer) * 100) / 100;
+    if (pulse !== cssPulse) root.style.setProperty('--pulse', String((cssPulse = pulse)));
+    for (let i = 0; i < 3; i++) {
+      const b = Math.round(bands[i] * 50) / 50;
+      if (b !== cssBands[i]) root.style.setProperty('--band' + i, String((cssBands[i] = b)));
+    }
   }
+  let lastFrame = null;
   function setActive(on) {
     enabled = on;
     cancelAnimationFrame(raf);
-    if (on) raf = requestAnimationFrame(tick);
-    else stopAudio();
+    if (on) {
+      prev = performance.now();
+      raf = requestAnimationFrame(tick);
+    } else stopAudio();
   }
   setActive(true);
   return {
@@ -703,22 +1241,34 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       root.dataset.state = state = next || 'idle';
     },
     getState: () => state,
+    getEmotion: () => emotion,
     setMicLevel(v) {
       mic = clamp(v);
     },
     sayCaption,
+    // Act a mood for `ms` (expression previews, tests).
+    act(emo, ms = 3200) {
+      acting = { emo: normEmotion(emo), until: performance.now() + ms };
+    },
+    // Freeze rig channels for inspection: { shape:[open,wide,round,teeth,press], lids:[l,r] }.
+    hold(spec) {
+      hold = spec || null;
+    },
+    debug: () => ({ renderer: renderer.kind, shown, frame: lastFrame && JSON.parse(JSON.stringify(lastFrame)) }),
     async playSyncPayload(payload, done) {
       if (!payload?.audio_b64) return false;
-      await stream(payload.text || 'Audio', () => payload, '+0%', done);
+      // One ready-made payload is one clip: never split it into clauses (that replays the audio).
+      await stream(payload.text || 'Audio', () => payload, '+0%', done, true);
       return true;
     },
     startBrowserSpeech: sayCaption,
     pulseBrowserWord,
     clearBrowserSpeech() {
-      browserUntil = 0;
+      browser = null;
     },
     destroy() {
       setActive(false);
+      resize.disconnect();
       for (const event of ['pointerdown', 'keydown']) window.removeEventListener(event, unlock);
       ac?.close();
     },

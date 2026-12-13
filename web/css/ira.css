@@ -47,22 +47,27 @@
 .ira-stage[data-avatar=sora] { --av-a:232,121,249; --av-b:34,211,238; --av-c:139,92,246 }
 .ira-stage::before,.ira-stage::after { content:""; position:absolute; inset:5%; border-radius:50%; z-index:-2; pointer-events:none; transition:background .45s ease, border-color .45s ease }
 .ira-stage::before { background:radial-gradient(ellipse at 74% 26%,rgba(var(--av-b),.26),transparent 58%),radial-gradient(ellipse at 26% 68%,rgba(var(--av-a),.28),transparent 70%),radial-gradient(circle at 50% 50%,rgba(var(--av-c),.14),transparent 62%); box-shadow:0 0 64px rgba(var(--av-a),.18), inset 0 0 42px rgba(var(--av-b),.16); border:1px solid rgba(var(--av-b),.28); transform:scale(calc(1 + var(--pulse)*.09 + var(--band0)*.055)) }
-.ira-stage::after { inset:1%; border:1px solid rgba(var(--av-a),calc(.2 + var(--band2)*.52)); box-shadow:0 0 22px rgba(var(--av-b),calc(.08 + var(--pulse)*.36)); transform:scale(calc(1 + var(--pulse)*.075 + var(--band1)*.05)) }
-.ira-holo { position:absolute; inset:-4%; width:108%; height:108%; z-index:-1; pointer-events:none; color:rgb(var(--av-a)); filter:drop-shadow(0 0 8px rgba(var(--av-b),.45)); opacity:calc(.68 + var(--pulse)*.32); transform:scale(calc(1 + var(--band1)*.045)); transition:color .45s ease }
-.ira-holo-outer { transform-origin:160px 160px; animation:ira-holo-spin 34s linear infinite }
-.ira-holo-inner { transform-origin:160px 160px; color:rgb(var(--av-b)); animation:ira-holo-spin 22s linear infinite reverse }
-.ira-stage[data-state=speaking] .ira-holo-outer { animation-duration:18s }
-.ira-stage[data-state=speaking] .ira-holo-inner { animation-duration:11s }
+.ira-stage::after { inset:1%; border:1px solid rgba(var(--av-a),.62); box-shadow:0 0 22px rgba(var(--av-b),.44); opacity:min(1,calc(.32 + var(--pulse)*.68 + var(--band2)*.4)); transform:scale(calc(1 + var(--pulse)*.075 + var(--band1)*.05)) }
+/* The glow layers change only opacity and transform per frame, so the compositor animates them without repainting. */
+.ira-stage::before,.ira-stage::after { will-change:transform,opacity }
+.ira-holo { position:absolute; inset:-4%; z-index:-1; pointer-events:none; color:rgb(var(--av-a)); opacity:calc(.68 + var(--pulse)*.32); transform:scale(calc(1 + var(--band1)*.045)); will-change:transform,opacity; transition:color .45s ease }
+.ira-holo-ring { position:absolute; inset:0; width:100%; height:100%; filter:drop-shadow(0 0 8px rgba(var(--av-b),.45)); will-change:transform }
+.ira-holo-inner { color:rgb(var(--av-b)) }
 .ira-stage[data-state=listening] { --av-a:var(--mint-rgb); --av-b:56,189,248 }
 .ira-stage[data-state=dreaming] { --av-a:245,196,105; --av-b:232,121,249 }
-@keyframes ira-holo-spin { to { transform:rotate(360deg) } }
 .is-studio button.ira-stage-frame,.is-studio button.ira-stage-frame:hover { width:100%; height:100%; padding:0; background:transparent; border:none; border-radius:50% }
-.ira-stage canvas { width:100%; height:100%; display:block; mask-image:linear-gradient(black 83%,transparent 100%) }
+.ira-stage canvas { width:100%; height:100%; display:block; transition:opacity .15s ease }
+.ira-stage canvas.is-swapping { opacity:0 }
 .is-caption { width:100%; background:rgba(var(--glass-rgb),.52); border:1px solid var(--line); padding:10px 15px; font-size:13px; line-height:1.5; max-height:85px; overflow:auto; border-radius:16px; backdrop-filter:blur(14px); text-align:center; margin-top:-15px; overflow-wrap:anywhere }
 .is-caption:empty { visibility:hidden; min-height:42px }
 .is-cast,.is-audio,.is-services { display:flex; align-items:center; width:100%; gap:5px; justify-content:center }
 .is-cast button { flex:1; flex-direction:column; border:none; background:transparent; color:var(--ink-2); font-size:11px; padding:7px 2px; border-radius:15px }
 .is-cast .is-on .ira-av { box-shadow:0 0 0 2px var(--paper),0 0 0 3px var(--lilac) }
+/* Expression chips: one scrolling row so the presence column stays short. */
+.is-moods { display:flex; gap:5px; width:100%; overflow-x:auto; scrollbar-width:none; padding:2px 10px; mask-image:linear-gradient(90deg,transparent,black 18px,black calc(100% - 18px),transparent) }
+.is-moods::-webkit-scrollbar { display:none }
+.is-studio .is-moods button { flex:none; font-size:11px; padding:5px 11px; border-radius:20px; color:var(--ink-2); background:var(--soft) ; border-color:transparent }
+.is-studio .is-moods button:hover { color:var(--ink); background:var(--lilac-soft) }
 .is-audio { gap:7px }
 .is-audio select { padding:8px 5px; font-size:12px; text-overflow:ellipsis }
 .is-audio select:first-child { flex:1 }
@@ -144,4 +149,4 @@
   .is-message { max-width:98%; gap:6px }
   .is-card { padding:15px }
 }
-@media(prefers-reduced-motion:reduce) { .is-studio button { transition:none } .ira-holo-outer,.ira-holo-inner { animation:none } }
+@media(prefers-reduced-motion:reduce) { .is-studio button { transition:none } }
