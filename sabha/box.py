@@ -360,6 +360,8 @@ def import_secrets() -> list[str]:
 
 
 def gpus() -> list[dict]:
+    if os.environ.get("SABHA_FORCE_CPU") == "1":  # treat the box as GPU-less everywhere: printout, layout, the app's panel
+        return []
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=30).stdout
