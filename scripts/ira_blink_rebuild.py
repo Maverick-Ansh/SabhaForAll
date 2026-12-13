@@ -68,7 +68,7 @@ def eye_mask(idle, old, e, s, brow):
     yy, xx = np.mgrid[0:h, 0:w]
     dy = yy - e[1]
     up = min(14 * s, e[1] - brow - 5 * s)  # stop short of the brow, or the fill drags its dark down
-    d = np.hypot((xx - e[0]) / (26 * s), dy / np.where(dy < 0, up, 19 * s))
+    d = np.hypot((xx - e[0]) / (26 * s), dy / np.where(dy < 0, up, 16 * s))
     lab = to_lab(idle[..., :3])
     ring = (d > 1.0) & (d < 1.4) & (dy > -up)
     dist = np.linalg.norm(lab[ring] - np.median(lab[ring], axis=0), axis=1)
@@ -78,13 +78,40 @@ def eye_mask(idle, old, e, s, brow):
     c, sc = np.hypot(a, b), np.hypot(sa, sb)
     hue = (a * sa + b * sb) / np.maximum(c * sc, 1e-3)
     dark = l < sl - 38
-    pale = (c < 0.5 * sc) & (l > sl - 70)
+    pale = (c < 0.45 * sc) & (l > sl - 25)
     odd = (c > 10) & (hue < 0.3)
     cand = (dark | pale | odd) & (d < 1.0)
     seed = (np.abs(idle[..., :3] - old[..., :3]).max(axis=2) > 30) & (d < 0.8) & cand
     mask = ndi.binary_propagation(seed, mask=cand)
     mask = ndi.binary_fill_holes(ndi.binary_closing(mask, iterations=2))
-    return ndi.binary_dilation(mask, iterations=3) & (d < 1.0)
+    # Then every faint lash tip and liner edge touching it, and two pixels of margin.
+    near = (l < sl - 18) | pale | odd
+    mask = ndi.binary_propagation(mask, mask=(near & (d < 1.0)) | mask)
+    mask = ndi.binary_dilation(mask, iterations=2) & (d < 1.0)
+    skin = ~(near | ndi.binary_dilation(dark, iterations=1))
+    return mask, skin
+
+
+def lid_fill(img, mask, skin):
+    """Harmonic fill from clean skin only.
+
+    A harmonic surface never gets darker than its boundary, so the boundary is cleaned first: any
+    pixel round the mask that is not skin (a stray lash tip, the liner's soft edge) takes the local
+    skin colour, a normalised blur of the skin pixels alone."""
+    w = (skin & ~mask).astype(np.float32)
+    est = np.zeros(img.shape[:2] + (3,), np.float32)
+    have = np.zeros(img.shape[:2], bool)
+    for sig in (3.0, 6.0, 12.0):
+        wb = ndi.gaussian_filter(w, sig)
+        e = np.stack([ndi.gaussian_filter(w * img[..., c], sig) for c in range(3)], -1) / np.maximum(wb, 1e-6)[..., None]
+        take = (wb > 0.2) & ~have
+        est[take] = e[take]
+        have |= take
+    clean = img.copy()
+    dirty = ~skin & ~mask
+    clean[dirty, :3] = est[dirty]
+    region = mask | (ndi.binary_dilation(mask, iterations=4) & dirty)
+    return harmonic_fill(clean, region)
 
 
 def smooth_fill(img, mask):
@@ -145,7 +172,7 @@ def stroke(shape, pts, widths):
     return cover
 
 
-def close_eye(img, mask, e, s, style, side):
+def close_eye(img, mask, skin, e, s, style, side):
     """Lid skin over the eye, then the shut lash line. side: -1 her right eye (viewer's left), +1 the other."""
     ys, xs = np.nonzero(mask)
     row = np.abs(ys - e[1]) <= 2 * s
@@ -157,7 +184,7 @@ def close_eye(img, mask, e, s, style, side):
     inner_x, outer_x = inner_x + 0.1 * span, outer_x - 0.03 * span
     lash = np.percentile(img[ys, xs, :3], 8, axis=0)  # the liner's colour
 
-    out = smooth_fill(img, mask)
+    out = lid_fill(img, mask, skin)
     # Lid shading: a soft shadow along the lash line and a faint highlight on the lid's crown.
     yy, xx = np.mgrid[0:img.shape[0], 0:img.shape[1]].astype(np.float32)
     t = np.clip((xx - inner_x) / (outer_x - inner_x), 0, 1)
@@ -202,8 +229,8 @@ def rebuild(root, avatar):
     s = scale_of(face)
     out = idle.copy()
     for side, e, brow in zip((-1, 1), face["eyes"], face["brows"]):
-        mask = eye_mask(idle, old, e, s, brow)
-        out = close_eye(out, mask, e, s, style, side)
+        mask, skin = eye_mask(idle, old, e, s, brow)
+        out = close_eye(out, mask, skin, e, s, style, side)
     out[..., 3] = idle[..., 3]
     return idle, old, out
 
