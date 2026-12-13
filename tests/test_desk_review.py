@@ -29,10 +29,10 @@ def make_desk(folder, entries):
     return desk
 
 
-def test_200_sources_checkpoint_and_export(tmp_path):
+def test_500_sources_checkpoint_and_export(tmp_path):
     async def scenario():
         entries = [source(tmp_path, f"item{i}.txt", ["Project update. " * 30, f"Audit deadline is April {i}."])
-                   for i in range(198)]
+                   for i in range(498)]
         entries += [source(tmp_path, "copy.md", ["Project update. " * 30, "Audit deadline is April 0."]),
                     source(tmp_path, "scan.pdf", [" "])]
         desk = make_desk(tmp_path, entries)
@@ -52,10 +52,10 @@ def test_200_sources_checkpoint_and_export(tmp_path):
         assert jid not in desk.review_progress
         d = desk.detail(jid)
         assert d["job"]["status"] == "finished"
-        assert d["job"]["stats"]["readable"] == 198
-        assert d["sources"][198]["duplicate"] == 1
-        assert "OCR" in d["sources"][199]["error"]
-        for i, row in enumerate(d["sources"][:198]):
+        assert d["job"]["stats"]["readable"] == 498
+        assert d["sources"][498]["duplicate"] == 1
+        assert "OCR" in d["sources"][499]["error"]
+        for i, row in enumerate(d["sources"][:498]):
             best = row["evidence"][0]
             assert best["page"] == 2 and best["quote"] == f"Audit deadline is April {i}."
         out = desk.dir(jid) / "work" / "out"

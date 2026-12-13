@@ -339,6 +339,7 @@ async def synthesize(desk, job, rows, stop):
             await asyncio.gather(request, stopping, return_exceptions=True)
 
     points, representatives = [], {}
+    batches = accepted = 0
     for start in range(0, len(rows), 10):
         if stop.is_set() or time.time() >= job["ends_at"]:
             break
@@ -355,10 +356,15 @@ async def synthesize(desk, job, rows, stop):
         job.update(phase="synthesizing", next=f"Comparing files {start + 1} to {start + len(batch)} of {len(rows)}")
         desk.save(job)
         result = await compare(evidence, "review-batch" if len(rows) > 10 else "review")
+        batches += 1
         if result:
+            accepted += 1
             points.extend(result)
             first = result[0]["sources"][0]
-            representatives[first] = evidence[first][:2]
+            # Bound the lead prompt as the corpus grows. Keep a representative
+            # passage from every successful group, prioritizing the goal.
+            representatives[first] = evidence[first][:1] if len(rows) > 200 else evidence[first][:2]
+    job["model_batches"] = dict(attempted=batches, accepted=accepted)
     if len(representatives) > 1 and not stop.is_set() and time.time() < job["ends_at"]:
         job.update(next="Comparing key passages across batches")
         desk.save(job)
@@ -408,7 +414,7 @@ async def run(desk, job, stop):
         insights = await synthesize(desk, job, unique, stop)
     await asyncio.to_thread(export, folder, rows, total, insights, job["goal"])
     failed = sum("error" in r for r in rows)
-    stats = dict(done=len(rows), tasks=total, readable=len(unique), errors=failed, observations=len(insights),
+    stats = dict(model_batches=job.get("model_batches", {}), done=len(rows), tasks=total, readable=len(unique), errors=failed, observations=len(insights),
                  duplicates=len(rows) - len(unique) - failed, artifacts=len(desk.artifacts(job["id"])),
                  sheets=sum(len(r.get("audits", [])) for r in rows),
                  warnings=sum(bool(r.get("warning") or r.get("blank")) for r in rows))

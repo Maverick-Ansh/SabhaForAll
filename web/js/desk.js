@@ -209,6 +209,7 @@ export function createDesk() {
     const all = data?.drive.files || [];
     const docs = all.filter(f => f.kind === 'doc');
     const review = mode ? mode === 'review' : docs.length > 0 || !all.length;
+    const limit = review ? 500 : 200;
     const ready = all.filter(f => f.status === 'ready' && (!review || ['table', 'doc'].includes(f.kind)));
     const picked = new Set(ready.filter(f => !excluded.has(f.name)).map(f => f.name));
     const goal = h('textarea.textarea.dk-goal', {
@@ -230,8 +231,8 @@ export function createDesk() {
       else { picked.delete(name); excluded.add(name); }
     }
     function update() {
-      setText(count, `${picked.size} of ${ready.length} selected · 200 max`);
-      start.disabled = !picked.size || picked.size > 200;
+      setText(count, `${picked.size} of ${ready.length} selected · ${limit} max`);
+      start.disabled = !picked.size || picked.size > limit;
     }
     function render() {
       const matches = shown();
@@ -248,7 +249,7 @@ export function createDesk() {
     }
     function bulk(on) {
       for (const f of shown()) {
-        if (on && picked.size >= 200) break;
+        if (on && picked.size >= limit) break;
         select(f.name, on);
       }
       render();
@@ -281,7 +282,7 @@ export function createDesk() {
         mode = v;
         replace(compSlot, composer());
       }),
-      h('p.dk-hint', null, review ? 'Review up to 200 files. Find key passages and deadlines, then check sheets for repeated rows and missing values.' :
+      h('p.dk-hint', null, review ? 'Review up to 500 files. Find key passages and deadlines, then check sheets for repeated rows and missing values.' :
         'Agents investigate your files with SQL and Python, verify findings and build deliverables.'),
       goal,
       review ? h('label.dk-opt', null, h('input', { type: 'checkbox', checked: synthesis, onchange: e => { synthesis = e.target.checked; } }),

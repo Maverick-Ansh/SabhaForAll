@@ -553,13 +553,14 @@ class Desk:
         files = list(dict.fromkeys(files))
         if review and not files:
             raise ApiError(400, "Select documents to review")
-        if len(files) > 200:
-            raise ApiError(400, "Select at most 200 files per job")
+        limit = 500 if review else 200
+        if len(files) > limit:
+            raise ApiError(400, f"Select at most {limit} files per job")
         for f in files:
             self.hub.drive.get(f)  # 404 for a file that is not in the drive
         ready = [e for e in self.hub.drive.index.values() if e.get("status") == "ready" and (not files or e["name"] in files)]
-        if len(ready) > 200:
-            raise ApiError(400, "Select at most 200 files per job")
+        if len(ready) > limit:
+            raise ApiError(400, f"Select at most {limit} files per job")
         if review and (len(ready) != len(files) or any(e["kind"] not in ("doc", "table") for e in ready)):
             raise ApiError(400, "Review needs loaded documents or tables.")
         if not ready:
