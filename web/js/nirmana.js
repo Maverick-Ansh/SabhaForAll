@@ -54,6 +54,7 @@ export function createNirmana() {
   }
 
   // =====================================================================================  MODELS (TOP-FOCUSED)
+  const fleetBar = h('div.nm-fleet-bar');
   const vesselsEl = h('div.nm-vessels');
   const gridEl = h('div.nm-grid');
   const byEl = h('p.nm-by');
@@ -78,12 +79,17 @@ export function createNirmana() {
     } catch (e) { toast('Could not link the box', { sub: e.message, tone: 'coral', timeout: 9000 }); }
     linkBtn.disabled = false; setText(linkBtn, 'Link this box');
   }
-  let cellKind = 'kaggle', cellStyle = 'short', cellLabel = '', inviteData = null;
+  let cellKind = 'colab', cellStyle = 'short', cellLabel = '', cellRole = 'auto', inviteData = null;
   async function showCell(kind = cellKind, style = cellStyle) {
     cellKind = kind; cellStyle = style;
     const me = (location.origin || '').replace(/\/$/, '');
     try {
-      const qs = new URLSearchParams({ origin: me, kind, ...(cellLabel ? { label: cellLabel } : {}) });
+      const qs = new URLSearchParams({
+        origin: me,
+        kind,
+        ...(cellLabel ? { label: cellLabel } : {}),
+        ...(cellRole && cellRole !== 'auto' ? { role: cellRole } : {}),
+      });
       inviteData = await get('/api/boxes/invite?' + qs.toString());
     } catch (e) {
       toast('Could not build join cell', { sub: e.message, tone: 'coral' });
@@ -91,25 +97,36 @@ export function createNirmana() {
     }
     const code = style === 'short' ? inviteData.one_liner : inviteData.cell;
     const labelIn = h('input.input.sm', {
-      placeholder: 'Optional teammate box label (e.g. Rohan-T4x2)',
+      placeholder: `Node label (default: ${inviteData.next_label || 'Colab-T4-2'})`,
       value: cellLabel,
       onchange: () => { cellLabel = labelIn.value.trim(); showCell(cellKind, cellStyle); },
     });
+    const roleSel = h('select.input.sm', {
+      'aria-label': 'Worker role',
+      onchange: () => { cellRole = roleSel.value; showCell(cellKind, cellStyle); },
+    }, [
+      ['auto', `Auto role (${inviteData.next_role || 'reader'})`],
+      ['reader', 'reader (parallel fast/coder seat)'],
+      ['deep', 'deep (extra heavy reasoning seat)'],
+      ['m3', 'm3 (dedicated 3rd specialist)'],
+      ['m4', 'm4 (dedicated 4th specialist)'],
+    ].map(([v, t]) => h('option', { value: v, selected: v === cellRole }, t)));
     fill(cellEl,
       h('div.nm-cell-top', null,
-        h('div.seg', null, ['kaggle', 'colab'].map((k) => h('button', { 'aria-pressed': String(k === kind), onclick: () => showCell(k, style) }, k === 'kaggle' ? 'Kaggle' : 'Colab'))),
+        h('div.seg', null, ['colab', 'kaggle'].map((k) => h('button', { 'aria-pressed': String(k === kind), onclick: () => showCell(k, style) }, k === 'colab' ? 'Colab T4' : 'Kaggle'))),
         h('div.seg', null, [['short', '3-line (fast)'], ['full', 'Full cell']].map(([s, t]) => h('button', { 'aria-pressed': String(s === style), onclick: () => showCell(kind, s) }, t))),
         h('button.btn.brand.sm', { onclick: async () => {
-          try { await navigator.clipboard.writeText(code); toast('Worker cell copied', { sub: 'Paste into any Kaggle/Colab notebook and run.', tone: 'mint' }); }
+          try { await navigator.clipboard.writeText(code); toast('Worker cell copied', { sub: `Paste into Colab Account #${inviteData.box_number || 2} and press Run.`, tone: 'mint' }); }
           catch { toast('Select the text and copy it', { tone: 'sun' }); }
-        } }, icon('layers', 14), 'Copy cell'),
+        } }, icon('layers', 14), 'Copy 3-line cell'),
+        kind === 'colab' && inviteData.colab_url ? h('a.btn.sm', { href: inviteData.colab_url, target: '_blank', rel: 'noopener' }, 'Open Worker in Colab ↗') : null,
         h('button.btn.ghost.sm', { onclick: async () => {
           if (!confirm('Rotate the worker join key? Existing boxes stay linked; old cells stop working.')) return;
           try { await post('/api/boxes/invite/rotate?origin=' + encodeURIComponent(me)); toast('Join key rotated', { tone: 'mint' }); showCell(kind, style); }
           catch (e) { toast('Could not rotate', { sub: e.message, tone: 'coral' }); }
         } }, 'Rotate key')),
-      labelIn,
-      h('p.micro', null, `Scoped worker token (branch: ${inviteData.branch}): teammate GPUs join without admin access.`),
+      h('div.nm-cell-opts', null, labelIn, roleSel),
+      h('p.micro', null, `Scoped worker token (branch: ${inviteData.branch}) · Auto-assigned ${inviteData.next_label} as role "${inviteData.next_role}" · Zero Colab secret popups.`),
       h('pre.mono.nm-cellcode', null, code));
     cellEl.hidden = false;
   }
@@ -119,6 +136,7 @@ export function createNirmana() {
     h('button.btn.sm', { onclick: () => openSaveCombo() }, icon('layers', 14), 'Save combo'));
 
   const boxSec = h('section.nm-sec', null,
+    fleetBar,
     h('div.nm-sec-h', null,
       h('div.nm-sec-hl', null, h('h2', null, 'The box & active models'), byEl),
       topBarActions),
@@ -128,19 +146,19 @@ export function createNirmana() {
 
   const combosSec = h('section.nm-sec', null,
     h('div.nm-sec-h', null,
-      h('div.nm-sec-hl', null, h('h2', null, 'Task-specific model combinations'),
-        h('p.nm-by', null, 'Switch between 1 big 27B, Dual 9B, a multi-small swarm, or your own saved task stacks in one tap.')),
+      h('div.nm-sec-hl', null, h('h2', null, 'Fleet defaults & task-specific model combinations'),
+        h('p.nm-by', null, 'Auto-tuned defaults for your total pooled GPUs (1×, 2×, 3×, 4×+ Colab T4 or Kaggle) plus your saved task stacks.')),
       h('div.nm-sec-actions', null,
         h('button.btn.sm', { onclick: () => openSaveCombo() }, icon('plus', 14), 'Save current as combo'))),
     combosGrid);
 
   const remoteSec = h('section.nm-sec', null,
-    h('div.nm-sec-h', null, h('h2', null, 'Other boxes'),
+    h('div.nm-sec-h', null, h('h2', null, 'Pooled Colab & Kaggle boxes'),
       h('div.nm-sec-actions', null,
-        h('button.btn.sm', { onclick: () => { if (cellEl.hidden) showCell('kaggle'); else cellEl.hidden = true; } }, icon('plus', 14), 'Start a new box'),
-        h('button.btn.sm', { onclick: () => { addForm.hidden = !addForm.hidden; if (!addForm.hidden) linkIn.focus(); } }, 'Add a box by link'))),
+        h('button.btn.brand.sm', { onclick: () => { if (cellEl.hidden) showCell('colab'); else cellEl.hidden = true; } }, icon('plus', 14), 'Add Colab T4 account'),
+        h('button.btn.sm', { onclick: () => { addForm.hidden = !addForm.hidden; if (!addForm.hidden) linkIn.focus(); } }, 'Link box by URL'))),
     cellEl, addForm,
-    h('p.nm-by', null, "Pool extra Kaggle/Colab GPUs — their models work seamlessly alongside this box."), remoteEl);
+    h('p.nm-by', null, "Pool 2, 3, or 4+ Google Colab T4 accounts (or Kaggle boxes) into one Sabha — models load-balance and fail over automatically."), remoteEl);
 
   subscribe('box', (ev) => {
     const d = ev.data || {}, b = d.box || {};
@@ -158,11 +176,41 @@ export function createNirmana() {
   async function refresh() {
     try { forge = await get('/api/nirmana/forge'); }
     catch (e) { if (!forge) clear(vesselsEl).append(h('div.empty-note', null, e.message)); return; }
+    paintFleetBar();
     paintVessels();
     paintGrid();
     wfApi.models(forge);
     if (!dflt) loadDefault(); else paintDefault();
     if (!combosData) loadCombos(); else paintCombos();
+  }
+
+  function paintFleetBar() {
+    const fl = forge && forge.fleet;
+    if (!fl) { clear(fleetBar); return; }
+    const nodes = fl.nodes || [];
+    const nodeChips = nodes.map((n, idx) => {
+      const gCount = (n.gpus || []).length;
+      const gVram = Math.round((n.gpus || []).reduce((a, g) => a + Number(g.mem_mb || 0), 0) / 1024);
+      return h('span.nm-fleet-node', { class: (n.up ? 'up' : 'down') + ` hue-${hueOf(idx === 0 ? 'deep' : 'reader', idx)}` },
+        h('span.nm-dot'),
+        h('b', null, n.label || n.id),
+        h('span.mono', null, gCount ? ` · ${gCount}× GPU (${gVram} GB)` : ' · coordinator'));
+    });
+    fill(fleetBar,
+      h('div.nm-fleet-card.card', null,
+        h('div.nm-fleet-top', null,
+          h('div.nm-fleet-info', null,
+            h('span.nm-fleet-eyebrow', null, fl.boxes_up > 1 ? `MULTI-BOX FLEET · ${fl.boxes_up} BOXES POOLED` : 'COMPUTE INVENTORY'),
+            h('h3.nm-fleet-headline', null, fl.headline || `${fl.total_gpus} GPUs · ${fl.total_vram_gb} GB VRAM`),
+            h('p.nm-fleet-tip', null, fl.scaling_tip || '')),
+          h('div.nm-fleet-actions', null,
+            h('button.btn.brand.sm', {
+              onclick: () => {
+                showCell('colab', 'short');
+                remoteSec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              },
+            }, icon('plus', 14), `+ Add Colab T4 (#${fl.next_box_number || 2})`))),
+        nodeChips.length ? h('div.nm-fleet-nodes', null, nodeChips) : null));
   }
 
   // ---------- default setup strip ----------
@@ -204,9 +252,47 @@ export function createNirmana() {
   }
 
   function paintCombos() {
-    if (!combosData) return;
     clear(combosGrid);
+    const fl = forge && forge.fleet;
+    const fleetPresets = (fl && fl.presets) || [];
+    const multiBox = fl && fl.boxes_up >= 2;
     const liveSig = forge ? comboSig(forge.servers) : '';
+
+    // 1. Multi-box pooled Fleet Default Options (automatically shown whenever 2+ boxes are pooled!)
+    if (multiBox && fleetPresets.length) {
+      for (const fp of fleetPresets) {
+        const applyBtn = h('button.btn.sm.brand', {
+          onclick: async () => {
+            applyBtn.disabled = true;
+            setText(applyBtn, 'Applying...');
+            try {
+              const r = await post('/api/nirmana/fleet/apply', { preset_id: fp.id });
+              const errTxt = (r.errors && r.errors.length) ? ` (${r.errors.length} box issue)` : '';
+              toast(`Fleet switched: ${r.applied}${errTxt}`, { body: r.note, tone: errTxt ? 'sun' : 'mint', timeout: 8000 });
+              refresh();
+            } catch (e) {
+              toast('Fleet switch failed', { body: e.message, tone: 'bad' });
+            } finally {
+              applyBtn.disabled = false;
+              setText(applyBtn, `Apply across ${fp.boxes_used} boxes`);
+            }
+          },
+        }, `Apply across ${fp.boxes_used} boxes`);
+        combosGrid.append(h('div.nm-combo-card.card.nm-fleet-preset', null,
+          h('div.nm-combo-h', null,
+            h('div.nm-combo-t', null,
+              h('b', null, fp.title),
+              h('span.nm-combo-tag.fleet', null, fp.badge || `${fp.total_gpus} GPUs`)),
+            h('div.nm-combo-act', null, applyBtn)),
+          fp.why ? h('p.nm-combo-why', null, fp.why) : null,
+          h('div.nm-combo-slots', null, (fp.assignments || []).map((a, idx) =>
+            h('span.nm-default-chip', { class: `hue-${hueOf(a.role, idx)}` },
+              h('b', null, `${a.box_label} · ${a.role}`), ' ', a.label || shortHf(a.hf),
+              a.ctx ? h('span.mono', { style: 'opacity:.65' }, ` · ${tok(a.ctx)}`) : null)))));
+      }
+    }
+
+    if (!combosData) return;
 
     const makeCard = (item, isSaved) => {
       const servers = item.servers || [];
@@ -237,7 +323,7 @@ export function createNirmana() {
         h('div.nm-combo-h', null,
           h('div.nm-combo-t', null,
             h('b', null, isSaved ? item.name : item.title),
-            h('span.nm-combo-tag', { class: isSaved ? 'mine' : '' }, isSaved ? (item.task || 'Saved') : 'Ready')),
+            h('span.nm-combo-tag', { class: isSaved ? 'mine' : '' }, isSaved ? (item.task || 'Saved') : (multiBox ? 'Local box' : 'Ready'))),
           h('div.nm-combo-act', null, applyBtn, delBtn)),
         (isSaved ? item.note : item.why) ? h('p.nm-combo-why', null, isSaved ? item.note : item.why) : null,
         h('div.nm-combo-slots', null, servers.map((s, idx) =>
@@ -250,6 +336,23 @@ export function createNirmana() {
     const builtin = combosData.builtin || [];
     for (const c of saved) combosGrid.append(makeCard(c, true));
     for (const p of builtin) combosGrid.append(makeCard(p, false));
+
+    // When on a single 1x T4 box, show a clear scaling preview card so users know what +1/+2/+3 Colab T4 unlocks
+    if (fl && fl.total_gpus === 1) {
+      combosGrid.append(h('div.nm-combo-card.card.nm-scale-card', null,
+        h('div.nm-combo-h', null,
+          h('div.nm-combo-t', null,
+            h('b', null, 'Unlock Multi-Colab Scaling (2×–4× T4)'),
+            h('span.nm-combo-tag.fleet', null, '30 – 60 GB Pool')),
+          h('div.nm-combo-act', null,
+            h('button.btn.brand.sm', {
+              onclick: () => {
+                showCell('colab', 'short');
+                remoteSec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              },
+            }, icon('plus', 14), 'Add 2nd Colab T4'))),
+        h('p.nm-combo-why', null, 'Attach a 2nd, 3rd, or 4th Colab T4 account in 10 seconds to unlock Dual 9B Balanced, Dual 14B (Architect + Coder), Triple 9B High-Throughput, or Quad 9B Fleet with automatic failover.')));
+    }
   }
 
   function openSaveCombo() {

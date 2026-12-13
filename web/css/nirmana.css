@@ -654,3 +654,25 @@
 .ff-ag-id { flex: 1; min-width: 0; }
 .ff-ag-name { display: flex; align-items: center; gap: 7px; font-size: 16px; font-weight: 650; }
 .ff-ag-role { font-size: 12px; color: var(--ink-3); margin-top: 2px; }
+
+/* ---------------------------------------------------------------- Multi-Colab Fleet Compute Bar */
+.nm-fleet-bar { margin-bottom: 18px; }
+.nm-fleet-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+  border: 1px solid rgba(139, 124, 246, .32);
+  background: linear-gradient(135deg, rgba(139, 124, 246, .08), rgba(82, 169, 255, .05) 55%, var(--card)); }
+.nm-fleet-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.nm-fleet-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.nm-fleet-eyebrow { font: 700 10.5px/1 var(--f-mono); letter-spacing: .09em; text-transform: uppercase; color: var(--core-a); }
+.nm-fleet-headline { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.018em; color: var(--ink); }
+.nm-fleet-tip { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.45; }
+.nm-fleet-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.nm-fleet-nodes { display: flex; flex-wrap: wrap; gap: 8px; }
+.nm-fleet-node { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 99px;
+  font-size: 12px; background: var(--wash); border: 1px solid var(--line); color: var(--ink); }
+.nm-fleet-node.up .nm-dot { background: var(--st-done); box-shadow: 0 0 0 3px rgba(var(--mint-rgb), .2); }
+.nm-fleet-node.down .nm-dot { background: var(--st-failed); }
+.nm-fleet-preset { border-color: rgba(139, 124, 246, .35); }
+.nm-scale-card { border: 1.5px dashed rgba(139, 124, 246, .38); background: rgba(139, 124, 246, .05); }
+.nm-combo-tag.fleet { background: rgba(139, 124, 246, .16); color: var(--core-a); }
+.nm-cell-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 640px) { .nm-cell-opts { grid-template-columns: 1fr; } }

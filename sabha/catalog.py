@@ -224,8 +224,16 @@ def presets(gpus: list[dict]) -> list[dict]:
         lay("Full 9B", "Qwen3.5 9B in full precision serves every role", [("deep", "Qwen/Qwen3.5-9B", [gpus[0]["index"]], 1.0)])
         lay("Fast MoE", "Qwen3.5 35B-A3B (4-bit) serves every role", [("deep", "cyankiwi/Qwen3.5-35B-A3B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
     else:  # one T4
-        lay("Single GPU (default)", "Qwen3.5 9B (4-bit) serves every role", [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
-        lay("Fast reader", "Qwen3.5 4B serves every role: faster, weaker", [("deep", "Qwen/Qwen3.5-4B", [gpus[0]["index"]], 1.0)])
+        lay("Single 9B (default)", "Qwen3.5 9B (4-bit) serves every role cleanly on one T4 (15 GB)",
+            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        lay("Coder 14B (4-bit)", "Qwen2.5 Coder 14B (4-bit): dedicated 14B code specialist on one T4",
+            [("deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Architect 14B (4-bit)", "Qwen3 14B (4-bit): strong 14B reasoning & system design on one T4",
+            [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Fast 4B Reader", "Qwen3.5 4B: ultra-fast responses & long context on one T4",
+            [("deep", "Qwen/Qwen3.5-4B", [gpus[0]["index"]], 1.0)])
+        lay("2× Small Swarm (2B)", "Two Qwen3.5 2B servers packed on one T4 (deep + reader in parallel)",
+            [("deep", "Qwen/Qwen3.5-2B", [gpus[0]["index"]], 0.49), ("reader", "Qwen/Qwen3.5-2B", [gpus[0]["index"]], 0.49)])
     by_index = {g["index"]: g for g in gpus}
     for p in out:
         servers = []
@@ -236,6 +244,188 @@ def presets(gpus: list[dict]) -> list[dict]:
         p["servers"] = servers
         p["fits"] = min((s["fits"] for s in servers), key=lambda v: {"yes": 2, "tight": 1, "no": 0}[v])
     return [p for p in out if p["fits"] != "no"]
+
+
+def fleet_presets(nodes: list[dict]) -> list[dict]:
+    """Build fleet-wide default presets spanning ALL online boxes (2x, 3x, 4x+ Colab T4s or mixed Kaggle/Colab).
+
+    Each node is {"id": "local"|bid, "label": str, "platform": str, "up": bool, "gpus": [{"index", "name", "mem_mb"}]}.
+    Returns a ranked list of multi-box presets with exact per-node/per-GPU server assignments.
+    """
+    slots: list[dict] = []
+    up_nodes = [n for n in (nodes or []) if n.get("up", True) and (n.get("gpus") or [])]
+    for n in up_nodes:
+        for g in n.get("gpus") or []:
+            if int(g.get("mem_mb") or 0) >= 14000:
+                slots.append({"box_id": n["id"], "box_label": n.get("label") or n["id"], "gpu": g})
+    k = len(slots)
+    n_boxes = len(up_nodes)
+    if k == 0:
+        return []
+    total_vram = round(sum(int(s["gpu"].get("mem_mb") or 0) for s in slots) / 1024)
+
+    def _assign(slot: dict, role: str, hf: str, share: float = 1.0) -> dict | None:
+        m = entry(hf)
+        if not m:
+            return None
+        g = slot["gpu"]
+        pl = plan_for(m, [g], share)
+        if pl["fits"] == "no":
+            return None
+        srv = server(role, m, pl, [g])
+        return {
+            "box_id": slot["box_id"],
+            "box_label": slot["box_label"],
+            "gpu_index": g["index"],
+            "gpu_name": g.get("name") or "GPU",
+            "role": role,
+            "hf": m["hf"],
+            "label": m["label"],
+            "ctx": srv["ctx"],
+            "util": srv["util"],
+            "weights_gib": m["weights_gib"],
+            "server": srv,
+        }
+
+    def _pack_preset(pid: str, title: str, task: str, badge: str, why: str, specs: list[tuple[int, str, str, float]]) -> dict | None:
+        items = []
+        for idx, role, hf, share in specs:
+            a = _assign(slots[idx], role, hf, share)
+            if a is None:
+                return None
+            items.append(a)
+        return {
+            "id": pid,
+            "title": title,
+            "task": task,
+            "badge": badge,
+            "why": why,
+            "total_gpus": k,
+            "boxes_used": len({x["box_id"] for x in items}),
+            "total_vram_gb": total_vram,
+            "assignments": items,
+        }
+
+    out: list[dict] = []
+
+    def add(p: dict | None) -> None:
+        if p:
+            out.append(p)
+
+    if k == 1:
+        add(_pack_preset(
+            "fleet-single-9b", "Single 9B (Default)", "General", f"1 GPU · {total_vram} GB",
+            "Qwen3.5 9B (4-bit) on your T4. Add a 2nd Colab T4 account to unlock Dual 9B & Dual 14B!",
+            [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-single-coder14b", "Coder 14B Solo", "Coding", f"1 GPU · {total_vram} GB",
+            "Qwen2.5 Coder 14B (4-bit) dedicated to code review, debugging & Code Codex.",
+            [(0, "deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-single-2x2b", "2× Fast Swarm (2B)", "Fast Swarm", f"2 servers · {total_vram} GB",
+            "Two Qwen3.5 2B servers packed onto one T4 (deep + reader in parallel).",
+            [(0, "deep", "Qwen/Qwen3.5-2B", 0.49), (0, "reader", "Qwen/Qwen3.5-2B", 0.49)],
+        ))
+        return out
+
+    if k == 2:
+        add(_pack_preset(
+            "fleet-dual-9b", "Dual 9B Pool (Default)", "General", f"2 GPUs · {total_vram} GB · {n_boxes} boxes",
+            "Full Kaggle 2× T4 parity across your pooled GPUs: Qwen3.5 9B (deep) + Qwen3.5 9B (reader) in parallel.",
+            [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0), (1, "reader", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-dual-14b", "Dual 14B (Architect + Coder)", "Coding", f"2× 14B · {total_vram} GB",
+            "Qwen3 14B (4-bit) for architecture & reasoning + Qwen2.5 Coder 14B (4-bit) for coding & audits.",
+            [(0, "deep", "Qwen/Qwen3-14B-AWQ", 1.0), (1, "reader", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-research-duo", "Research Duo (9B + 4B)", "Deep Research", f"2 GPUs · {total_vram} GB",
+            "Qwen3.5 9B (deep) paired with a fast Qwen3.5 4B (reader) for rapid multi-wave paper synthesis.",
+            [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0), (1, "reader", "Qwen/Qwen3.5-4B", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-small-swarm", "4× Small Agent Swarm (2B)", "Fast Swarm", f"4 servers · {total_vram} GB",
+            "Four parallel Qwen3.5 2B servers (2 packed per T4) for fast multi-agent plays & high fan-out.",
+            [(0, "deep", "Qwen/Qwen3.5-2B", 0.49), (0, "m3", "Qwen/Qwen3.5-2B", 0.49),
+             (1, "reader", "Qwen/Qwen3.5-2B", 0.49), (1, "m4", "Qwen/Qwen3.5-2B", 0.49)],
+        ))
+        return out
+
+    if k == 3:
+        add(_pack_preset(
+            "fleet-triple-9b", "Triple 9B High-Throughput (Default)", "General", f"3 GPUs · {total_vram} GB · {n_boxes} boxes",
+            "2× Qwen3.5 9B (deep pool with failover) + 1× Qwen3.5 9B (reader) across 3 pooled GPUs.",
+            [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0),
+             (1, "reader", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0),
+             (2, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-tri-specialist", "Tri-Specialist Studio (14B + Coder 14B + 9B)", "Coding", f"3 specialists · {total_vram} GB",
+            "Qwen3 14B Architect (deep) + Qwen2.5 Coder 14B (reader) + Qwen3.5 9B fast wingman (deep pool).",
+            [(0, "deep", "Qwen/Qwen3-14B-AWQ", 1.0),
+             (1, "reader", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", 1.0),
+             (2, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-research-turbo", "Research Turbo (9B + 2× 4B)", "Deep Research", f"3 GPUs · {total_vram} GB",
+            "Qwen3.5 9B deep synthesizer backed by two parallel Qwen3.5 4B paper readers.",
+            [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0),
+             (1, "reader", "Qwen/Qwen3.5-4B", 1.0),
+             (2, "reader", "Qwen/Qwen3.5-4B", 1.0)],
+        ))
+        add(_pack_preset(
+            "fleet-small-swarm", "6× Small Agent Swarm (2B)", "Fast Swarm", f"6 servers · {total_vram} GB",
+            "Six parallel Qwen3.5 2B servers (2 per T4 across all 3 boxes) for massive parallel agent plays.",
+            [(0, "deep", "Qwen/Qwen3.5-2B", 0.49), (0, "m3", "Qwen/Qwen3.5-2B", 0.49),
+             (1, "reader", "Qwen/Qwen3.5-2B", 0.49), (1, "m4", "Qwen/Qwen3.5-2B", 0.49),
+             (2, "deep", "Qwen/Qwen3.5-2B", 0.49), (2, "reader", "Qwen/Qwen3.5-2B", 0.49)],
+        ))
+        return out
+
+    # k >= 4: scales cleanly to 4, 5, 6+ Colab/Kaggle accounts!
+    deep_n = (k + 1) // 2
+    reader_n = k - deep_n
+    specs_9b = [(i, "deep" if i % 2 == 0 else "reader", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0) for i in range(k)]
+    add(_pack_preset(
+        "fleet-scale-9b", f"{k}× 9B Balanced Fleet (Default)", "General",
+        f"{k} GPUs · {total_vram} GB · {n_boxes} boxes",
+        f"{deep_n}× Qwen3.5 9B (deep) + {reader_n}× Qwen3.5 9B (reader) load-balanced with automatic failover.",
+        specs_9b,
+    ))
+    specs_council = [
+        (0, "deep", "Qwen/Qwen3-14B-AWQ", 1.0),
+        (1, "reader", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", 1.0),
+        (2, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0),
+        (3, "reader", "Qwen/Qwen3.5-4B", 1.0),
+    ] + [(i, "deep" if i % 2 == 0 else "reader", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0) for i in range(4, k)]
+    add(_pack_preset(
+        "fleet-specialist-council", f"Full Specialist Council ({k} GPUs)", "Multi-Agent Play",
+        f"14B + Coder + 9B + 4B · {total_vram} GB",
+        "Architect 14B + Coder 14B + Reasoning 9B + Fast 4B Scout across your pooled boxes.",
+        specs_council,
+    ))
+    specs_14b = [(i, "deep" if i % 2 == 0 else "reader",
+                  "Qwen/Qwen3-14B-AWQ" if i % 2 == 0 else "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", 1.0) for i in range(k)]
+    add(_pack_preset(
+        "fleet-heavy-14b", f"{k}× 14B Coding & Reasoning Pool", "Coding",
+        f"{k}× 14B · {total_vram} GB",
+        f"{deep_n}× Qwen3 14B (deep) + {reader_n}× Qwen2.5 Coder 14B (reader) for heavy engineering workloads.",
+        specs_14b,
+    ))
+    specs_swarm = []
+    for i in range(k):
+        specs_swarm.append((i, "deep" if i % 2 == 0 else "reader", "Qwen/Qwen3.5-2B", 0.49))
+        specs_swarm.append((i, "reader" if i % 2 == 0 else "deep", "Qwen/Qwen3.5-2B", 0.49))
+    add(_pack_preset(
+        "fleet-small-swarm", f"{2 * k}× Mega Agent Swarm (2B)", "Fast Swarm",
+        f"{2 * k} servers · {total_vram} GB",
+        f"Two Qwen3.5 2B servers per GPU across all {k} GPUs ({2 * k} concurrent agent servers).",
+        specs_swarm,
+    ))
+    return out
 
 
 def server(role: str, m: dict, plan: dict, gpus: list[dict]) -> dict:

@@ -125,30 +125,76 @@ class Boxes:
                 pass
         return repo, branch or "main"
 
-    def invite(self, origin: str = "", kind: str = "kaggle", label: str = "") -> dict:
+    def _next_worker_role(self) -> str:
+        """Pick the complementary role for the next Colab/Kaggle worker so 2, 3, 4+ accounts balance automatically."""
+        deep_n = 0
+        reader_n = 0
+        for m in self.hub.store.models.values():
+            if m.get("kind") == "mock" or not m.get("base_url"):
+                continue
+            r = (m.get("served_name") or "").lower()
+            if r == "deep":
+                deep_n += 1
+            elif r == "reader":
+                reader_n += 1
+        # If no models registered yet, inspect local layout.json so Account #2 still gets 'reader' even during boot
+        if deep_n == 0 and reader_n == 0:
+            try:
+                lay = json.loads((Path(self.hub.cfg.data_dir) / "run" / "layout.json").read_text("utf-8"))
+                for s in lay.get("servers") or []:
+                    r = (s.get("role") or "").lower()
+                    if r == "deep":
+                        deep_n += 1
+                    elif r == "reader":
+                        reader_n += 1
+            except (OSError, ValueError):
+                pass
+        return "reader" if deep_n > reader_n else "deep"
+
+    def invite(self, origin: str = "", kind: str = "colab", label: str = "", role: str = "", model: str = "") -> dict:
         """Build a minimal, scoped worker join cell (never embeds the hub's master SABHA_TOKEN)."""
         base = (origin or (self.hub.public_link or "").split("#")[0]).rstrip("/")
         repo, branch = self._repo_meta()
         raw_repo = re.sub(r"\.git$", "", repo).replace("https://github.com/", "https://raw.githubusercontent.com/")
+        gh_path = re.sub(r"^https?://github\.com/", "", re.sub(r"\.git$", "", repo))
+        colab_url = f"https://colab.research.google.com/github/{gh_path}/blob/{branch}/colab/sabha_colab_worker.ipynb"
         join_url = f"{base}/#join={self.join_token}" if base else f"#join={self.join_token}"
+        box_num = len(self.boxes) + 2
+        eff_label = (label or "").strip()[:48] or (f"Colab-T4-{box_num}" if kind == "colab" else f"Kaggle-{box_num}")
+        eff_role = (role or "").strip().lower()
+        if eff_role in ("", "auto"):
+            eff_role = self._next_worker_role()
+        eff_model = (model or "").strip()
         dir_ = "/content" if kind == "colab" else "/kaggle/working"
         where = "Colab (Runtime > T4 / L4 / A100 GPU)" if kind == "colab" else "Kaggle (GPU T4 x2, Internet ON)"
-        lbl_line = f'os.environ["SABHA_LABEL"] = {label!r}\n' if label else ""
+        env_bits = [
+            'SABHA_MODE="worker"',
+            f"SABHA_BRANCH={branch!r}",
+            f"SABHA_JOIN={join_url!r}",
+            f"SABHA_LABEL={eff_label!r}",
+            f"SABHA_ROLE={eff_role!r}",
+        ]
+        if eff_model:
+            env_bits.append(f"SABHA_MODEL={eff_model!r}")
+        if kind == "colab":
+            env_bits.append('SABHA_COLAB_SECRETS="0"')
         one_liner = (
-            f"# Sabha worker: joins {base.replace('https://', '').replace('http://', '') or 'hub'} with a scoped token "
-            f"(paste into 1 {where} cell and run)\n"
+            f"# Sabha Multi-Colab Worker #{box_num} ({eff_label}, role={eff_role}): paste into 1 {where} cell and run\n"
             "import os, urllib.request\n"
-            f'os.environ.update(SABHA_MODE="worker", SABHA_BRANCH={branch!r}, SABHA_JOIN={join_url!r})\n'
-            f"{lbl_line}"
+            f"os.environ.update({', '.join(env_bits)})\n"
             f'exec(urllib.request.urlopen("{raw_repo}/{branch}/scripts/join.py").read())\n'
         )
+        model_line = f'os.environ["SABHA_MODEL"] = {eff_model!r}\n' if eff_model else ""
         full_cell = (
-            f"# Sabha worker ({where}): scoped join token, skips UI/Node/dsh setup for faster boot\n"
+            f"# Sabha worker #{box_num} ({where}, role={eff_role}): scoped join token, silent Colab boot\n"
             "import importlib, os, subprocess, sys\n"
             'os.environ["SABHA_MODE"] = "worker"\n'
             f'os.environ["SABHA_JOIN"] = {join_url!r}\n'
+            f'os.environ["SABHA_LABEL"] = {eff_label!r}\n'
+            f'os.environ["SABHA_ROLE"] = {eff_role!r}\n'
+            f"{model_line}"
             'os.environ["SABHA_COLAB_SECRETS"] = "0"\n'
-            f"{lbl_line}"
+            'os.environ["SABHA_KEEPALIVE"] = "0"\n'
             f'APP = "{dir_}/sabha"\n'
             'if os.path.isdir(APP + "/.git"):\n'
             f'    subprocess.run(["git", "-C", APP, "fetch", "-q", "origin", {branch!r}])\n'
@@ -161,8 +207,21 @@ class Boxes:
             "box = importlib.reload(box)\n"
             "box.up()\n"
         )
-        return {"join_token": self.join_token, "hub_base": base, "join_url": join_url, "repo": repo, "branch": branch,
-                "one_liner": one_liner, "cell": full_cell}
+        return {
+            "join_token": self.join_token,
+            "hub_base": base,
+            "join_url": join_url,
+            "repo": repo,
+            "branch": branch,
+            "kind": kind,
+            "box_number": box_num,
+            "next_label": eff_label,
+            "next_role": eff_role,
+            "next_model": eff_model,
+            "colab_url": colab_url,
+            "one_liner": one_liner,
+            "cell": full_cell,
+        }
 
     @staticmethod
     def _env_name(bid: str) -> str:
@@ -193,9 +252,10 @@ class Boxes:
                 "mode": "worker" if self.hub.cfg.worker else ("coordinator" if self.hub.cfg.coordinator else "hub")}
 
     def public(self) -> dict:
-        return {"me": {"id": self.my_id, "link": (self.hub.public_link or "").split("#")[0].rstrip("/")},
+        return {"me": {"id": self.my_id, "link": (self.hub.public_link or "").split("#")[0].rstrip("/"),
+                       "platform": self.hub.platform},
                 "hub": {"base": self.upstream.get("base", "")} if self.upstream else None,
-                "boxes": [{k: b.get(k) for k in ("id", "label", "base", "status", "last_ok", "gpus", "models", "added", "via", "error")}
+                "boxes": [{k: b.get(k) for k in ("id", "label", "base", "platform", "status", "last_ok", "gpus", "models", "added", "via", "error")}
                           for b in sorted(self.boxes.values(), key=lambda x: x.get("added") or 0)]}
 
     # ------------------------------------------------------------ linking
@@ -257,7 +317,8 @@ class Boxes:
         elif custom_label:
             b["label"] = custom_label
         moved = b.get("base") and b["base"] != base
-        b.update(base=base, token=token, gpus=info.get("gpus") or [], status="up", last_ok=time.time(), fails=0, error="")
+        b.update(base=base, token=token, platform=info.get("platform") or b.get("platform") or "",
+                 gpus=info.get("gpus") or [], status="up", last_ok=time.time(), fails=0, error="")
         self._key_env(b)
         await self._sync(b, info)
         self._save()
@@ -286,6 +347,25 @@ class Boxes:
         same = (b.get("token") or "") == (self.hub.cfg.token or "") and os.environ.get("SABHA_TOKEN") == self.hub.cfg.token
         key_env = "SABHA_TOKEN" if same else self._env_name(b["id"])
         seen = set()
+        # Auto-pair generic single-GPU Colab/Kaggle workers: if the hub already has a 'deep' model and no 'reader'
+        # exists anywhere yet, automatically alias the first incoming remote 'deep' server as 'reader' too so 2x T4
+        # immediately gives full deep + reader parallelism with zero manual config.
+        if "also" not in b and info.get("models"):
+            has_local_deep = any(
+                m.get("kind") != "mock" and (m.get("served_name") or "").lower() == "deep"
+                and "/api/relay/" not in (m.get("base_url") or "")
+                for m in self.hub.store.models.values()
+            )
+            has_any_reader = any(
+                m.get("kind") != "mock" and (m.get("served_name") or "").lower() == "reader"
+                for m in self.hub.store.models.values()
+            )
+            remote_roles = {(m.get("served_name") or "").lower() for m in info.get("models") or []}
+            if has_local_deep and not has_any_reader and "deep" in remote_roles and "reader" not in remote_roles:
+                first_deep = next((m for m in info.get("models") or [] if (m.get("served_name") or "").lower() == "deep"), None)
+                if first_deep:
+                    b["also"] = {str(first_deep["port"]): ["reader"]}
+
         for m in info.get("models") or []:
             port = str(m["port"])
             seen.add(port)
@@ -453,7 +533,9 @@ class Boxes:
                                               "if its session ended, start it again from Nirmana, Add a box.")
             return
         was = b.get("status")
-        b.update(status="up", last_ok=time.time(), fails=0, error="", gpus=info.get("gpus") or b.get("gpus") or [])
+        b.update(status="up", last_ok=time.time(), fails=0, error="",
+                 platform=info.get("platform") or b.get("platform") or "",
+                 gpus=info.get("gpus") or b.get("gpus") or [])
         await self._sync(b, info)
         self._save()
         if was == "down":
@@ -503,10 +585,14 @@ def add_routes(r, hub_of, body_of) -> None:
             str(body.get("link") or ""), via="joined", label=str(body.get("label") or "")))
 
     async def invite(request):
+        hub = hub_of(request)
         origin = request.query.get("origin") or ""
-        kind = request.query.get("kind") or "kaggle"
+        default_kind = "colab" if hub.platform == "colab" else "kaggle"
+        kind = request.query.get("kind") or default_kind
         label = request.query.get("label") or ""
-        return web.json_response(hub_of(request).boxes.invite(origin=origin, kind=kind, label=label))
+        role = request.query.get("role") or ""
+        model = request.query.get("model") or ""
+        return web.json_response(hub.boxes.invite(origin=origin, kind=kind, label=label, role=role, model=model))
 
     async def rotate_invite(request):
         bx = hub_of(request).boxes
@@ -578,11 +664,16 @@ def add_routes(r, hub_of, body_of) -> None:
         st, d = await hub_of(request).boxes.proxy(request.match_info["id"], "GET", f"/api/nirmana/models/{role}/log")
         return web.json_response(d, status=st)
 
+    async def remote_layout(request):
+        st, d = await hub_of(request).boxes.proxy(request.match_info["id"], "POST", "/api/nirmana/layout", await body_of(request))
+        return web.json_response(d, status=st)
+
     async def remote_update(request):
         st, d = await hub_of(request).boxes.proxy(request.match_info["id"], "POST", "/api/box/update", await body_of(request))
         return web.json_response(d, status=st)
 
     r.add_post("/api/boxes/{id}/load", remote_load)
+    r.add_post("/api/boxes/{id}/layout", remote_layout)
     r.add_post("/api/boxes/{id}/models/{role}/ctx", remote_ctx)
     r.add_delete("/api/boxes/{id}/models/{role}", remote_remove_model)
     r.add_get("/api/boxes/{id}/models/{role}/log", remote_log)

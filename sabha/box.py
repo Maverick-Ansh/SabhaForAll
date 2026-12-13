@@ -281,8 +281,9 @@ def secret(name: str) -> str:
         pass
     # A Kaggle box opened through a Colab tab also has google.colab, and there every userdata.get of a name the owner
     # never set pops a "Secrets Access" dialog that blocks the cell (one per optional secret). On Kaggle the secrets
-    # live in Kaggle only: an unset one is just empty. SABHA_COLAB_SECRETS=0 turns the Colab lookup off anywhere.
-    if os.path.isdir("/kaggle") or os.environ.get("KAGGLE_KERNEL_RUN_TYPE") or os.environ.get("SABHA_COLAB_SECRETS") == "0":
+    # live in Kaggle only; on Colab worker nodes secrets are never needed. SABHA_COLAB_SECRETS=0 turns lookup off.
+    if (os.path.isdir("/kaggle") or os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
+            or os.environ.get("SABHA_COLAB_SECRETS") == "0" or box_mode() == "worker"):
         return ""
     try:
         from google.colab import userdata  # type: ignore
@@ -385,7 +386,24 @@ def _as_model(srv: dict) -> dict:
 
 
 def default_servers(ok: list[dict]) -> list[dict]:
-    """First boot: the catalog's default preset for these GPUs (or SABHA_PRESET=dual9b|27b|dual14b|balanced)."""
+    """First boot: the catalog's default preset for these GPUs (or SABHA_PRESET / SABHA_MODEL / SABHA_ROLE)."""
+    want_role = (os.environ.get("SABHA_ROLE") or "").strip().lower()
+    if want_role not in catalog.PORTS:
+        want_role = ""
+    want_model = (os.environ.get("SABHA_MODEL") or "").strip()
+    if want_model and ok:
+        role = want_role or "deep"
+        m = catalog.entry(want_model) or {"hf": want_model, "label": want_model.split("/")[-1],
+                                          "family": catalog.family_of(want_model), "weights_gib": 9.0,
+                                          "kv_kib": 32, "min_sm": 75, "max_ctx": 32768}
+        plan = catalog.plan_for(m, ok, 1.0)
+        if plan["fits"] != "no":
+            srv = catalog.server(role, m, plan, ok)
+            env_ctx = os.environ.get("SABHA_DEEP_CTX" if role == "deep" else "SABHA_READER_CTX")
+            if env_ctx:
+                srv["ctx"] = int(env_ctx)
+            return [srv]
+
     pre = catalog.presets(ok)
     pick = pre[0] if pre else None
     want = (os.environ.get("SABHA_PRESET") or "").strip().lower()
@@ -400,6 +418,11 @@ def default_servers(ok: list[dict]) -> list[dict]:
                 pick = p
                 break
     servers = [dict(x) for x in pick["servers"]] if pick else []
+    # Single-GPU worker with an explicit complementary role (e.g. SABHA_ROLE=reader on Colab account #2)
+    if want_role and len(servers) == 1:
+        servers[0]["role"] = want_role
+        servers[0]["port"] = catalog.PORTS.get(want_role, 8003)
+        servers[0]["name"] = f"{servers[0].get('label') or servers[0]['hf'].split('/')[-1]} ({want_role})"
     for srv in servers:
         hf = os.environ.get("SABHA_DEEP_MODEL" if srv["role"] == "deep" else "SABHA_READER_MODEL")
         if hf and hf != srv["hf"]:

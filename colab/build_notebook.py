@@ -28,9 +28,17 @@ Your own **Dual-9B AI Council, Code Codex, Research & Paper Study Studio** runni
 3. **Run Cell 2** — shows live GPU & model readiness, re-prints your link, and keeps the Kaggle session alive with a gentle 4-minute heartbeat.
 """,
     "colab": """
-# Sabha on Colab (2-Cell Launcher)
+# Sabha on Google Colab (Single or Multi-Colab 2×–4× T4 Pool)
 
-Runtime → Change runtime type → **T4 / L4 / A100 GPU**, then run **Cell 1** (prints your link in ~1 min) and **Cell 2** (live status + keepalive).
+Kaggle GPU queue backed up? Run Sabha on **1 Colab T4**, or pool **2, 3, or 4+ Colab T4/L4/A100 accounts** into ONE unified Sabha with automatic load balancing, failover, and fleet-aware Nirmana presets!
+
+### Option A — Primary Hub (Colab Account #1):
+1. Runtime → Change runtime type → **T4 / L4 / A100 GPU**.
+2. **Run Cell 1** — boots Sabha + Qwen3.5-9B (4-bit) and prints your private Sabha link in ~1 min.
+3. **Run Cell 2** — shows live GPU & fleet status and keeps your Colab session alive.
+
+### Option B — Pool Extra Colab Accounts (#2, #3, #4+) in 10 Seconds:
+Open **Nirmana → + Add Colab T4 Account** (or ask **Ira**: *"give me a Colab worker cell"*), copy the 3-line snippet, and paste it into a new Colab notebook on Account #2 / #3 / #4 — or simply paste the `SABHA_JOIN` link into `colab/sabha_colab_worker.ipynb`!
 """,
 }
 
@@ -45,6 +53,11 @@ import importlib, os, subprocess, sys
 #   "balanced" -> Qwen3.5-9B-AWQ (GPU 0) + Qwen3.5-4B (GPU 1) (fastest paper throughput)
 os.environ.setdefault("SABHA_PRESET", "dual9b")
 os.environ["SABHA_KEEPALIVE"] = "0"  # return as soon as the link is printed (Cell 2 handles status & keepalive)
+
+# Optional: paste a Sabha Hub join link to run this notebook as a Multi-Colab GPU Worker (Account #2, #3, #4+)
+# os.environ["SABHA_JOIN"] = "https://....trycloudflare.com/#join=sjw_..."
+# os.environ["SABHA_ROLE"] = "reader"         # optional: deep | reader | m3 | m4
+# os.environ["SABHA_LABEL"] = "Colab-T4-2"    # optional: friendly node label in Nirmana
 
 # --- Optional settings (or add them as Kaggle / Colab Secrets once): ---
 # os.environ["TAVILY_API_KEY"] = "tvly-..."   # optional: better web search
@@ -130,7 +143,73 @@ def notebook(kind):
     }
 
 
+WORKER_INTRO = """
+# Sabha Multi-Colab Worker (Pool Account #2, #3, #4+ into ONE Sabha)
+
+Use this 1-cell worker notebook on your 2nd, 3rd, or 4th Google Colab account to pool extra **T4 / L4 / A100** GPUs into your main Sabha Hub!
+
+### Steps (10 seconds):
+1. Runtime → Change runtime type → **T4 GPU** (or L4 / A100).
+2. In your main Sabha app, open **Nirmana → + Add Colab T4** (or ask **Ira**) and copy your scoped `SABHA_JOIN` URL (`https://....trycloudflare.com/#join=sjw_...`).
+3. Paste it into `SABHA_JOIN` below and press **Run** — this GPU automatically joins your Sabha fleet with zero admin-token exposure and zero Colab secret popups!
+"""
+
+WORKER_CELL_1 = f"""
+# WORKER CELL — Join an Existing Sabha Hub (Scoped Token, Silent Colab Boot)
+import os, urllib.request
+
+# 1. Paste your Hub's scoped join link from Nirmana -> "+ Add Colab T4" (or from Ira):
+SABHA_JOIN = ""  # e.g. "https://xxxx.trycloudflare.com/#join=sjw_..."
+
+# 2. Optional overrides (leave blank for automatic role & label):
+SABHA_LABEL = "Colab-T4-2"   # e.g. "Colab-T4-2", "Colab-T4-3", "Colab-T4-4"
+SABHA_ROLE = "reader"        # "reader" (2nd account), "deep" (3rd account), or "m3"/"m4"
+SABHA_MODEL = ""             # optional HF model override, e.g. "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ"
+BRANCH = os.environ.get("SABHA_BRANCH") or "main"
+
+if not SABHA_JOIN.strip():
+    raise SystemExit("Paste your Hub's SABHA_JOIN link above (from Nirmana -> + Add Colab T4), then re-run this cell.")
+
+os.environ.update(
+    SABHA_MODE="worker",
+    SABHA_BRANCH=BRANCH,
+    SABHA_JOIN=SABHA_JOIN.strip(),
+    SABHA_LABEL=SABHA_LABEL.strip(),
+    SABHA_ROLE=SABHA_ROLE.strip(),
+    SABHA_COLAB_SECRETS="0",
+    SABHA_KEEPALIVE="0",
+)
+if SABHA_MODEL.strip():
+    os.environ["SABHA_MODEL"] = SABHA_MODEL.strip()
+
+exec(urllib.request.urlopen(f"https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/{{BRANCH}}/scripts/join.py").read())
+"""
+
+
+def worker_notebook():
+    meta = {
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python"},
+        "accelerator": "GPU",
+        "colab": {"gpuType": "T4", "provenance": []},
+    }
+    return {
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": lines(WORKER_INTRO)},
+            {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": lines(WORKER_CELL_1)},
+            {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": lines(CELL_2)},
+        ],
+        "metadata": meta,
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
 for kind, path in (("kaggle", ROOT / "kaggle" / "sabha_kaggle.ipynb"), ("colab", ROOT / "colab" / "sabha_colab.ipynb")):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(notebook(kind), indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print("wrote", path.relative_to(ROOT))
+
+worker_path = ROOT / "colab" / "sabha_colab_worker.ipynb"
+worker_path.write_text(json.dumps(worker_notebook(), indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+print("wrote", worker_path.relative_to(ROOT))

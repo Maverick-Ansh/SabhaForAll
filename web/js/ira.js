@@ -14,7 +14,7 @@ import {
 } from './ira_avatar.js';
 
 const base = '/api/ira';
-const tabs = ['Assistant', 'Today & Tasks', 'Memory', 'Connections'];
+const tabs = ['Assistant', 'Today & Tasks', 'Memory', 'Connections', 'Fleet & Spin-Up'];
 // One line per mood for the expression chips (acted, and spoken when Auto-voice is on).
 const MOOD_LINES = {
   happy: '[happy] That honestly makes me so happy!',
@@ -1088,6 +1088,149 @@ export function createIra() {
     }
   }
 
+  // ---- Fleet & Autonomous Spin-Up Studio (Multi-Colab + Models + Agent Configs) ----
+  const studio = h('div.is-scroll.is-orchestrate');
+  let orchData = null;
+  let lastSpinup = null;
+  let lastInvite = null;
+  async function loadOrchestrate() {
+    studio.replaceChildren(small('Loading pooled GPUs, fleet presets, and live crew…'));
+    try {
+      orchData = await get(base + '/orchestrate');
+      renderOrchestrate();
+    } catch (e) {
+      studio.replaceChildren(card(title('Fleet & Spin-Up'), small(e.message || 'Could not load fleet status.')));
+    }
+  }
+  function renderOrchestrate() {
+    if (!orchData) return;
+    const fl = orchData.fleet || {};
+    const presets = fl.presets || [];
+    const crew = orchData.crew || [];
+    const goalIn = h('textarea', {
+      rows: 2,
+      placeholder: 'Tell Ira what squad or setup you want (e.g. "Spin up a CUDA kernel optimizer, profiler critic, and benchmark engineer")…',
+      'aria-label': 'Agent spin-up goal',
+    });
+    const cbFav = h('input', { type: 'checkbox', checked: true });
+    const cbWf = h('input', { type: 'checkbox', checked: true });
+    const cbPreset = h('input', { type: 'checkbox', checked: false });
+    const spinBtn = button('Let Ira Spin Up →', async () => {
+      const g = goalIn.value.trim();
+      if (!g) { goalIn.focus(); return toast('Describe the agents or setup you want Ira to spin up.'); }
+      spinBtn.disabled = true;
+      spinBtn.textContent = 'Spinning up…';
+      try {
+        lastSpinup = await post(base + '/spinup', {
+          goal: g,
+          save_favorites: cbFav.checked,
+          create_workflow: cbWf.checked,
+          apply_recommended_preset: cbPreset.checked,
+        });
+        toast('Ira spun up your setup!', { sub: lastSpinup.summary, tone: 'mint', timeout: 7000 });
+        if (auto.checked && lastSpinup.summary) speak('[excited] ' + lastSpinup.summary);
+        orchData = await get(base + '/orchestrate');
+        renderOrchestrate();
+      } catch (e) {
+        fail(e);
+      } finally {
+        spinBtn.disabled = false;
+        spinBtn.textContent = 'Let Ira Spin Up →';
+      }
+    }, 'is-primary');
+
+    const quickGoals = [
+      ['CUDA & Systems Squad', 'Spin up a CUDA kernel architect, performance profiler critic, and reproducible benchmark engineer'],
+      ['ML Research Council', 'Spin up an ML literature scout, ablation experiment architect, and NeurIPS peer reviewer'],
+      ['Security Red-Team', 'Spin up an adversarial red-teamer, defense hardening architect, and verification judge'],
+      ['Startup GTM Arena', 'Spin up a product GTM strategist and skeptical technical investor to stress-test our launch'],
+      ['Recruit Vikram + Mira', 'Recruit Vikram and Mira into my live crew'],
+    ];
+
+    const workerBtn = button(`+ Copy Colab T4 Worker (#${fl.next_box_number || 2})`, async () => {
+      const origin = (location.origin || '').replace(/\/$/, '');
+      lastInvite = await post(base + '/worker-cell', { kind: 'colab', origin });
+      try {
+        await navigator.clipboard.writeText(lastInvite.one_liner);
+        toast(`Copied ${lastInvite.next_label} cell`, { sub: `Role: ${lastInvite.next_role}. Paste in Colab Account #${lastInvite.box_number} & Run.`, tone: 'mint', timeout: 7000 });
+      } catch {
+        toast('Worker cell ready below — select & copy', { tone: 'sun' });
+      }
+      renderOrchestrate();
+    }, 'is-primary');
+
+    const fleetCard = card(
+      row(title('Pooled GPU Fleet'), h('span.is-tag', null, `${fl.total_gpus || 0} GPUs · ${fl.total_vram_gb || 0} GB`), workerBtn),
+      h('p.is-orch-headline', null, fl.headline || 'Checking GPUs…'),
+      small(fl.scaling_tip || ''),
+      h('div.is-orch-chips', null, (fl.nodes || []).map((n) =>
+        h('span.is-orch-chip' + (n.up ? '.up' : '.down'), null,
+          `${n.label || n.id} · ${(n.gpus || []).length} GPU${(n.gpus || []).length === 1 ? '' : 's'}`),
+      )),
+      lastInvite
+        ? h('div.is-orch-codebox', null,
+            row(
+              small(`Ready for ${lastInvite.next_label} (role: ${lastInvite.next_role}, silent Colab boot)`),
+              lastInvite.colab_url ? h('a.is-orch-link', { href: lastInvite.colab_url, target: '_blank', rel: 'noopener' }, 'Open Worker in Colab ↗') : null,
+            ),
+            h('pre.mono', null, lastInvite.one_liner))
+        : null,
+    );
+
+    const presetsCard = card(
+      row(title('Fleet Model Default Options'), button('Open Nirmana →', () => nav.go('nirmana'))),
+      presets.length
+        ? h('div.is-orch-grid', null, presets.map((p) =>
+            h('div.is-orch-preset', null,
+              row(h('b', null, p.title), h('span.is-tag', null, p.badge || p.task)),
+              small(p.why),
+              button(`Apply across ${p.boxes_used} box${p.boxes_used === 1 ? '' : 'es'}`, async () => {
+                const res = await post('/api/nirmana/fleet/apply', { preset_id: p.id });
+                toast(`Switched fleet to ${res.applied}`, { sub: res.note, tone: 'mint', timeout: 7000 });
+                orchData = await get(base + '/orchestrate');
+                renderOrchestrate();
+              }),
+            ),
+          ))
+        : small('Attach a Colab T4 or Kaggle GPU box to unlock fleet model presets.'),
+    );
+
+    const spinCard = card(
+      row(title('Autonomous Agent Config Spin-Up'), small(`${crew.length} live crew agent${crew.length === 1 ? '' : 's'}`)),
+      goalIn,
+      h('div.is-orch-chips', null, quickGoals.map(([lbl, promptText]) =>
+        button(lbl, () => { goalIn.value = promptText; goalIn.focus(); }),
+      )),
+      row(
+        h('label.is-orch-check', null, cbFav, 'Save to Fan Favourites'),
+        h('label.is-orch-check', null, cbWf, 'Wire MakeYourWorkFlow play'),
+        h('label.is-orch-check', null, cbPreset, 'Also apply best model preset'),
+        spinBtn,
+      ),
+      lastSpinup
+        ? h('div.is-orch-result', null,
+            h('b', null, lastSpinup.summary),
+            h('div.is-orch-chips', null, (lastSpinup.agents || []).map((a) =>
+              h('span.is-orch-chip.up', null, `${a.name} · ${a.role} (${a.model_role})`),
+            )),
+            row(
+              lastSpinup.workflow ? button(`Open "${lastSpinup.workflow.name}" in Nirmana →`, () => nav.go('nirmana')) : null,
+              button('See live crew in Watch →', () => nav.go('watch')),
+            ),
+          )
+        : null,
+    );
+
+    const crewCard = card(
+      row(title('Live Sabha Crew'), button('Refresh', loadOrchestrate)),
+      crew.length
+        ? h('div.is-orch-chips', null, crew.map((a) => h('span.is-orch-chip', null, `${a.name} — ${a.role}`)))
+        : small('No crew agents yet. Use Spin-Up above to create custom specialist configs!'),
+    );
+
+    studio.replaceChildren(fleetCard, spinCard, presetsCard, crewCard);
+  }
+
   function open(i, target) {
     if (!data) return;
     tab = i;
@@ -1104,10 +1247,13 @@ export function createIra() {
       renderTasks();
       anchor = { agenda, inbox, tasks }[target];
     } else if (i === 2) memory();
-    else {
+    else if (i === 3) {
       if (!panels.size) connectionsHub();
       body.replaceChildren(connections);
       anchor = panels.get({ agenda: 'calendar', inbox: 'email' }[target] || target)?.panel;
+    } else {
+      body.replaceChildren(studio);
+      loadOrchestrate();
     }
     if (anchor) anchor.scrollIntoView({ block: 'nearest' });
     else if (matchMedia('(max-width: 820px)').matches) workspace.scrollIntoView({ block: 'start' });

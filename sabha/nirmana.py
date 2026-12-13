@@ -304,9 +304,219 @@ class Nirmana:
             gout.append({**g, "sm": catalog.gpu_sm(g["name"]), "mem_used_mb": t.get("mem_used_mb"), "util_pct": t.get("util"),
                          "temp_c": t.get("temp_c") or t.get("temperature"), "share": round(share, 3),
                          "free_share": round(max(0.92 - share, 0.0), 3)})
+        remote = await self._remote_boxes()
         return {"gpus": gout, "servers": out, "demo": self.hub.cfg.demo, "by": lay.get("by", ""),
+                "platform": self.hub.platform,
                 "hf_token": bool(os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")),
-                "remote": await self._remote_boxes()}
+                "remote": remote, "fleet": self.fleet_summary(remote)}
+
+    def fleet_nodes(self, remote_boxes: list[dict] | None = None) -> list[dict]:
+        """Normalized compute inventory across this box + every linked Colab/Kaggle box."""
+        local_gpus = self._gpus()
+        local_servers = [dict(s) for s in self._layout().get("servers") or [] if isinstance(s, dict)]
+        nodes: list[dict] = []
+        if local_gpus or not self.hub.cfg.coordinator:
+            nodes.append({
+                "id": "local",
+                "label": os.environ.get("SABHA_LABEL") or (
+                    "Colab Hub (Box 1)" if self.hub.platform == "colab"
+                    else "Kaggle Hub (Box 1)" if self.hub.platform == "kaggle"
+                    else "This Box (Hub)"
+                ),
+                "platform": self.hub.platform or "local",
+                "up": True,
+                "local": True,
+                "gpus": local_gpus,
+                "servers": [{"role": s.get("role"), "hf": s.get("hf"), "label": s.get("label"), "gpus": s.get("gpus")}
+                            for s in local_servers],
+            })
+        by_id = {b.get("id"): b for b in (remote_boxes or []) if b.get("id")}
+        for bid, bx in sorted(self.hub.boxes.boxes.items(), key=lambda kv: kv[1].get("added") or 0):
+            rb = by_id.get(bid) or {}
+            gpus = rb.get("gpus") or bx.get("gpus") or []
+            up = bool(rb.get("ok")) if rb else (bx.get("status") == "up")
+            nodes.append({
+                "id": bid,
+                "label": bx.get("label") or f"Box {len(nodes) + 1}",
+                "platform": bx.get("platform") or ("colab" if "colab" in (bx.get("label") or "").lower() else "remote"),
+                "up": up,
+                "local": False,
+                "gpus": gpus,
+                "servers": rb.get("servers") or bx.get("models") or [],
+                "base": bx.get("base") or "",
+            })
+        return nodes
+
+    def fleet_summary(self, remote_boxes: list[dict] | None = None) -> dict:
+        """Compute inventory + smart default options for the pooled GPU fleet (1, 2, 3, 4+ boxes)."""
+        nodes = self.fleet_nodes(remote_boxes)
+        up_nodes = [n for n in nodes if n.get("up")]
+        all_gpus = [g for n in up_nodes for g in (n.get("gpus") or [])]
+        total_gpus = len(all_gpus)
+        total_vram_gb = round(sum(int(g.get("mem_mb") or 0) for g in all_gpus) / 1024)
+        gpu_names = [re.sub(r"NVIDIA |Tesla |-SXM4|-PCIE|\s*\(demo\)", "", str(g.get("name") or "GPU")).strip() for g in all_gpus]
+        unique_names = list(dict.fromkeys(x for x in gpu_names if x))
+        gpu_desc = f"{total_gpus}× {unique_names[0]}" if len(unique_names) == 1 and total_gpus else (
+            f"{total_gpus} GPUs ({', '.join(unique_names[:2])})" if unique_names else "0 GPUs"
+        )
+        n_boxes = len(up_nodes)
+        presets = catalog.fleet_presets(nodes)
+        if total_gpus == 0:
+            headline = "No active GPUs yet — add a Colab T4 or Kaggle worker box to power Sabha."
+            tip = "Paste the 3-line worker cell into any Google Colab T4 notebook to attach your first GPU."
+        elif n_boxes == 1 and total_gpus == 1:
+            headline = f"You have {gpu_desc} ({total_vram_gb} GB VRAM) on 1 box"
+            tip = "Add a 2nd Colab T4 account (10 sec copy-paste) to unlock Dual 9B, Dual 14B, or scale up to 3–4+ accounts."
+        else:
+            headline = f"You have {gpu_desc} ({total_vram_gb} GB VRAM) pooled across {n_boxes} box{'es' if n_boxes != 1 else ''}"
+            tip = (f"Horizontal pool active ({total_gpus} GPUs): pick a fleet preset below to balance deep/reader specialists "
+                   f"across all {n_boxes} boxes, or add another Colab T4 to keep scaling.")
+        ready_models = sum(
+            1 for m in self.hub.store.models.values()
+            if m.get("kind") != "mock" and m.get("status") == "ready"
+        )
+        next_role = self.hub.boxes._next_worker_role()
+        return {
+            "total_boxes": len(nodes),
+            "boxes_up": n_boxes,
+            "total_gpus": total_gpus,
+            "total_vram_gb": total_vram_gb,
+            "gpu_desc": gpu_desc,
+            "ready_models": ready_models,
+            "headline": headline,
+            "scaling_tip": tip,
+            "next_worker_role": next_role,
+            "next_box_number": len(self.hub.boxes.boxes) + 2,
+            "nodes": [{k: n.get(k) for k in ("id", "label", "platform", "up", "local", "gpus", "servers")} for n in nodes],
+            "presets": [{k: p[k] for k in ("id", "title", "task", "badge", "why", "total_gpus", "boxes_used", "total_vram_gb")
+                         } | {"assignments": [{ak: a[ak] for ak in ("box_id", "box_label", "gpu_index", "role", "hf", "label", "ctx", "util")}
+                                              for a in p["assignments"]]}
+                        for p in presets],
+        }
+
+    def set_node_layout(self, body: dict) -> dict:
+        """Atomically replace this box's server layout from a fleet preset or explicit server list."""
+        raw = body.get("servers")
+        if not isinstance(raw, list) or not raw:
+            raise ApiError(400, "servers must be a non-empty list")
+        gpus = self._gpus()
+        if not gpus:
+            raise ApiError(409, "no GPU on this box")
+        have = {g["index"] for g in gpus}
+        by_index = {g["index"]: g for g in gpus}
+        gpu_ids = [g["index"] for g in gpus]
+        cleaned = []
+        used_ports: set[int] = set()
+        used_roles: set[str] = set()
+        for idx, s in enumerate(raw):
+            if not isinstance(s, dict) or not s.get("hf"):
+                continue
+            hf = _hf_id(s["hf"])
+            role = str(s.get("role") or ("deep" if idx == 0 else ("reader" if idx == 1 else f"m{idx + 1}"))).strip().lower()
+            if role not in catalog.PORTS or role in used_roles:
+                n = 3
+                while f"m{n}" in used_roles:
+                    n += 1
+                role = f"m{n}"
+            used_roles.add(role)
+            gp = [int(i) for i in (s.get("gpus") or [gpu_ids[idx % len(gpu_ids)]]) if int(i) in have] or [gpu_ids[idx % len(gpu_ids)]]
+            m = catalog.entry(hf) or catalog.lookup(hf)
+            use = [by_index[i] for i in gp if i in by_index] or gpus[:1]
+            same_gpu = sum(1 for o in raw if isinstance(o, dict) and set(int(x) for x in (o.get("gpus") or [gpu_ids[0]])) & set(gp))
+            share = round(min(float(s.get("util") or 0) / 0.9, 1.0), 3) if s.get("util") else round(1.0 / max(same_gpu, 1), 3)
+            pl = catalog.plan_for(m, use, share, int(s.get("ctx") or 32768))
+            if pl["fits"] == "no":
+                raise ApiError(409, f"{m['label']} does not fit on GPU {gp}: {pl['why']}")
+            srv = catalog.server(role, m, {**pl, "gpus": gp, "tp": len(gp),
+                                           "util": float(s.get("util") or pl.get("util") or 0.9),
+                                           "ctx": int(s.get("ctx") or pl.get("ctx") or 16384)}, use)
+            port = int(s.get("port") or catalog.PORTS.get(role, 8003))
+            while port in used_ports:
+                port += 1
+            used_ports.add(port)
+            srv["port"] = port
+            srv["kv_kib"] = m.get("kv_kib")
+            srv["max_ctx"] = m.get("max_ctx")
+            cleaned.append(srv)
+        if not cleaned:
+            raise ApiError(400, "no valid servers provided")
+        why = short(str(body.get("why") or "Nirmana fleet layout"), 100)
+        self._save_layout(cleaned, why)
+        self._cleanup_dropped_models({s["role"] for s in cleaned})
+        return {"ok": True, "servers": cleaned, "why": why}
+
+    async def apply_fleet_preset(self, body: dict) -> dict:
+        """Apply a multi-box Fleet Preset (or custom per-box assignments) across local + all linked boxes."""
+        remote = await self._remote_boxes()
+        nodes = self.fleet_nodes(remote)
+        title = str(body.get("title") or "Custom Fleet Layout")
+        assignments = body.get("assignments")
+        if body.get("preset_id"):
+            presets = catalog.fleet_presets(nodes)
+            pid = str(body["preset_id"]).strip()
+            pick = next((p for p in presets if p["id"] == pid), None)
+            if pick is None:
+                raise ApiError(404, f"fleet preset '{pid}' is not available for the current GPU count")
+            title = pick["title"]
+            assignments = pick["assignments"]
+        if not isinstance(assignments, list) or not assignments:
+            raise ApiError(400, "provide preset_id or non-empty assignments")
+
+        by_box: dict[str, list[dict]] = {}
+        for a in assignments:
+            bid = str(a.get("box_id") or "local")
+            srv = dict(a.get("server") or {})
+            if not srv.get("hf"):
+                srv = {"hf": a.get("hf"), "role": a.get("role") or "deep",
+                       "gpus": [int(a.get("gpu_index") or 0)], "ctx": int(a.get("ctx") or 32768),
+                       "util": float(a.get("util") or 0.9)}
+            by_box.setdefault(bid, []).append(srv)
+
+        results: list[dict] = []
+        errors: list[dict] = []
+
+        async def apply_one(bid: str, srvs: list[dict]) -> None:
+            payload = {"servers": srvs, "why": f"Nirmana fleet: {title}"}
+            if bid == "local":
+                try:
+                    res = await asyncio.to_thread(self.set_node_layout, payload)
+                    results.append({"box_id": "local", "ok": True, "servers": len(res["servers"])})
+                except Exception as e:
+                    errors.append({"box_id": "local", "error": str(e)})
+            else:
+                try:
+                    st, data = await self.hub.boxes.proxy(bid, "POST", "/api/nirmana/layout", payload)
+                    if 200 <= st < 300:
+                        results.append({"box_id": bid, "ok": True, "servers": len(data.get("servers") or srvs)})
+                    elif st == 404 and len(srvs) == 1:
+                        # Backward compatibility with older worker nodes that only have /api/nirmana/load
+                        s0 = srvs[0]
+                        st2, d2 = await self.hub.boxes.proxy(bid, "POST", "/api/nirmana/load", {
+                            "hf": s0["hf"], "gpus": s0.get("gpus") or [0], "ctx": s0.get("ctx") or 32768,
+                            "role": s0.get("role") or "deep", "replace_gpu": True,
+                        })
+                        if 200 <= st2 < 300:
+                            results.append({"box_id": bid, "ok": True, "servers": 1})
+                        else:
+                            errors.append({"box_id": bid, "error": d2.get("error") or f"HTTP {st2}"})
+                    else:
+                        errors.append({"box_id": bid, "error": data.get("error") or f"HTTP {st}"})
+                except Exception as e:
+                    errors.append({"box_id": bid, "error": str(e)})
+
+        await asyncio.gather(*(apply_one(bid, srvs) for bid, srvs in by_box.items()))
+        self._remote_cache = None
+        if not results and errors:
+            raise ApiError(502, "; ".join(f"{e['box_id']}: {e['error']}" for e in errors))
+        return {
+            "ok": True,
+            "applied": title,
+            "boxes_updated": len(results),
+            "results": results,
+            "errors": errors,
+            "note": (f"Demo: applied {title} across {len(results)} box(es)." if self.hub.cfg.demo else
+                     f"Applying {title} across {len(results)} box(es). Supervisors switch models automatically."),
+        }
 
     async def _remote_boxes(self) -> list[dict]:
         """Other boxes whose models this hub uses through their /api/relay (multiKaggle): each box's own forge
@@ -474,12 +684,17 @@ class Nirmana:
         ctx = int(body.get("ctx") or p["ctx_fit"] or 16384)
         ctx = max(2048, min(ctx, p["ctx_fit"] or ctx))
 
+        want_role = str(body.get("role") or "").strip().lower()
+        if want_role not in catalog.PORTS:
+            want_role = ""
         if replace_gpu:
             dropped = [s for s in servers if set(s.get("gpus") or []) & want_set]
             servers = [s for s in servers if not (set(s.get("gpus") or []) & want_set)]
-            # Preserve a core seat if one was vacated
+            # Preserve an explicit requested role (used by multi-box fleet presets), else a core seat
             vacated_roles = [s.get("role") for s in dropped]
-            if "deep" in vacated_roles or not any(s.get("role") == "deep" for s in servers):
+            if want_role:
+                role = want_role
+            elif "deep" in vacated_roles or not any(s.get("role") == "deep" for s in servers):
                 role = "deep"
             elif "reader" in vacated_roles or not any(s.get("role") == "reader" for s in servers):
                 role = "reader"
@@ -492,6 +707,8 @@ class Nirmana:
             if not any(s.get("role") == replace for s in servers):
                 raise ApiError(404, f"no {replace} server to replace")
             role = replace
+        elif want_role and not any(s.get("role") == want_role for s in servers):
+            role = want_role
         elif not body.get("extra") and not any(s.get("role") == "deep" for s in servers):
             role = "deep"
         elif not body.get("extra") and not any(s.get("role") == "reader" for s in servers):
@@ -1171,6 +1388,21 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_get("/api/nirmana/forge", forge)
     router.add_post("/api/nirmana/plan", plan)
     router.add_post("/api/nirmana/load", load)
+
+    async def get_fleet(request):
+        remote = await nm(request)._remote_boxes()
+        return web.json_response(nm(request).fleet_summary(remote))
+
+    async def apply_fleet(request):
+        return web.json_response(await nm(request).apply_fleet_preset(await body_of(request)))
+
+    async def set_layout(request):
+        b = await body_of(request)
+        return web.json_response(await asyncio.to_thread(nm(request).set_node_layout, b))
+
+    router.add_get("/api/nirmana/fleet", get_fleet)
+    router.add_post("/api/nirmana/fleet/apply", apply_fleet)
+    router.add_post("/api/nirmana/layout", set_layout)
 
     async def get_default(request):
         return web.json_response(await asyncio.to_thread(nm(request).default))

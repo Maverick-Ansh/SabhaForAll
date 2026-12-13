@@ -39,7 +39,7 @@ from .util import ApiError, new_id, now, short
 
 log = logging.getLogger("sabha.ira")
 
-TASK_KINDS = ("code", "paper", "research", "errand", "reminder", "calendar", "workflow", "personal")
+TASK_KINDS = ("code", "paper", "research", "errand", "reminder", "calendar", "workflow", "personal", "agent_config", "compute")
 RECURRENCES = ("once", "hourly", "daily", "weekly")
 MAX_CONCURRENT_TASKS = 3
 AUTO_DREAM_MIN_EPISODES = 6
@@ -84,6 +84,8 @@ DECOMPOSE_SYSTEM = (
     "- 'calendar': event to add to the owner's calendar (include 'when_text' like 'today 20:00' or 'tomorrow 09:30')\n"
     "- 'workflow': running a multi-agent Nirmana play\n"
     "- 'personal': checking/sending email, calling someone, checking calendar agenda, saving a contact\n"
+    "- 'agent_config': spinning up custom agent configs, recruiting royal agents, or assembling a new multi-agent squad\n"
+    "- 'compute': checking pooled GPUs/VRAM, generating a Colab/Kaggle worker join cell, loading models, or switching fleet presets\n"
     "Use the owner's persistent memory to fill in implicit preferences (city, budget, taste) when helpful. "
     "Return STRICT JSON ONLY."
 )
@@ -101,9 +103,9 @@ Return ONLY valid JSON:
   "tasks": [
     {{
       "title": "Short crisp task title (max 70 chars)",
-      "kind": "code|paper|research|errand|reminder|calendar|workflow|personal",
+      "kind": "code|paper|research|errand|reminder|calendar|workflow|personal|agent_config|compute",
       "prompt": "Full clear instructions including any relevant preferences from memory",
-      "target": "GitHub URL, arXiv ID, workflow name, or empty string",
+      "target": "GitHub URL, arXiv ID, workflow name, preset id, or empty string",
       "delay_minutes": 0,
       "when_text": "Optional explicit local time like 'today 20:00' or 'tomorrow 09:00' or ''",
       "recur": "once|hourly|daily|weekly",
@@ -131,6 +133,157 @@ ERRAND_SYSTEM = (
     "include a quick top recommendation, a clean Markdown comparison table (name, highlights/price/rating, link), "
     "and 2-3 practical next steps tailored to the owner's memory/preferences. Never fabricate URLs."
 )
+
+SPINUP_SYSTEM = (
+    "You are Ira, the autonomous Sabha Architect & Executive Agent. "
+    "Design a sharp, practical multi-agent configuration (2 to 4 distinct specialist agents) tailored to the owner's goal "
+    "and their currently pooled GPU fleet. Assign agents across 'deep' and 'reader' roles so pooled GPUs work in parallel. "
+    "Return STRICT JSON ONLY with keys: summary, recommended_preset_id, agents (list of {name, role, persona, hue, avatar, "
+    "model_role, category, tagline}), and workflow ({name, blurb, edges: [{from_idx, to_idx, comm, note, max_rounds}]}). "
+    "Allowed hues: lilac, sky, mint, sun, coral, rose. Allowed avatars: crown, owl, wizard, compass, shield, tiara, spark, flame. "
+    "Allowed comm: full, prompt_plus, summary, critique, json, feedback."
+)
+
+_AGENT_HUES = ("lilac", "sky", "mint", "sun", "coral", "rose")
+_AGENT_AVATARS = ("crown", "owl", "wizard", "compass", "shield", "tiara")
+
+
+def _match_preset_for_goal(goal: str, presets: list[dict]) -> dict | None:
+    """Pick the best fleet preset for a natural-language goal or explicit preset name."""
+    if not presets:
+        return None
+    low = (goal or "").lower()
+    for p in presets:
+        if p["id"].lower() in low or p["title"].lower() in low:
+            return p
+    if any(k in low for k in ("14b", "coder", "coding", "code", "rust", "cuda", "kernel", "debug", "refactor", "repo")):
+        for p in presets:
+            if "14b" in p["id"] or "specialist" in p["id"] or "coder" in p["id"]:
+                return p
+    if any(k in low for k in ("swarm", "2b", "many agents", "parallel swarm", "4x", "6x", "8x")):
+        for p in presets:
+            if "swarm" in p["id"] or "2b" in p["id"]:
+                return p
+    if any(k in low for k in ("research", "paper", "arxiv", "literature", "4b")):
+        for p in presets:
+            if "research" in p["id"] or "duo" in p["id"] or "turbo" in p["id"]:
+                return p
+    if any(k in low for k in ("council", "multi-agent", "specialist")):
+        for p in presets:
+            if "council" in p["id"] or "specialist" in p["id"]:
+                return p
+    return presets[0]
+
+
+def _heuristic_spinup(goal: str, fleet: dict) -> dict:
+    """Deterministic specialist squad builder used in --demo mode or when no LLM is loaded."""
+    low = (goal or "").lower()
+    presets = fleet.get("presets") or []
+    rec = _match_preset_for_goal(goal, presets)
+    rec_id = rec["id"] if rec else ""
+
+    if any(k in low for k in ("cuda", "gpu", "kernel", "pytorch", "triton", "systems", "rust", "c++", "perf", "optim")):
+        agents = [
+            {"name": "Kael", "role": "Kernel & Systems Architect", "hue": "lilac", "avatar": "wizard", "model_role": "deep",
+             "category": "Coding", "tagline": "Designs memory-coalesced kernels, clean low-level architectures, and tight invariants.",
+             "persona": f"You are Kael, a principal systems and GPU kernel architect. Focus on {short(goal, 180)}. Give exact memory layouts, complexity bounds, and clean production code."},
+            {"name": "Nisha", "role": "Profiler & Bottleneck Critic", "hue": "rose", "avatar": "owl", "model_role": "reader",
+             "category": "Code & Audit", "tagline": "Hunts race conditions, bank conflicts, VRAM waste, and silent numeric bugs.",
+             "persona": f"You are Nisha, a ruthless performance profiler and correctness auditor for {short(goal, 180)}. Spot synchronization hazards, precision drift, and edge cases; reply APPROVED only when airtight."},
+            {"name": "Rohan", "role": "Benchmark & Repro Engineer", "hue": "mint", "avatar": "compass", "model_role": "deep",
+             "category": "Engineering", "tagline": "Writes minimal reproducible microbenchmarks and verifies speedups with numbers.",
+             "persona": f"You are Rohan, a benchmark engineer. Turn architectural proposals for {short(goal, 180)} into runnable verification harnesses with clear latency/throughput tables."},
+        ]
+        wf = {
+            "name": "Systems & Kernel Studio",
+            "blurb": "Kael drafts the implementation, Nisha audits correctness & perf, and Rohan builds the verification harness.",
+            "edges": [
+                {"from_idx": 0, "to_idx": 1, "comm": "prompt_plus", "note": "Audit for bugs & perf bottlenecks", "max_rounds": 1},
+                {"from_idx": 1, "to_idx": 0, "comm": "feedback", "note": "Fix every issue until APPROVED", "max_rounds": 2},
+                {"from_idx": 0, "to_idx": 2, "comm": "summary", "note": "Build reproducible benchmark & tests", "max_rounds": 1},
+            ],
+        }
+    elif any(k in low for k in ("security", "red team", "red-team", "audit", "vuln", "exploit", "pentest", "threat")):
+        agents = [
+            {"name": "Vex", "role": "Adversarial Red-Teamer", "hue": "coral", "avatar": "shield", "model_role": "deep",
+             "category": "Strategy", "tagline": "Maps attack surfaces, auth bypasses, prompt injections, and failure chains.",
+             "persona": f"You are Vex, an offensive security red-teamer analyzing {short(goal, 180)}. Enumerate concrete threat models, exploit preconditions, and severity rankings."},
+            {"name": "Asha", "role": "Defense & Hardening Architect", "hue": "sky", "avatar": "crown", "model_role": "reader",
+             "category": "Architecture", "tagline": "Designs minimal-friction mitigations, least-privilege guards, and regression checks.",
+             "persona": f"You are Asha, a security hardening architect for {short(goal, 180)}. Propose surgical, verifiable defenses that eliminate root causes without breaking UX."},
+            {"name": "Samar", "role": "Verification Judge", "hue": "lilac", "avatar": "owl", "model_role": "deep",
+             "category": "Code & Audit", "tagline": "Verifies every red-team finding is closed by a concrete test and mitigation.",
+             "persona": "You are Samar, Security Verification Judge. Cross-check Vex's findings against Asha's mitigations and output a prioritized ship-readiness verdict."},
+        ]
+        wf = {
+            "name": "Red-Team Security Court",
+            "blurb": "Vex probes failure modes, Asha hardens defenses, and Samar issues the verification verdict.",
+            "edges": [
+                {"from_idx": 0, "to_idx": 1, "comm": "critique", "note": "Harden every cited vulnerability", "max_rounds": 1},
+                {"from_idx": 1, "to_idx": 2, "comm": "prompt_plus", "note": "Verify closure & sign off", "max_rounds": 1},
+            ],
+        }
+    elif any(k in low for k in ("research", "paper", "arxiv", "ml ", "llm", "experiment", "ablation", "study")):
+        agents = [
+            {"name": "Meera", "role": "Literature & Baseline Scout", "hue": "sky", "avatar": "compass", "model_role": "reader",
+             "category": "Research", "tagline": "Synthesizes primary papers, baselines, and exact quantitative claims.",
+             "persona": f"You are Meera, a rigorous ML literature scout working on {short(goal, 180)}. Separate verified experimental results from speculation and list key baselines."},
+            {"name": "Arjun", "role": "Experiment & Ablation Architect", "hue": "lilac", "avatar": "wizard", "model_role": "deep",
+             "category": "Research", "tagline": "Designs falsifiable hypotheses, tight ablations, and GPU-budgeted runs.",
+             "persona": f"You are Arjun, an experimental ML researcher designing runs for {short(goal, 180)}. Specify exact controls, metrics, and failure criteria that fit the pooled GPU budget."},
+            {"name": "Diya-Rev", "role": "Peer Reviewer & Skeptic", "hue": "rose", "avatar": "owl", "model_role": "reader",
+             "category": "Code & Audit", "tagline": "Spots confounds, leakage, and weak baselines like a top-venue reviewer.",
+             "persona": "You are a sharp NeurIPS/ICML reviewer. Challenge missing ablations, data leakage, and overclaimed gains; state APPROVED only when the design is airtight."},
+        ]
+        wf = {
+            "name": "ML Research & Ablation Council",
+            "blurb": "Meera gathers baselines, Arjun designs the experiment plan, and Diya-Rev peer-reviews it.",
+            "edges": [
+                {"from_idx": 0, "to_idx": 1, "comm": "summary", "note": "Ground experiment design in baselines", "max_rounds": 1},
+                {"from_idx": 1, "to_idx": 2, "comm": "prompt_plus", "note": "Peer-review controls & ablations", "max_rounds": 1},
+            ],
+        }
+    elif any(k in low for k in ("startup", "pitch", "product", "launch", "growth", "gtm", "strategy", "founder")):
+        agents = [
+            {"name": "Rhea", "role": "Product & GTM Strategist", "hue": "sun", "avatar": "crown", "model_role": "deep",
+             "category": "Strategy", "tagline": "Turns technical advantages into sharp positioning, ICP, and launch sequencing.",
+             "persona": f"You are Rhea, a sharp product & GTM strategist for {short(goal, 180)}. Focus on distribution wedge, concrete user pain, and week-1 metrics."},
+            {"name": "Zain", "role": "Skeptical Investor & Red-Teamer", "hue": "coral", "avatar": "shield", "model_role": "reader",
+             "category": "Strategy", "tagline": "Pressure-tests moats, unit economics, and distribution assumptions.",
+             "persona": f"You are Zain, a candid technical investor pressure-testing {short(goal, 180)}. Name the top 3 existential risks and the fastest proof points."},
+        ]
+        wf = {
+            "name": "Founder Strategy Arena",
+            "blurb": "Rhea pitches the product & GTM strategy while Zain pressure-tests risks in a revision loop.",
+            "edges": [
+                {"from_idx": 0, "to_idx": 1, "comm": "prompt_plus", "note": "Pressure-test moat & distribution", "max_rounds": 1},
+                {"from_idx": 1, "to_idx": 0, "comm": "feedback", "note": "Tighten plan until APPROVED", "max_rounds": 2},
+            ],
+        }
+    else:
+        topic = short(re.sub(r"^(?:spin\s+up|create|build|make|setup|set\s+up)\s+", "", goal.strip(), flags=re.I) or "your task", 64)
+        agents = [
+            {"name": "Surya", "role": f"Lead Specialist ({short(topic, 26)})", "hue": "lilac", "avatar": "crown", "model_role": "deep",
+             "category": "Custom", "tagline": f"Architects structured, high-signal solutions for {topic}.",
+             "persona": f"You are Surya, the lead specialist spun up for: {short(goal, 220)}. Deliver concrete, structured, first-principles output with clear next steps."},
+            {"name": "Kavya", "role": "Verifier & Fast Critic", "hue": "sky", "avatar": "owl", "model_role": "reader",
+             "category": "Custom", "tagline": "Audits assumptions, checks edge cases, and sharpens clarity.",
+             "persona": f"You are Kavya, a sharp verifier paired with Surya on: {short(goal, 220)}. Catch blind spots, tighten arguments, and reply APPROVED when ready."},
+        ]
+        wf = {
+            "name": short(f"Ira Squad: {topic}", 56),
+            "blurb": f"Surya leads execution on {topic} while Kavya audits and refines in a feedback loop.",
+            "edges": [
+                {"from_idx": 0, "to_idx": 1, "comm": "prompt_plus", "note": "Audit quality & completeness", "max_rounds": 1},
+                {"from_idx": 1, "to_idx": 0, "comm": "feedback", "note": "Refine until APPROVED", "max_rounds": 2},
+            ],
+        }
+    return {
+        "summary": f"Spun up {len(agents)} specialist agent config(s) tailored to your goal and wired them into '{wf['name']}'.",
+        "recommended_preset_id": rec_id,
+        "agents": agents,
+        "workflow": wf,
+    }
 
 
 def _clip(s: str, n: int) -> str:
@@ -259,6 +412,12 @@ def _heuristic_decompose(text: str, tz_name: str) -> tuple[str, list[dict]]:
             kind = "calendar"
         elif any(k in low for k in ("deep research", "literature review", "research mission", "survey papers")):
             kind = "research"
+        elif any(k in low for k in ("spin up", "spin-up", "agent config", "recruit ", "new agent", "create agent", "create an agent", "build a squad", "agent squad")):
+            kind = "agent_config"
+        elif any(k in low for k in ("colab worker", "worker cell", "add a colab", "add colab", "second colab", "2nd colab",
+                                    "fleet preset", "switch to dual", "switch fleet", "apply preset", "load model",
+                                    "how many gpu", "check gpu", "check my gpu", "pool colab")):
+            kind = "compute"
         elif any(k in low for k in ("workflow", "nirmana", "fan favourite", "run play")):
             kind = "workflow"
         elif any(k in low for k in ("check email", "read email", "send email", "my agenda", "call phone", "save contact")):
@@ -404,16 +563,30 @@ class IraManager:
     # ------------------------------------------------------------ LLM helper
 
     def _pick_model(self) -> dict | None:
-        """Pick the best ready chat model (preferring deep/reader or any ready model)."""
+        """Pick the best ready chat model (preferring deep/reader and routing via the multi-box fleet router)."""
         models = list(self.hub.store.models.values())
         ready = [m for m in models if m.get("status") == "ready" and (m.get("base_url") or m.get("endpoint"))]
         if not ready:
             return None
+        chosen = None
         for prefer in ("deep", "reader"):
             for m in ready:
-                if (m.get("name") or "").lower() == prefer:
-                    return m
-        return ready[0]
+                if (m.get("served_name") or "").lower() == prefer:
+                    chosen = m
+                    break
+            if chosen:
+                break
+        if chosen is None:
+            for prefer in ("deep", "reader"):
+                for m in ready:
+                    if (m.get("name") or "").lower() == prefer:
+                        chosen = m
+                        break
+                if chosen:
+                    break
+        chosen = chosen or ready[0]
+        routed = self.hub.router.should_route_model(chosen) if getattr(self.hub, "router", None) else None
+        return routed or chosen
 
     async def _llm(self, system: str, prompt: str, max_tokens: int = 1200, temperature: float = 0.3) -> str:
         if self.hub.cfg.demo:
@@ -791,7 +964,7 @@ class IraManager:
         return "\nOwner preferences: " + ps.get("rules", "") + "\nContacts: " + json.dumps(ps["contacts"])[:3000]
 
     async def talk(self, text: str) -> dict:
-        """Direct chat with Ira (grounded in personal memory, active tasks, and personal tools)."""
+        """Direct chat with Ira (grounded in personal memory, active tasks, fleet compute & autonomous spin-ups)."""
         raw = str(text or "").strip()
         if not raw:
             raise ApiError(400, "message is empty")
@@ -813,13 +986,31 @@ class IraManager:
             if changed:
                 mem_note = f" *(Memory updated: {', '.join(changed)}.)*"
 
+        # Check if owner directly asked Ira to orchestrate compute, worker cells, models, or agent configs!
+        action = await self._maybe_direct_action(raw)
+        if action is not None:
+            reply = action["reply"] + mem_note
+            self.memory.record_episode("ira_action", short(reply, 400))
+            msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "action", "action": action, "ts": now()}
+            self.chat.append(msg)
+            self._save_chat()
+            self.state_mood = "idle"
+            return {"ok": True, "message": msg, "action": action, "memory": self.memory.summary()}
+
         mem_ctx = self.memory.context_for(raw, max_chars=2200)
         active = [t for t in self.tasks.values() if t.get("status") in ("running", "queued", "scheduled")][:8]
         task_ctx = "\n".join(f"- [{t['status']}] ({t['kind']}) {t['title']}" for t in active) or "(none active)"
+        fleet = self.hub.nirmana.fleet_summary()
+        crew_names = ", ".join(a.get("name", "") for a in self.hub.store.agents.values()) or "(none yet)"
+        fleet_ctx = (
+            f"{fleet['headline']} | Ready models: {fleet['ready_models']} | Live crew: {crew_names}\n"
+            f"Fleet presets: {', '.join(p['title'] for p in (fleet.get('presets') or [])[:4]) or 'none'}"
+        )
         history = "\n".join(f"{m['role'].upper()}: {short(m['text'], 260)}" for m in self.chat[-8:-1])
         persona = f"\nOwner custom persona note: {self.cfg.get('persona_note')}" if self.cfg.get("persona_note") else ""
         prompt = (
             f"OWNER MEMORY:\n{mem_ctx}\n\n"
+            f"SABHA COMPUTE & CREW:\n{fleet_ctx}\n\n"
             f"ACTIVE IRA TASKS:\n{task_ctx}\n\n"
             f"RECENT CHAT:\n{history}\n\n"
             f"OWNER: {raw}\n\nIRA:"
@@ -832,9 +1023,9 @@ class IraManager:
                 reply = f"Got it — I've updated your personal memory.{mem_note}"
             else:
                 reply = (
-                    f"I'm here! You currently have {len(active)} active task(s) and "
+                    f"I'm here! {fleet['headline']}. You currently have {len(active)} active task(s) and "
                     f"{self.memory.summary()['total_facts']} saved memory facts. "
-                    "Switch to **Brain-Dump** anytime to speak a whole list of tasks and I'll spin up the agents and schedule them."
+                    "Ask me to spin up custom agent configs, pool another Colab T4, or switch fleet models anytime!"
                 )
         elif mem_note and "memory" not in reply.lower():
             reply += mem_note
@@ -845,6 +1036,325 @@ class IraManager:
         self._save_chat()
         self.state_mood = "idle"
         return {"ok": True, "message": msg, "memory": self.memory.summary()}
+
+    # ------------------------------------------------------------ autonomous fleet & agent config orchestration
+
+    async def orchestrate_snapshot(self) -> dict:
+        """Live fleet compute inventory, available presets, active crew & Fan Favourites for Ira."""
+        remote = await self.hub.nirmana._remote_boxes()
+        fleet = self.hub.nirmana.fleet_summary(remote)
+        favs = self.hub.nirmana.favorites.listing()
+        return {
+            "ok": True,
+            "fleet": fleet,
+            "crew": [{"id": a["id"], "name": a["name"], "role": a.get("role", ""), "hue": a.get("hue", "lilac"),
+                      "model_id": a.get("model_id", "")} for a in self.hub.store.agents.values()],
+            "favorite_agents": favs.get("agents") or [],
+            "favorite_plays": [{"id": p["id"], "name": p["name"], "category": p.get("category", "")}
+                               for p in (favs.get("plays") or [])[:8]],
+        }
+
+    def mint_worker_cell(self, body: dict | None = None) -> dict:
+        """Mint a scoped multi-Colab / Kaggle worker join snippet with automatic next role & label."""
+        b = body or {}
+        kind = str(b.get("kind") or "colab").strip().lower()
+        if kind not in ("colab", "kaggle"):
+            kind = "colab"
+        inv = self.hub.boxes.invite(
+            origin=str(b.get("origin") or ""),
+            kind=kind,
+            label=str(b.get("label") or ""),
+            role=str(b.get("role") or ""),
+            model=str(b.get("model") or ""),
+        )
+        return {"ok": True, **inv}
+
+    def _model_for_role(self, role_want: str, offset: int = 0) -> dict | None:
+        """Pick the best available model for a spun-up agent, balancing across pooled endpoints."""
+        models = [m for m in self.hub.store.models.values() if m.get("kind") != "mock" and m.get("base_url")]
+        ready = [m for m in models if m.get("status") == "ready"] or models
+        if not ready:
+            # Demo mode or no real models yet: allow mock model
+            any_m = list(self.hub.store.models.values())
+            return any_m[offset % len(any_m)] if any_m else None
+        want = (role_want or "deep").strip().lower()
+        hits = [m for m in ready if (m.get("served_name") or "").lower() == want]
+        if hits:
+            return hits[offset % len(hits)]
+        return ready[offset % len(ready)]
+
+    async def spin_up_setup(self, body: dict) -> dict:
+        """Autonomously spin up custom Agent Configs, optional Fleet Model Preset, and MakeYourWorkFlow play."""
+        goal = str(body.get("goal") or body.get("prompt") or "").strip()
+        explicit_agents = body.get("agents") if isinstance(body.get("agents"), list) else None
+        if not goal and not explicit_agents and not body.get("preset_id"):
+            raise ApiError(400, "provide a goal, agents list, or preset_id to spin up")
+
+        remote = await self.hub.nirmana._remote_boxes()
+        fleet = self.hub.nirmana.fleet_summary(remote)
+        presets = fleet.get("presets") or []
+        fav_agents = self.hub.nirmana.favorites.listing().get("agents") or []
+
+        # 1. Optional Fleet Model Preset switch
+        preset_applied = None
+        preset_err = ""
+        want_preset_id = str(body.get("preset_id") or "").strip()
+        recommended = _match_preset_for_goal(goal, presets) if presets else None
+        if not want_preset_id and body.get("apply_recommended_preset") and recommended:
+            want_preset_id = recommended["id"]
+        if want_preset_id:
+            try:
+                preset_applied = await self.hub.nirmana.apply_fleet_preset({"preset_id": want_preset_id})
+            except Exception as e:
+                preset_err = str(e)
+
+        # 2. Design or recruit the Agent Configs
+        plan_summary = ""
+        wf_spec = None
+        agent_specs: list[dict] = []
+
+        if explicit_agents:
+            for i, a in enumerate(explicit_agents[:6]):
+                if isinstance(a, dict) and (a.get("name") or a.get("role")):
+                    agent_specs.append(dict(a))
+        elif goal:
+            # First check if the owner explicitly named curated Royal Agents (Vikram, Mira, Dev, Tara, Kabir, Ananya)
+            low = goal.lower()
+            named_favs = [fa for fa in fav_agents if re.search(rf"\b{re.escape(fa['name'].lower())}\b", low)]
+            if named_favs and not any(k in low for k in ("custom", "new ", "brand new", "design ")):
+                agent_specs = [dict(fa) for fa in named_favs]
+                plan_summary = f"Recruited {', '.join(a['name'] for a in agent_specs)} from Fan Favourites into your live Sabha crew."
+            else:
+                # Ask the live LLM to architect a custom squad tailored to the goal & pooled fleet!
+                llm_plan = None
+                if not self.hub.cfg.demo:
+                    preset_lines = "\n".join(f"- {p['id']}: {p['title']} ({p['why']})" for p in presets[:5]) or "(single box)"
+                    usr_p = (
+                        f"OWNER GOAL: {goal}\n"
+                        f"POOLED COMPUTE: {fleet['headline']}\n"
+                        f"AVAILABLE FLEET PRESETS:\n{preset_lines}\n"
+                        f"EXISTING CREW: {', '.join(a['name'] for a in self.hub.store.agents.values()) or '(none)'}\n\n"
+                        "Design 2-3 specialized, non-overlapping agents + workflow edges in STRICT JSON."
+                    )
+                    llm_raw = await self._llm(SPINUP_SYSTEM, usr_p, max_tokens=1400, temperature=0.35)
+                    if llm_raw:
+                        parsed = _extract_json(llm_raw)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("agents"), list) and parsed["agents"]:
+                            llm_plan = parsed
+                if llm_plan:
+                    plan_summary = str(llm_plan.get("summary") or "").strip()
+                    agent_specs = [a for a in llm_plan["agents"] if isinstance(a, dict) and a.get("name")][:6]
+                    if isinstance(llm_plan.get("workflow"), dict):
+                        wf_spec = llm_plan["workflow"]
+                    if not recommended and llm_plan.get("recommended_preset_id"):
+                        recommended = next((p for p in presets if p["id"] == llm_plan["recommended_preset_id"]), recommended)
+                else:
+                    fb = _heuristic_spinup(goal, fleet)
+                    plan_summary = fb["summary"]
+                    agent_specs = fb["agents"]
+                    wf_spec = fb["workflow"]
+
+        # 3. Materialize each agent live in the Sabha Crew (hub.store.agents) + save to Fan Favourites
+        save_favs = bool(body.get("save_favorites", True))
+        spun_agents: list[dict] = []
+        favorites_saved: list[dict] = []
+        for idx, spec in enumerate(agent_specs):
+            name = short(str(spec.get("name") or f"Agent {idx + 1}").strip(), 40)
+            role = short(str(spec.get("role") or "Specialist").strip(), 60)
+            persona = str(spec.get("persona") or f"You are {name} ({role}).").strip()[:3000]
+            hue = str(spec.get("hue") or _AGENT_HUES[idx % len(_AGENT_HUES)]).strip().lower()
+            if hue not in _AGENT_HUES:
+                hue = _AGENT_HUES[idx % len(_AGENT_HUES)]
+            avatar = str(spec.get("avatar") or _AGENT_AVATARS[idx % len(_AGENT_AVATARS)]).strip().lower()
+            model_role = str(spec.get("model_role") or ("deep" if idx % 2 == 0 else "reader")).strip().lower()
+            if model_role not in ("deep", "reader", "m3", "m4"):
+                model_role = "deep" if idx % 2 == 0 else "reader"
+            chosen_model = self._model_for_role(model_role, offset=idx)
+            model_id = chosen_model["id"] if chosen_model else ""
+
+            existing = next(
+                (a for a in self.hub.store.agents.values() if (a.get("name") or "").strip().lower() == name.lower()),
+                None,
+            )
+            if existing is not None:
+                agent = self.hub.patch_agent(existing["id"], {
+                    "role": role, "persona": persona, "hue": hue, "avatar": avatar,
+                    **({"model_id": model_id} if model_id else {}),
+                })
+                status_tag = "updated"
+            else:
+                agent = self.hub.create_agent({
+                    "name": name, "role": role, "persona": persona,
+                    "hue": hue, "avatar": avatar, "model_id": model_id,
+                })
+                status_tag = "created"
+            spun_agents.append({
+                "id": agent["id"], "name": agent["name"], "role": agent["role"], "hue": agent["hue"],
+                "avatar": agent.get("avatar", avatar), "model_role": model_role,
+                "model_name": (chosen_model or {}).get("name") or "mock", "status": status_tag,
+                "persona": persona,
+            })
+            if save_favs and not spec.get("curated"):
+                try:
+                    fav_res = self.hub.nirmana.favorites.save({
+                        "kind": "agent",
+                        "name": name, "role": role, "persona": persona,
+                        "hue": hue, "avatar": avatar, "model_role": model_role,
+                        "category": str(spec.get("category") or "Custom"),
+                        "tagline": str(spec.get("tagline") or role),
+                    })
+                    favorites_saved.append(fav_res["item"])
+                except Exception as e:
+                    log.warning("ira save favorite agent %s failed: %s", name, e)
+
+        # 4. Optionally wire a MakeYourWorkFlow play connecting the spun-up agents (and run it if requested!)
+        workflow_created = None
+        workflow_run = None
+        want_wf = bool(body.get("create_workflow", len(spun_agents) >= 2))
+        if want_wf and len(spun_agents) >= 2:
+            nodes = []
+            for idx, ag in enumerate(spun_agents):
+                kind = "judge" if (idx == len(spun_agents) - 1 and any(
+                    k in ag["role"].lower() for k in ("critic", "judge", "review", "verif", "audit")
+                )) else "agent"
+                nodes.append({
+                    "id": f"n{idx + 1}",
+                    "kind": kind,
+                    "name": ag["name"],
+                    "role": short(ag["role"], 32),
+                    "hue": ag["hue"],
+                    "model": ag["model_role"],
+                    "system": ag["persona"],
+                    "max_tokens": 1100,
+                    "x": 60 + idx * 340,
+                    "y": 115,
+                })
+            edges = []
+            raw_edges = (wf_spec or {}).get("edges") if isinstance(wf_spec, dict) else None
+            if isinstance(raw_edges, list) and raw_edges:
+                for eidx, ed in enumerate(raw_edges):
+                    if not isinstance(ed, dict):
+                        continue
+                    fi, ti = int(ed.get("from_idx", 0)), int(ed.get("to_idx", 1))
+                    if 0 <= fi < len(nodes) and 0 <= ti < len(nodes) and fi != ti:
+                        edges.append({
+                            "id": f"e{eidx + 1}", "from": nodes[fi]["id"], "to": nodes[ti]["id"],
+                            "comm": str(ed.get("comm") or "prompt_plus"),
+                            "note": str(ed.get("note") or "Handoff"),
+                            "max_rounds": int(ed.get("max_rounds") or 1),
+                        })
+            if not edges:
+                for idx in range(len(nodes) - 1):
+                    edges.append({
+                        "id": f"e{idx + 1}", "from": nodes[idx]["id"], "to": nodes[idx + 1]["id"],
+                        "comm": "prompt_plus", "note": "Build on & audit previous step", "max_rounds": 1,
+                    })
+                if len(nodes) == 2:
+                    edges.append({
+                        "id": "e_loop", "from": nodes[1]["id"], "to": nodes[0]["id"],
+                        "comm": "feedback", "note": "Revise until APPROVED", "max_rounds": 2,
+                    })
+            wf_name = short(str((wf_spec or {}).get("name") or f"Ira Play: {short(goal or 'Squad', 36)}"), 60)
+            wf_blurb = short(str((wf_spec or {}).get("blurb") or f"Spun up by Ira for: {short(goal, 120)}"), 180)
+            workflow_created = self.hub.nirmana.workflows.save({
+                "name": wf_name, "blurb": wf_blurb, "nodes": nodes, "edges": edges,
+            })
+            if body.get("run_workflow") and goal:
+                workflow_run = self.hub.nirmana.workflows.start_run({
+                    "workflow_id": workflow_created["id"], "input": goal,
+                })
+
+        # 5. Optional Colab worker snippet if user asked for scaling or only has 1 GPU
+        worker_invite = self.mint_worker_cell({"kind": "colab"}) if (body.get("include_worker_cell") or fleet["total_gpus"] <= 1) else None
+
+        summary = plan_summary or (
+            f"Applied fleet preset '{preset_applied['applied']}'." if preset_applied
+            else f"Spun up {len(spun_agents)} agent config(s)."
+        )
+        self.memory.record_episode("spinup", f"{goal}: agents={[a['name'] for a in spun_agents]}")
+        return {
+            "ok": True,
+            "summary": summary,
+            "fleet": fleet,
+            "recommended_preset": recommended,
+            "preset_applied": preset_applied,
+            "preset_error": preset_err,
+            "agents": spun_agents,
+            "favorites_saved": favorites_saved,
+            "workflow": workflow_created,
+            "workflow_run": workflow_run,
+            "worker_invite": worker_invite,
+        }
+
+    async def _maybe_direct_action(self, raw: str) -> dict | None:
+        """Detect direct orchestration commands in Ira chat and execute them immediately."""
+        low = raw.lower()
+
+        # 1. Worker join cell request (e.g. "give me a colab worker cell", "add a 2nd colab t4")
+        if any(k in low for k in ("colab worker", "worker cell", "add a colab", "add colab", "second colab", "2nd colab",
+                                  "3rd colab", "4th colab", "pool another colab", "join snippet", "join cell")):
+            kind = "kaggle" if "kaggle" in low and "colab" not in low else "colab"
+            inv = self.mint_worker_cell({"kind": kind})
+            reply = (
+                f"[excited] Easy! Here's your scoped 3-line **{kind.title()} worker cell** for **{inv['next_label']}** "
+                f"(auto-assigned role `{inv['next_role']}` with zero secret popups):\n\n"
+                f"```python\n{inv['one_liner'].strip()}\n```\n\n"
+                f"Paste that into a GPU runtime on Account #{inv['box_number']} and hit Run — it will auto-join this Sabha and unlock fleet presets in Nirmana!"
+            )
+            return {"kind": "worker_cell", "invite": inv, "reply": reply}
+
+        # 2. Fleet compute status / recommendations ("how many gpus do i have", "check compute")
+        if any(k in low for k in ("how many gpu", "what gpu", "check my gpu", "check compute", "fleet status", "my compute", "vram")):
+            snap = await self.orchestrate_snapshot()
+            fl = snap["fleet"]
+            plist = "\n".join(f"- **{p['title']}** (`{p['id']}`): {p['why']}" for p in (fl.get("presets") or [])[:4])
+            reply = (
+                f"[focused] {fl['headline']}. {fl['scaling_tip']}\n\n"
+                f"**Ready default options:**\n{plist or '- No presets yet'}\n\n"
+                f"Live crew: {', '.join(a['name'] for a in snap['crew']) or 'none yet'}. Want me to switch to one of these presets or spin up a custom squad?"
+            )
+            return {"kind": "compute_status", "fleet": fl, "reply": reply}
+
+        # 3. Switch fleet preset / apply model stack
+        if any(k in low for k in ("switch to ", "apply preset", "apply fleet", "switch fleet", "use dual 9b", "use dual 14b",
+                                  "use triple 9b", "use quad 9b", "use research duo", "use swarm")):
+            remote = await self.hub.nirmana._remote_boxes()
+            fl = self.hub.nirmana.fleet_summary(remote)
+            pick = _match_preset_for_goal(raw, fl.get("presets") or [])
+            if pick:
+                res = await self.hub.nirmana.apply_fleet_preset({"preset_id": pick["id"]})
+                reply = (
+                    f"[excited] Done! I applied **{res['applied']}** across {res['boxes_updated']} box(es).\n\n"
+                    f"{res['note']}"
+                )
+                return {"kind": "fleet_apply", "preset": pick, "result": res, "reply": reply}
+
+        # 4. Autonomous Agent Config & Squad Spin-Up!
+        if any(k in low for k in ("spin up", "spin-up", "create agent", "create an agent", "create 2 agent", "create 3 agent",
+                                  "recruit ", "agent config", "build a squad", "assemble a squad", "set up agents")):
+            want_apply = any(k in low for k in ("and switch", "with dual", "with 14b", "optimize models", "and load"))
+            want_run = any(k in low for k in ("and run", "and test", "run it now", "test them"))
+            res = await self.spin_up_setup({
+                "goal": raw,
+                "apply_recommended_preset": want_apply,
+                "save_favorites": True,
+                "create_workflow": True,
+                "run_workflow": want_run,
+            })
+            ag_lines = "\n".join(
+                f"- **{a['name']}** — *{a['role']}* (`{a['model_role']}` → {a['model_name']}, {a['status']})"
+                for a in res["agents"]
+            )
+            wf_line = f"\n\nWired into MakeYourWorkFlow play **{res['workflow']['name']}** in **Nirmana**." if res.get("workflow") else ""
+            run_line = f" Live run `{res['workflow_run']['id']}` started!" if res.get("workflow_run") else ""
+            pre_line = f"\nSwitched fleet preset to **{res['preset_applied']['applied']}**." if res.get("preset_applied") else (
+                f"\nRecommended fleet option for your {res['fleet']['gpu_desc']}: **{res['recommended_preset']['title']}**."
+                if res.get("recommended_preset") else ""
+            )
+            reply = f"[excited] {res['summary']}\n\n{ag_lines}{wf_line}{run_line}{pre_line}"
+            return {"kind": "agent_config", "spinup": res, "reply": reply}
+
+        return None
 
     # ------------------------------------------------------------ task management
 
@@ -1023,6 +1533,10 @@ class IraManager:
                 await self._exec_workflow(t, step)
             elif kind == "personal":
                 await self._exec_personal(t, step)
+            elif kind == "agent_config":
+                await self._exec_agent_config(t, step)
+            elif kind == "compute":
+                await self._exec_compute(t, step)
             else:
                 await self._exec_errand(t, step)
 
@@ -1227,6 +1741,55 @@ class IraManager:
             t["result"] = txt
         else:
             t["result"] = "Personal action queued — connect Email, Calendar, Telegram, or Twilio in **Ira > Channels** to execute outward actions with approval."
+
+    async def _exec_agent_config(self, t: dict, step) -> None:
+        step("Designing & spinning up custom agent configs across your pooled GPUs…")
+        res = await self.spin_up_setup({
+            "goal": t["prompt"],
+            "save_favorites": True,
+            "create_workflow": True,
+            "run_workflow": "and run" in t["prompt"].lower() or "test" in t["prompt"].lower(),
+        })
+        lines = [f"### {res['summary']}\n"]
+        for a in res["agents"]:
+            lines.append(f"- **{a['name']}** — *{a['role']}* (`{a['model_role']}` · {a['model_name']}, {a['status']})")
+        if res.get("workflow"):
+            lines.append(f"\nWired play: **{res['workflow']['name']}** in **Nirmana > MakeYourWorkFlow**.")
+            t["ref_id"] = res["workflow"]["id"]
+            t["ref_tab"] = "nirmana"
+        else:
+            t["ref_tab"] = "watch"
+        if res.get("workflow_run"):
+            lines.append(f"Live test run `{res['workflow_run']['id']}` launched!")
+        t["result"] = "\n".join(lines)
+
+    async def _exec_compute(self, t: dict, step) -> None:
+        low = t["prompt"].lower()
+        step("Inspecting pooled GPU fleet & Nirmana options…")
+        if any(k in low for k in ("worker", "add colab", "add a colab", "2nd colab", "3rd colab", "4th colab", "join")):
+            kind = "kaggle" if "kaggle" in low and "colab" not in low else "colab"
+            inv = self.mint_worker_cell({"kind": kind})
+            t["ref_tab"] = "nirmana"
+            t["result"] = (
+                f"### Ready to attach **{inv['next_label']}** (role `{inv['next_role']}`)\n\n"
+                f"```python\n{inv['one_liner'].strip()}\n```\n\n"
+                f"Paste into a {kind.title()} GPU notebook and run — zero secret popups, scoped join token."
+            )
+            return
+        remote = await self.hub.nirmana._remote_boxes()
+        fl = self.hub.nirmana.fleet_summary(remote)
+        presets = fl.get("presets") or []
+        if any(k in low for k in ("switch", "apply", "use ", "load ")) and presets:
+            pick = _match_preset_for_goal(t.get("target") or t["prompt"], presets)
+            if pick:
+                step(f"Applying fleet preset '{pick['title']}' across {pick['boxes_used']} box(es)…")
+                applied = await self.hub.nirmana.apply_fleet_preset({"preset_id": pick["id"]})
+                t["ref_tab"] = "nirmana"
+                t["result"] = f"Applied **{applied['applied']}** across {applied['boxes_updated']} box(es).\n\n{applied['note']}"
+                return
+        t["ref_tab"] = "nirmana"
+        plist = "\n".join(f"- **{p['title']}** (`{p['badge']}`): {p['why']}" for p in presets[:4])
+        t["result"] = f"### {fl['headline']}\n\n{fl['scaling_tip']}\n\n**Default options:**\n{plist or '- Connect a GPU box first'}"
 
     # ------------------------------------------------------------ zero-cost phone ring & channels
 
@@ -1476,6 +2039,20 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         body = await body_of(request)
         return web.json_response(await ira(request).test_connector(str(body.get("channel") or "")))
 
+    async def get_orchestrate(request):
+        return web.json_response(await ira(request).orchestrate_snapshot())
+
+    async def post_spinup(request):
+        b = await body_of(request)
+        return web.json_response(await ira(request).spin_up_setup(b), status=201)
+
+    async def post_worker_cell(request):
+        b = await body_of(request)
+        return web.json_response(ira(request).mint_worker_cell(b))
+
+    router.add_get("/api/ira/orchestrate", get_orchestrate)
+    router.add_post("/api/ira/spinup", post_spinup)
+    router.add_post("/api/ira/worker-cell", post_worker_cell)
     router.add_get("/api/ira/brief", get_brief)
     router.add_get("/api/ira/agenda", read_feed)
     router.add_get("/api/ira/inbox", read_feed)
