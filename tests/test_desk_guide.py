@@ -106,6 +106,12 @@ def test_formula_errors_from_cached_results(tmp_path):
     assert found['total'] == 1
     item = guide.inspect(desk, job, found['items'][0]['id'])
     assert item['location'] == 'Calc!B2' and '#DIV/0!' in item['title'] and '=1/0' in item['title']
+    # the import reads the error as a blank: counts still agree, and the check says why
+    rows[0]['audits'][0]['missing'] = {'Ratio': 1}
+    (tmp_path / 'review.json').write_text(json.dumps(rows))
+    guide.build(desk, job, {})
+    check = guide.inspect(desk, job, guide.listing(guide.path(desk, job), {'kind': 'Sheet check'})['items'][0]['id'])
+    assert check['proof'] == 'Counts matched' and 'error cell as a blank' in check['detail']
 
 
 def test_csv_cells_are_located_like_excel(tmp_path):

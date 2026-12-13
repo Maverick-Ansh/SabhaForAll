@@ -99,7 +99,7 @@ def scan(title, first, cols, lines, audit, add):
     lines yields (row number, cells); a cell is (value, Excel type, cached error or None): openpyxl's for
     a workbook, plain text for a CSV. Addresses are the ones the owner sees in Excel."""
     from openpyxl.utils import get_column_letter as letter
-    missing, seen = Counter(), {}
+    missing, errors, seen = Counter(), Counter(), {}
     repeats = total = formulas = 0
     for num, cells in lines:
         if all(c[0] is None for c in cells):
@@ -126,18 +126,25 @@ def scan(title, first, cols, lines, audit, add):
                 add("Missing value", address, f"Missing {field}", detail, "Blank in original", 2,
                     sheet=title, row=num, col=col, record=record)
             elif cells[i][1] == "e":
+                errors[field] += 1
                 add("Cell error", address, f"{field} contains {value}", detail,
                     "Excel error", 0, sheet=title, row=num, col=col, record=record)
             elif cells[i][1] == "f":
                 formulas += 1
                 if cells[i][2] is not None:
+                    errors[field] += 1
                     add("Cell error", address, f"{field} shows {cells[i][2]} ({value})", detail,
                         "Excel error", 0, sheet=title, row=num, col=col, record=record)
-    same = total == audit["rows"] and repeats == audit["duplicates"] and dict(missing) == audit["missing"]
-    detail = (f"Original · {total:,} rows, {repeats:,} repeats, {sum(missing.values()):,} blanks. "
+    # The import reads an error cell (#DIV/0!, #N/A...) as a blank, so its blanks may include them.
+    as_blank = dict(missing + errors) == audit["missing"] and errors
+    same = (total == audit["rows"] and repeats == audit["duplicates"]
+            and (dict(missing) == audit["missing"] or bool(as_blank)))
+    detail = (f"Original · {total:,} rows, {repeats:,} repeats, {sum(missing.values()):,} blanks"
+              + (f", {sum(errors.values()):,} error cells" if errors else "") + ". "
               f"Imported · {audit['rows']:,} rows, {audit['duplicates']:,} repeats, "
               f"{sum(audit['missing'].values()):,} blanks. Header row {first + 1}. "
-              f"{formulas:,} formulas read as text, never recalculated.")
+              f"{formulas:,} formulas read as text, never recalculated."
+              + (" The import counts each error cell as a blank." if as_blank else ""))
     add("Sheet check", title, "Counts agree" if same else "Counts differ", detail,
         "Counts matched" if same else "Mismatch", 4 if same else 0, sheet=title)
 

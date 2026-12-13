@@ -23,16 +23,18 @@ const numbered = (name, n) => {
   return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
 };
 
-async function uploadFile(file, onProgress) {
-  let off = 0, last = null, name = file.name;
+// taken: names already on the drive (case-insensitive), so a known clash is renamed before any request.
+async function uploadFile(file, onProgress, taken = new Set()) {
+  let off = 0, last = null, name = file.name, n = 2;
+  while (taken.has(name.toLowerCase()) && n < 50) name = numbered(file.name, n++);
   const upload = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
   if (!file.size) throw new Error('This file is empty');
-  for (let n = 2; off < file.size; ) {
+  while (off < file.size) {
     const blob = file.slice(off, off + CHUNK);
     const res = await fetch(`/api/drive/upload?name=${enc(name)}&upload=${upload}&offset=${off}&total=${file.size}`, {
       method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/octet-stream' } });
     const data = await res.json().catch(() => ({}));
-    // A file of that name is already here: keep both, as "name (2).ext", rather than make the owner rename it.
+    // A file of that name arrived meanwhile: keep both, as "name (2).ext", rather than make the owner rename it.
     if (res.status === 409 && off === 0 && /already exists/.test(data.error || '') && n < 50) {
       name = numbered(file.name, n++);
       continue;
@@ -101,13 +103,15 @@ export function createDesk() {
     for (const item of queue) uploads.set(item.i, item);
     let done = 0, failed = 0;
     const renamed = [];
+    const taken = new Set((data?.drive.files || []).map(f => f.name.toLowerCase()));
     const update = () => setText(batch, `${done} of ${files.length} uploaded · ${failed} failed · ${queue.length} queued`);
     update();
     async function send() {
       while (queue.length) {
         const item = queue.shift();
         try {
-          const res = await uploadFile(item.file, p => { item.pct = p; scheduleDrive(); });
+          const res = await uploadFile(item.file, p => { item.pct = p; scheduleDrive(); }, taken);
+          if (res?.name) taken.add(res.name.toLowerCase());
           if (res?.renamed) renamed.push(res.renamed);
           uploads.delete(item.i);
           done++;
