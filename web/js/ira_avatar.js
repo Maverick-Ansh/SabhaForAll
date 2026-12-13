@@ -1,29 +1,51 @@
-// Ira Companion Cast — Production-Grade Hardware-Clock Canvas Lip-Sync & Emotion Engine
-// - Zero-ghosting 2-layer Canvas 2D compositor (independent Upper-Face Emotion + Opaque Feathered Mouth Viseme)
-// - Exact millisecond WordBoundary viseme schedule (closed, fv, mid, ee, oo, aa) locked to AudioContext.currentTime
-// - Pre-computed 60fps decoded PCM RMS silence gate (0ms latency, works identically across desktop & mobile)
-// - Instant 0ms voice-change / avatar-switch interruption via AudioBufferSourceNode stop
-
 export const AVATAR_LIST = [
-  { id: 'ira', name: 'Ira', role: 'Chief of Staff', voice: 'en-US-AvaMultilingualNeural',
-    intro: '[warm] Hey! I am Ira. [excited] Ready to organize your day, run your agents, and crush your goals!' },
-  { id: 'aria', name: 'Aria', role: 'Warm Confidante', voice: 'en-US-EmmaMultilingualNeural',
-    intro: '[warm] Hey there, I am Aria! [think] Tell me what is on your mind, [excited] and let us turn it into a plan!' },
-  { id: 'diya', name: 'Diya', role: 'Desi Executive', voice: 'en-IN-NeerjaExpressiveNeural',
-    intro: '[warm] Namaste! I am Diya. [excited] Drop your whole list of tasks and watch how fast we get it done!' },
-  { id: 'chloe', name: 'Chloe', role: 'Sharp Strategist', voice: 'en-GB-SoniaNeural',
-    intro: '[focused] Hello, Chloe here. [think] Give me a repo, a paper, or a big goal, [warm] and I will map it out cleanly.' },
-  { id: 'sora', name: 'Sora', role: 'Tech Wingwoman', voice: 'en-US-AriaNeural',
-    intro: '[excited] Yo! Sora reporting in! [focused] Let us tear through some code, scout the web, and ship fast!' },
+  {
+    id: 'ira',
+    name: 'Ira',
+    role: 'Chief of Staff',
+    voice: 'en-US-AvaMultilingualNeural',
+    intro: '[warm] Hey! I am Ira. [excited] Ready to organize your day, run your agents, and crush your goals!',
+  },
+  {
+    id: 'aria',
+    name: 'Aria',
+    role: 'Warm Confidante',
+    voice: 'en-US-EmmaMultilingualNeural',
+    intro:
+      '[warm] Hey there, I am Aria! [think] Tell me what is on your mind, [excited] and let us turn it into a plan!',
+  },
+  {
+    id: 'diya',
+    name: 'Diya',
+    role: 'Desi Executive',
+    voice: 'en-IN-NeerjaExpressiveNeural',
+    intro: '[warm] Namaste! I am Diya. [excited] Drop your whole list of tasks and watch how fast we get it done!',
+  },
+  {
+    id: 'chloe',
+    name: 'Chloe',
+    role: 'Sharp Strategist',
+    voice: 'en-GB-SoniaNeural',
+    intro:
+      '[focused] Hello, Chloe here. [think] Give me a repo, a paper, or a big goal, [warm] and I will map it out cleanly.',
+  },
+  {
+    id: 'sora',
+    name: 'Sora',
+    role: 'Tech Wingwoman',
+    voice: 'en-US-AriaNeural',
+    intro:
+      '[excited] Yo! Sora reporting in! [focused] Let us tear through some code, scout the web, and ship fast!',
+  },
 ];
 
 // Default mouth-patch coordinates (in 512x512 canvas space; also synced with visemes.json)
 const DEFAULT_PATCHES = {
-  ira:   { x: 199, y: 126, w: 112, h: 84 },
-  aria:  { x: 202, y: 187, w: 112, h: 84 },
-  diya:  { x: 201, y: 196, w: 112, h: 84 },
+  ira: { x: 199, y: 126, w: 112, h: 84 },
+  aria: { x: 202, y: 187, w: 112, h: 84 },
+  diya: { x: 201, y: 196, w: 112, h: 84 },
   chloe: { x: 195, y: 136, w: 112, h: 84 },
-  sora:  { x: 201, y: 151, w: 112, h: 84 },
+  sora: { x: 201, y: 151, w: 112, h: 84 },
 };
 
 const VALID_AV = new Set(AVATAR_LIST.map((a) => a.id));
@@ -39,7 +61,9 @@ function loadImg(src) {
   const img = new Image();
   img.decoding = 'async';
   entry = { img, ready: false };
-  img.onload = () => { entry.ready = true; };
+  img.onload = () => {
+    entry.ready = true;
+  };
   img.src = src;
   imgCache.set(src, entry);
   return entry;
@@ -51,15 +75,34 @@ export function avatarAsset(avatarId, frame) {
 }
 
 export function stripEmotionTags(text) {
-  return String(text || '').replace(TAG_RE, '').replace(/\s{2,}/g, ' ').trim();
+  return String(text || '')
+    .replace(TAG_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export function detectEmotion(sentence) {
   const s = String(sentence || '').toLowerCase();
-  if (/[!]|awesome|great|yay|let'?s go|amazing|love|excited|perfect|done|ship|ready|nice|sweet|crush|chillin|fantastic|boom|yo!/.test(s)) return 'excited';
-  if (/[?]|hmm|wonder|maybe|let me|check|compare|option|scout|find|search|what if|curious|peek/.test(s)) return 'think';
-  if (/analyz|code|repo|bug|error|deadline|urgent|important|warning|schedule|remind|budget|strategy|focus|plan|task|priority|map|debug|log/.test(s)) return 'focused';
-  if (/hey|hello|hi |namaste|welcome|glad|remember|got it|sure|happy|here for you|good morning|good evening|care|dinner|home|friend|understood|noted/.test(s)) return 'warm';
+  if (
+    /[!]|awesome|great|yay|let'?s go|amazing|love|excited|perfect|done|ship|ready|nice|sweet|crush|chillin|fantastic|boom|yo!/.test(
+      s,
+    )
+  )
+    return 'excited';
+  if (/[?]|hmm|wonder|maybe|let me|check|compare|option|scout|find|search|what if|curious|peek/.test(s))
+    return 'think';
+  if (
+    /analyz|code|repo|bug|error|deadline|urgent|important|warning|schedule|remind|budget|strategy|focus|plan|task|priority|map|debug|log/.test(
+      s,
+    )
+  )
+    return 'focused';
+  if (
+    /hey|hello|hi |namaste|welcome|glad|remember|got it|sure|happy|here for you|good morning|good evening|care|dinner|home|friend|understood|noted/.test(
+      s,
+    )
+  )
+    return 'warm';
   return 'idle';
 }
 
@@ -67,7 +110,9 @@ export function savedAvatarId() {
   try {
     const v = localStorage.getItem('sabha.ira.avatar') || 'ira';
     return VALID_AV.has(v) ? v : 'ira';
-  } catch { return 'ira'; }
+  } catch {
+    return 'ira';
+  }
 }
 
 // Compute 60fps RMS amplitude envelope directly from decoded AudioBuffer PCM samples (0ms latency!)
@@ -133,529 +178,549 @@ export function iraAvatar(size = 24, state = 'idle', avatarId = null) {
   return wrap;
 }
 
-const QUIPS = [
-  { text: 'Hey! Ready whenever you are — drop a voice brain-dump!', emo: 'warm' },
-  { text: 'Need a repo analyzed, a paper read, or dinner spots?', emo: 'think' },
-  { text: 'Let’s crush your list today — hit Speak anytime!', emo: 'excited' },
-  { text: 'Say "remember that…" and I’ll lock it into memory.', emo: 'focused' },
-  { text: 'Tap ✨ Dream anytime so I refine what I know about you.', emo: 'warm' },
-];
+// Coordinates measured from the blink/idle differences in each pack.
+const eyes = {
+  ira: [224, 286, 118],
+  aria: [225, 276, 178],
+  diya: [222, 293, 179],
+  chloe: [219, 278, 122],
+  sora: [225, 281, 141],
+};
+// Signature futuristic rim-light tint per companion (normalized RGB for GPU shader)
+const RIMS = {
+  ira: [0.66, 0.48, 0.98],
+  aria: [0.24, 0.84, 0.94],
+  diya: [0.98, 0.72, 0.26],
+  chloe: [0.42, 0.64, 0.99],
+  sora: [0.92, 0.45, 0.98],
+};
+const clamp = (x) => Math.max(0, Math.min(1, x));
+const ease = (x) => clamp(x) ** 2 * (3 - 2 * clamp(x));
+function surface(w = 512, h = 512) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
 
-// Production-Grade Floating Pixar-3D Stage with Canvas Viseme Compositor & Hardware Audio Clock
-export function createIraStage({ avatarId, onPoke, onCaption, onEmotion, getContextQuip } = {}) {
-  let curAvatar = VALID_AV.has(avatarId) ? avatarId : savedAvatarId();
-  let state = 'idle'; // idle | listening | thinking | speaking | dreaming
-  let activeEmotion = 'idle';
-  let alive = true;
-  let raf = 0;
-  let t0 = performance.now();
-
-  // Preload face & viseme image packs for active avatar
-  let faceImgs = {};
-  let visImgs = {};
-  let patchRect = DEFAULT_PATCHES[curAvatar] || DEFAULT_PATCHES.ira;
-
-  function loadPack(id) {
-    faceImgs = {};
-    visImgs = {};
-    for (const k of EMO_KEYS) faceImgs[k] = loadImg(avatarAsset(id, k));
-    for (const k of VIS_KEYS) visImgs[k] = loadImg(avatarAsset(id, `m_${k}`));
-    patchRect = DEFAULT_PATCHES[id] || DEFAULT_PATCHES.ira;
+// Inverse-map the composite in one GPU pass. All zones share the same continuous UV field.
+function rig(source, host) {
+  const canvas = surface();
+  const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false });
+  function fallback() {
+    const flat = surface(),
+      ctx = flat.getContext('2d');
+    host.replaceChildren(flat);
+    return ({ mouth: [, y], pose: [x, pitch, tilt, breath], motion: [jaw, nod, lean] }) => {
+      ctx.clearRect(0, 0, 512, 512);
+      // Continuous strip boundaries keep the neck joined even without WebGL.
+      let top = 0;
+      for (let row = 0; row < 512; row += 4) {
+        const head = 1 - ease((row - y - 26) / 103);
+        const chin = Math.exp(-(((row - y - 24) / 28) ** 2));
+        const dx = head * (x * 6 + tilt * (row - y - 60)) - (1 - head) * x * 2;
+        const bottom = Math.round(row + 4 + head * (pitch * 4 + nod) + jaw * chin * 3 - breath * (1 - head) * 3);
+        const spread = head * lean * 6;
+        ctx.drawImage(source, 0, row, 512, 4, dx - spread, top, 512 + 2 * spread, bottom - top);
+        top = bottom;
+      }
+    };
   }
-  loadPack(curAvatar);
+  if (!gl) return fallback();
+  const program = gl.createProgram();
+  function compile(kind, code) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, '#version 300 es\n' + code);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  }
+  compile(gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}');
+  compile(
+    gl.FRAGMENT_SHADER,
+    `
+    precision highp float;
+    uniform sampler2D image;
+    uniform vec4 pose, motion;
+    uniform vec2 mouth;
+    uniform vec3 eye, rim;
+    out vec4 color;
+    float bell(vec2 q){ return exp(-dot(q,q)); }
+    void main() {
+      vec2 p=vec2(gl_FragCoord.x,512.-gl_FragCoord.y);
+      vec2 d=p-mouth;
+      float head=1.-smoothstep(26.,129.,d.y);
+      vec2 pivot=d-vec2(0.,65.);
+      vec2 shift=pose.xy*vec2(6.,4.) + vec2(0.,motion.y);
+      shift+=pose.z*vec2(-pivot.y,pivot.x) + pivot*motion.z*.027;
+      shift.x+=pose.x*bell(d/vec2(78.,120.))*3.;
+      p-=mix(vec2(-pose.x*2.,-pose.w*3.),shift,head);
+      d=p-mouth;
+      float chin=bell((d-vec2(0.,26.))/vec2(52.,27.));
+      float cheek=bell((vec2(abs(d.x),d.y)-vec2(39.,-10.))/vec2(19.,22.));
+      p.y-=motion.x*(chin*3.8-cheek*1.7);
+      vec2 gaze=vec2(min(abs(p.x-eye.x),abs(p.x-eye.y)),p.y-eye.z);
+      p-=pose.xy*bell(gaze/vec2(12.,9.))*1.55;
+      vec2 uv=p/512.;
+      color=texture(image,uv);
+      float edgeL=max(0.,color.a-texture(image,uv+vec2(pose.x>0.?-.005:.005,0.)).a);
+      float edgeR=max(0.,color.a-texture(image,uv+vec2(pose.x>0.?.004:-.004,-.002)).a);
+      color.rgb+=edgeL*rim*(.26+motion.w*.95+abs(pose.x)*.32);
+      color.rgb+=edgeR*mix(rim,vec3(.52,.94,1.),.45)*(.14+motion.w*.45);
+    }`,
+  );
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return fallback();
+  gl.useProgram(program);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  const loc = (k) => gl.getUniformLocation(program, k);
+  const [pose, motion, mouth, eye, rim] = ['pose', 'motion', 'mouth', 'eye', 'rim'].map(loc);
+  host.replaceChildren(canvas);
+  let backup;
+  canvas.onwebglcontextlost = () => {
+    backup = fallback();
+  };
+  return (params) => {
+    if (backup) return backup(params);
+    gl.uniform4fv(pose, params.pose);
+    gl.uniform4fv(motion, params.motion);
+    gl.uniform2fv(mouth, params.mouth);
+    gl.uniform3fv(eye, params.eye);
+    gl.uniform3fv(rim, params.rim || RIMS.ira);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+}
 
-  // Sync patch manifest from server if available
-  fetch('assets/ira/visemes.json').then((r) => r.ok ? r.json() : null).then((m) => {
-    if (m && m[curAvatar]) {
-      Object.assign(DEFAULT_PATCHES, m);
-      patchRect = DEFAULT_PATCHES[curAvatar];
+function clauses(text) {
+  const parts = [];
+  let words = [];
+  for (const word of text.trim().split(/\s+/)) {
+    words.push(word);
+    if (words.length >= (parts.length ? 32 : 18) || (words.length >= 8 && /[.!?,;:…]$/.test(word))) {
+      if (stripEmotionTags(word)) {
+        parts.push(words.join(' '));
+        words = [];
+      }
     }
-  }).catch(() => {});
-
-  // Smooth emotion weights & zero-ghosting viseme switcher
-  const emoWeights = { warm: 0, focused: 0, think: 0, excited: 0, blink: 0 };
-  let curViseme = 'closed';
-  let prevViseme = 'closed';
-  let visemeBlend = 1.0;
-  let lastVisChangeMs = 0;
-
-  // Life timers
-  let nextBlinkAt = performance.now() + 2400 + Math.random() * 2500;
-  let blinkUntil = 0;
-  let doubleBlinkQueued = false;
-  let nextGlanceAt = performance.now() + 10000 + Math.random() * 8000;
-  let glanceUntil = 0;
-  let glanceEmo = 'think';
-  let nextSpontaneousAt = performance.now() + 22000 + Math.random() * 14000;
-  let quipIdx = 0;
-
-  // Hardware Web Audio playback state
-  let audioCtx = null;
-  let activeSource = null;
-  let activeFallbackAudio = null;
-  let playbackStartedAt = 0; // AudioContext seconds (or performance.now()/1000 for fallback)
-  let playbackIsWebAudio = false;
-  let rmsData = null; // { env: Float32Array, fps: 60 }
-  let visemeTrack = []; // [{ t, d, v, open }]
-  let emotionTrack = []; // [{ t, d, emo }]
-  let browserSpeakStartMs = 0;
-  let browserVisIdx = 0;
-  let lipBurstUntil = 0;
-
-  // 3D pointer parallax
-  let targetRx = 0, targetRy = 0, curRx = 0, curRy = 0;
-
-  const root = document.createElement('div');
-  root.className = 'ira-stage ira-st-idle';
-
-  const aura = document.createElement('div');
-  aura.className = 'ira-aura';
-
-  const frame = document.createElement('div');
-  frame.className = 'ira-stage-frame';
-  frame.title = 'Tap to say hi!';
-
-  const puppet = document.createElement('div');
-  puppet.className = 'ira-puppet';
-
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  canvas.className = 'ira-canvas';
-  const ctx = canvas.getContext('2d', { alpha: true });
-  puppet.appendChild(canvas);
-
-  const stars = document.createElement('div');
-  stars.className = 'ira-stars';
-  stars.innerHTML = '<i>✦</i><i>✧</i><i>✦</i>';
-
-  const eq = document.createElement('div');
-  eq.className = 'ira-eq';
-  const eqBars = [];
-  for (let i = 0; i < 5; i++) {
-    const b = document.createElement('i');
-    eq.appendChild(b);
-    eqBars.push(b);
   }
+  if (stripEmotionTags(words.join(' '))) parts.push(words.join(' '));
+  return parts;
+}
 
-  frame.append(aura, puppet, stars, eq);
-  root.appendChild(frame);
-
-  function setAvatar(nextId) {
-    const id = VALID_AV.has(nextId) ? nextId : 'ira';
-    if (id === curAvatar) return;
-    curAvatar = id;
-    try { localStorage.setItem('sabha.ira.avatar', id); } catch { /* ignore */ }
-    loadPack(id);
-    frame.classList.remove('poked');
-    void frame.offsetWidth;
-    frame.classList.add('poked');
+export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) {
+  let id = VALID_AV.has(avatarId) ? avatarId : savedAvatarId();
+  let state = 'idle',
+    emotion = 'idle',
+    mic = 0,
+    raf,
+    enabled = true;
+  const root = document.createElement('div');
+  root.className = 'ira-stage';
+  root.dataset.avatar = id;
+  root.dataset.state = state;
+  // Futuristic holographic celestial astrolabe ring behind every companion
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const holo = document.createElementNS(svgNS, 'svg');
+  holo.setAttribute('class', 'ira-holo');
+  holo.setAttribute('viewBox', '0 0 320 320');
+  holo.setAttribute('aria-hidden', 'true');
+  const svgEl = (tag, attrs) => {
+    const el = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  };
+  const outerRing = svgEl('g', { class: 'ira-holo-outer' });
+  outerRing.append(
+    svgEl('circle', { cx: 160, cy: 160, r: 148, fill: 'none', stroke: 'currentColor', 'stroke-width': 0.9, 'stroke-dasharray': '46 12 4 10 18 14', opacity: 0.42 }),
+    svgEl('circle', { cx: 160, cy: 160, r: 136, fill: 'none', stroke: 'currentColor', 'stroke-width': 0.6, 'stroke-dasharray': '2 9', opacity: 0.34 }),
+    svgEl('path', { d: 'M160 8L163 15 160 22 157 15Z', fill: 'currentColor', opacity: 0.8 }),
+    svgEl('path', { d: 'M160 298L163 305 160 312 157 305Z', fill: 'currentColor', opacity: 0.55 }),
+    svgEl('circle', { cx: 308, cy: 160, r: 2.4, fill: 'currentColor', opacity: 0.72 }),
+    svgEl('circle', { cx: 12, cy: 160, r: 2.1, fill: 'currentColor', opacity: 0.52 }),
+  );
+  const innerRing = svgEl('g', { class: 'ira-holo-inner' });
+  innerRing.append(
+    svgEl('circle', { cx: 160, cy: 160, r: 120, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.1, 'stroke-dasharray': '64 26 8 18', opacity: 0.35 }),
+    svgEl('path', { d: 'M56 106A118 118 0 0 1 264 106', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3, opacity: 0.45 }),
+    svgEl('circle', { cx: 244, cy: 76, r: 2.2, fill: 'currentColor', opacity: 0.85 }),
+    svgEl('circle', { cx: 76, cy: 244, r: 1.8, fill: 'currentColor', opacity: 0.6 }),
+  );
+  holo.append(outerRing, innerRing);
+  const frame = document.createElement('button');
+  frame.className = 'ira-stage-frame';
+  frame.type = 'button';
+  frame.title = 'Preview companion voice';
+  frame.onclick = () => {
+    const line = onPoke?.();
+    if (typeof line === 'string') sayCaption(line);
+  };
+  root.append(holo, frame);
+  const composite = surface(),
+    ctx = composite.getContext('2d'),
+    render = rig(composite, frame);
+  const patch = surface(112, 84),
+    lips = patch.getContext('2d');
+  const mask = surface(112, 84),
+    alpha = mask.getContext('2d');
+  alpha.scale(56, 42);
+  const fade = alpha.createRadialGradient(1, 1, 0, 1, 1, 1);
+  fade.addColorStop(0, 'white');
+  fade.addColorStop(0.63, 'white');
+  fade.addColorStop(0.84, 'rgba(255,255,255,.48)');
+  fade.addColorStop(1, 'transparent');
+  alpha.fillStyle = fade;
+  alpha.fillRect(0, 0, 2, 2);
+  const images = {};
+  function load() {
+    for (const k of [...EMO_KEYS, ...VIS_KEYS.map((v) => 'm_' + v)]) images[k] = loadImg(avatarAsset(id, k));
+  }
+  load();
+  function setAvatar(next) {
+    if (id === next || !VALID_AV.has(next)) return;
+    stopAudio();
+    id = next;
+    root.dataset.avatar = id;
+    load();
+    try {
+      localStorage.setItem('sabha.ira.avatar', id);
+    } catch {}
     dispatchEvent(new CustomEvent('sabha-ira-avatar', { detail: { id } }));
   }
 
-  function setEmotion(emo) {
-    if (emo === activeEmotion) return;
-    activeEmotion = emo;
-    if (onEmotion) onEmotion(emo);
-  }
-
-  function setTargetViseme(nextV, nowMs) {
-    const v = VIS_KEYS.includes(nextV) ? nextV : 'closed';
-    if (v === curViseme) return;
-    prevViseme = curViseme;
-    curViseme = v;
-    lastVisChangeMs = nowMs;
-    visemeBlend = 0.0;
-  }
-
-  function sayCaption(text, emo = 'warm', ms = 5000, withLips = true) {
-    const clean = stripEmotionTags(text);
-    if (!clean) return;
-    if (onCaption) onCaption(clean, ms);
-    setEmotion(emo || detectEmotion(clean));
-    if (withLips && state === 'idle') {
-      lipBurstUntil = performance.now() + Math.min(2200, Math.max(900, clean.length * 32));
-    }
-  }
-
-  frame.addEventListener('click', () => {
-    frame.classList.remove('poked');
-    void frame.offsetWidth;
-    frame.classList.add('poked');
-    const res = onPoke && onPoke();
-    if (res && typeof res === 'string') {
-      sayCaption(res, detectEmotion(res), 4800, true);
-    }
-  });
-
-  function attachParallax(hostEl) {
-    if (!hostEl || !matchMedia('(pointer: fine)').matches) return () => {};
-    const onMove = (e) => {
-      const r = hostEl.getBoundingClientRect();
-      if (!r.width || !r.height) return;
-      const nx = ((e.clientX - r.left) / r.width - 0.5) * 2;
-      const ny = ((e.clientY - r.top) / r.height - 0.5) * 2;
-      targetRy = Math.max(-1, Math.min(1, nx)) * 8.5;
-      targetRx = -Math.max(-1, Math.min(1, ny)) * 5.0;
-    };
-    const onLeave = () => { targetRx = 0; targetRy = 0; };
-    hostEl.addEventListener('pointermove', onMove, { passive: true });
-    hostEl.addEventListener('pointerleave', onLeave, { passive: true });
-    return () => {
-      hostEl.removeEventListener('pointermove', onMove);
-      hostEl.removeEventListener('pointerleave', onLeave);
-    };
-  }
-
-  function stopAudio() {
-    if (activeSource) {
-      try { activeSource.onended = null; activeSource.stop(); activeSource.disconnect(); } catch { /* ignore */ }
-      activeSource = null;
-    }
-    if (activeFallbackAudio) {
-      try { activeFallbackAudio.onended = null; activeFallbackAudio.pause(); activeFallbackAudio.src = ''; } catch { /* ignore */ }
-      activeFallbackAudio = null;
-    }
-    playbackIsWebAudio = false;
-    rmsData = null;
-    visemeTrack = [];
-    emotionTrack = [];
-    setTargetViseme('closed', performance.now());
-    try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch { /* ignore */ }
-  }
-
-  // Production Hardware-Clock Playback: decodeAudioData -> AudioBufferSourceNode + exact WordBoundary visemes
-  async function playSyncPayload(payload, onDone) {
-    stopAudio();
-    if (!payload || !payload.audio_b64) return false;
-    const rawBuf = base64ToArrayBuffer(payload.audio_b64);
-    visemeTrack = Array.isArray(payload.visemes) ? payload.visemes : [];
-    emotionTrack = Array.isArray(payload.emotions) ? payload.emotions : [];
-
+  let ac,
+    session,
+    browserWord = 'closed',
+    browserUntil = 0,
+    captionUntil = 0,
+    captionMood;
+  function unlock() {
     const AC = window.AudioContext || window.webkitAudioContext;
-    if (AC) {
-      try {
-        if (!audioCtx) audioCtx = new AC();
-        if (audioCtx.state === 'suspended') await audioCtx.resume();
-        const decoded = await audioCtx.decodeAudioData(rawBuf.slice(0));
-        rmsData = buildRmsEnvelope(decoded, 60);
-
-        const src = audioCtx.createBufferSource();
-        src.buffer = decoded;
-        src.connect(audioCtx.destination);
-        activeSource = src;
-        playbackIsWebAudio = true;
-
-        const finish = () => {
-          if (activeSource === src) activeSource = null;
-          playbackIsWebAudio = false;
-          rmsData = null;
-          visemeTrack = [];
-          emotionTrack = [];
-          setTargetViseme('closed', performance.now());
-          setEmotion('idle');
-          if (onDone) onDone();
-        };
-        src.onended = finish;
-        playbackStartedAt = audioCtx.currentTime;
-        src.start(0);
-        return true;
-      } catch {
-        // Fall through to HTML5 Audio + WordBoundary clock
-      }
-    }
-
-    // HTML5 Audio fallback (still locked to exact audio.currentTime * 1000 + WordBoundary visemes!)
+    if (!AC) return;
     try {
-      const blob = new Blob([rawBuf], { type: payload.mime || 'audio/mpeg' });
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      activeFallbackAudio = audio;
-      const finish = () => {
-        URL.revokeObjectURL(url);
-        if (activeFallbackAudio === audio) activeFallbackAudio = null;
-        visemeTrack = [];
-        emotionTrack = [];
-        setTargetViseme('closed', performance.now());
-        setEmotion('idle');
-        if (onDone) onDone();
-      };
-      audio.onended = finish;
-      audio.onerror = finish;
-      await audio.play();
-      return true;
+      ac ||= new AC({ latencyHint: 'interactive' });
+      if (ac.state === 'suspended') ac.resume().catch(() => {});
+      return ac;
     } catch {
-      stopAudio();
-      return false;
+      return null;
     }
   }
-
-  // Fallback browser TTS viseme pulse (only used if server edge-tts is offline)
-  const BROWSER_CYCLE = ['aa', 'mid', 'ee', 'oo', 'fv', 'mid'];
-  function startBrowserSpeech(rawText) {
-    browserSpeakStartMs = performance.now();
-    browserVisIdx = 0;
-    setEmotion(detectEmotion(rawText));
+  for (const event of ['pointerdown', 'keydown']) window.addEventListener(event, unlock, { once: true });
+  function stopAudio() {
+    const old = session;
+    session = null;
+    browserUntil = 0;
+    if (!old) return;
+    old.abort.abort();
+    if (old.utterance) window.speechSynthesis?.cancel();
+    if (old.gain) {
+      const t = ac.currentTime;
+      old.gain.gain.setValueAtTime(1, t);
+      old.gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.02);
+      for (const clip of old.clips) clip.src.stop(t + 0.021);
+      setTimeout(() => old.gain.disconnect(), 40);
+    }
+  }
+  // Three concurrent decoders, one ordered scheduling cursor. No onended round-trip between clips.
+  async function stream(text, fetchClause, rate, done) {
+    stopAudio();
+    const q = (session = { abort: new AbortController(), clips: [], end: 0 });
+    const chunks = clauses(text);
+    let index = 0;
+    const finish = () => {
+      if (session !== q) return;
+      q.gain?.disconnect();
+      session = null;
+      done?.();
+    };
+    try {
+      if (!unlock() || (ac.state !== 'running' && navigator.userActivation?.hasBeenActive === false))
+        throw Error();
+      if (ac.state === 'suspended') await ac.resume();
+      if (session !== q) return;
+      q.gain = ac.createGain();
+      q.analyser = ac.createAnalyser();
+      q.analyser.fftSize = 1024;
+      q.analyser.smoothingTimeConstant = 0.54;
+      q.wave = new Float32Array(1024);
+      q.bins = new Uint8Array(512);
+      q.analyser.connect(q.gain).connect(ac.destination);
+      async function decode(chunk) {
+        try {
+          const payload = await fetchClause(chunk, q.abort.signal);
+          if (session !== q) return null;
+          const buffer = await ac.decodeAudioData(base64ToArrayBuffer(payload.audio_b64));
+          return { payload, buffer, ...buildRmsEnvelope(buffer) };
+        } catch {
+          return null;
+        }
+      }
+      const pending = chunks.slice(0, 3).map(decode);
+      for (; index < chunks.length; index++) {
+        const clip = await pending.shift();
+        if (session !== q) return;
+        if (!clip) throw Error();
+        if (index + 3 < chunks.length) pending.push(decode(chunks[index + 3]));
+        const src = (clip.src = ac.createBufferSource());
+        src.buffer = clip.buffer;
+        src.connect(q.analyser);
+        // Retain short natural pauses, discard encoder padding between requests.
+        const first = clip.env.findIndex((v) => v >= 0.055);
+        let last = clip.env.length - 1;
+        while (last > first && clip.env[last] < 0.055) last--;
+        clip.offset = Math.max(0, (first - 1) / 60);
+        const duration =
+          first < 0 ? src.buffer.duration : Math.min(src.buffer.duration, (last + 5) / 60) - clip.offset;
+        clip.start = Math.max(ac.currentTime, q.end);
+        clip.end = q.end = clip.start + duration;
+        q.clips.push(clip);
+        src.onended = () => {
+          q.clips = q.clips.filter((c) => c !== clip);
+          if (!q.clips.length && q.complete) finish();
+        };
+        src.start(clip.start, clip.offset, duration);
+      }
+      q.complete = true;
+      if (!q.clips.length) finish();
+    } catch {
+      if (session !== q) return;
+      q.abort.abort();
+      const rest = stripEmotionTags(chunks.slice(index).join(' '));
+      const fallback = () => {
+        if (session !== q) return;
+        if (!window.speechSynthesis || !rest) return finish();
+        const u = (q.utterance = new SpeechSynthesisUtterance(rest));
+        u.rate = 1 + parseInt(rate, 10) / 100;
+        u.onstart = () => sayCaption(rest);
+        u.onboundary = (e) => pulseBrowserWord(rest.slice(e.charIndex).split(/\s/)[0]);
+        u.onerror = u.onend = finish;
+        speechSynthesis.speak(u);
+      };
+      if (q.clips.length) q.clips.at(-1).src.onended = fallback;
+      else fallback();
+    }
   }
   function pulseBrowserWord(word) {
-    const w = String(word || '').toLowerCase();
-    let v = BROWSER_CYCLE[browserVisIdx++ % BROWSER_CYCLE.length];
-    if (/^[mbp]/.test(w)) v = 'closed';
-    else if (/[ou]|oo|ow|w/.test(w)) v = 'oo';
-    else if (/[a]|aw|ar/.test(w)) v = 'aa';
-    else if (/[ei]|ee|ea/.test(w)) v = 'ee';
-    else if (/^[fv]|th/.test(w)) v = 'fv';
-    setTargetViseme(v, performance.now());
+    browserUntil = performance.now() + 150;
+    browserWord = /^[bmp]/i.test(word)
+      ? 'closed'
+      : /^[fv]/i.test(word)
+        ? 'fv'
+        : /[ou]/i.test(word)
+          ? 'oo'
+          : /[ei]/i.test(word)
+            ? 'ee'
+            : 'aa';
   }
-  function clearBrowserSpeech() {
-    setTargetViseme('closed', performance.now());
-    setEmotion('idle');
+  function sayCaption(text, emo = detectEmotion(text), ms = 5000) {
+    captionMood = emo;
+    captionUntil = performance.now() + ms;
+    onCaption?.(stripEmotionTags(text), ms);
   }
-
-  function lookupTrack(track, elapsedMs) {
-    if (!track || !track.length) return null;
-    // Fast scan (tracks are small: 20-180 items)
-    for (let i = 0; i < track.length; i++) {
-      const it = track[i];
-      if (elapsedMs >= it.t && elapsedMs < it.t + it.d) return it;
-      if (it.t > elapsedMs) break;
+  const bands = [0, 0, 0];
+  function sample(q, clip) {
+    const { analyser, wave, bins } = q;
+    analyser.getFloatTimeDomainData(wave);
+    analyser.getByteFrequencyData(bins);
+    let power = 0;
+    for (const v of wave) power += v * v;
+    let start = 1;
+    for (let i = 0; i < 3; i++) {
+      const end = Math.min(512, Math.ceil(([320, 2200, 8500][i] * 1024) / ac.sampleRate));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += bins[j];
+      bands[i] = sum / Math.max(1, end - start) / 255;
+      start = end;
     }
-    return null;
-  }
-
-  function drawCanvas(nowMs) {
-    ctx.clearRect(0, 0, 512, 512);
-    const idleEntry = faceImgs.idle;
-    if (!idleEntry || !idleEntry.ready) return;
-
-    // 1. Base portrait
-    ctx.globalAlpha = 1.0;
-    ctx.drawImage(idleEntry.img, 0, 0, 512, 512);
-
-    // 2. Smooth upper-face emotion layer (warm / focused / think / excited)
-    for (const k of ['warm', 'focused', 'think', 'excited']) {
-      const w = emoWeights[k];
-      const e = faceImgs[k];
-      if (w > 0.01 && e && e.ready) {
-        ctx.globalAlpha = w;
-        ctx.drawImage(e.img, 0, 0, 512, 512);
-      }
+    const time = ac.currentTime - clip.start + clip.offset;
+    const rms = clip.env[Math.floor(time * clip.fps)] || 0;
+    const hit = (track) => track?.find((v) => v.t <= time * 1000 && time * 1000 < v.t + v.d);
+    const energy = rms < 0.055 ? 0 : clamp(0.65 * rms + 2 * Math.sqrt(power / wave.length));
+    const vis = hit(clip.payload.visemes)?.v ?? (bands[2] > 0.32 ? 'fv' : bands[0] > bands[1] ? 'oo' : 'mid');
+    if (!clip.captioned) {
+      clip.captioned = true;
+      onCaption?.(clip.payload.text, 0);
     }
-
-    // 3. Crisp blink / dreaming layer (eyes closed)
-    if (emoWeights.blink > 0.01 && faceImgs.blink && faceImgs.blink.ready) {
-      ctx.globalAlpha = emoWeights.blink;
-      ctx.drawImage(faceImgs.blink.img, 0, 0, 512, 512);
-    }
-
-    // 4. ZERO-GHOSTING Opaque Feathered Mouth Viseme Patch (independent of eyes/brows!)
-    // Only composite mouth patch when speaking OR transitioning back to closed
-    if (curViseme !== 'closed' || (prevViseme !== 'closed' && visemeBlend < 1.0)) {
-      const { x, y, w, h } = patchRect;
-      const pPrev = visImgs[prevViseme];
-      const pCur = visImgs[curViseme];
-      // Fast 28ms crisp transition between mouth shapes -> zero blurry double-teeth ghosting!
-      const alphaCur = Math.min(1.0, (nowMs - lastVisChangeMs) / 28.0);
-      visemeBlend = alphaCur;
-      if (alphaCur < 1.0 && pPrev && pPrev.ready && prevViseme !== 'closed') {
-        ctx.globalAlpha = 1.0;
-        ctx.drawImage(pPrev.img, x, y, w, h);
-      }
-      if (pCur && pCur.ready) {
-        ctx.globalAlpha = alphaCur;
-        ctx.drawImage(pCur.img, x, y, w, h);
-      }
-    }
-    ctx.globalAlpha = 1.0;
+    return { energy, vis: energy ? vis : 'closed', emo: hit(clip.payload.emotions)?.emo };
   }
 
-  function tick(nowMs) {
-    if (!alive) return;
-    const t = (nowMs - t0) / 1000;
-
-    curRx += (targetRx - curRx) * 0.1;
-    curRy += (targetRy - curRy) * 0.1;
-
-    let liveEnergy = 0;
-    let targetEmo = 'idle';
-    let targetVis = 'closed';
-    let wantBlink = false;
-
-    const hasSyncAudio = (playbackIsWebAudio && activeSource && audioCtx) || (activeFallbackAudio && !activeFallbackAudio.paused);
-
-    if (state === 'dreaming') {
-      wantBlink = true;
-      targetVis = 'closed';
-    } else if (state === 'thinking') {
-      targetEmo = 'think';
-      targetVis = 'closed';
-      if (nowMs >= nextBlinkAt) {
-        blinkUntil = nowMs + 130;
-        nextBlinkAt = nowMs + 3200 + Math.random() * 2600;
-      }
-      wantBlink = nowMs < blinkUntil;
-    } else if (state === 'speaking' && hasSyncAudio) {
-      // EXACT HARDWARE AUDIO CLOCK (0.0ms drift!)
-      const elapsedMs = playbackIsWebAudio
-        ? Math.max(0, (audioCtx.currentTime - playbackStartedAt) * 1000)
-        : Math.max(0, activeFallbackAudio.currentTime * 1000);
-
-      // Exact real-time decoded PCM loudness
-      if (rmsData) {
-        const idx = Math.min(rmsData.env.length - 1, Math.max(0, Math.floor((elapsedMs / 1000) * rmsData.fps)));
-        liveEnergy = rmsData.env[idx] || 0;
-      } else {
-        liveEnergy = 0.55;
-      }
-
-      // Exact WordBoundary viseme + real PCM silence gate!
-      const vHit = lookupTrack(visemeTrack, elapsedMs);
-      let plannedVis = vHit ? vHit.v : 'closed';
-      if (rmsData && liveEnergy < 0.055) {
-        // Real audio is silent right now (pause/breath) -> guarantee mouth is cleanly CLOSED!
-        plannedVis = 'closed';
-      } else if (rmsData && plannedVis === 'closed' && liveEnergy > 0.35 && (!vHit || vHit.d > 140)) {
-        // Strong voiced energy outside a brief bilabial M/B/P -> soft mid open
-        plannedVis = 'mid';
-      }
-      targetVis = plannedVis;
-
-      // Exact word-aligned emotion beat!
-      const eHit = lookupTrack(emotionTrack, elapsedMs);
-      if (eHit) {
-        targetEmo = eHit.emo;
-        setEmotion(eHit.emo);
-      } else {
-        targetEmo = activeEmotion;
-      }
-
-      if (nowMs >= nextBlinkAt) {
-        blinkUntil = nowMs + 120;
-        nextBlinkAt = nowMs + 3300 + Math.random() * 2800;
-      }
-      wantBlink = nowMs < blinkUntil;
-    } else if (state === 'speaking') {
-      // Browser TTS fallback mode
-      targetEmo = activeEmotion || 'warm';
-      liveEnergy = 0.45 + 0.35 * Math.abs(Math.sin(t * 9.0));
-      targetVis = curViseme;
-      if (nowMs - lastVisChangeMs > 170) {
-        targetVis = BROWSER_CYCLE[browserVisIdx++ % BROWSER_CYCLE.length];
-      }
-      if (nowMs >= nextBlinkAt) {
-        blinkUntil = nowMs + 120;
-        nextBlinkAt = nowMs + 3300 + Math.random() * 2800;
-      }
-      wantBlink = nowMs < blinkUntil;
-    } else if (nowMs < lipBurstUntil) {
-      // Short caption lip flutter when muted
-      targetEmo = activeEmotion || 'warm';
-      const step = Math.floor((nowMs - t0) / 115) % 5;
-      targetVis = ['mid', 'aa', 'ee', 'oo', 'closed'][step];
-      liveEnergy = targetVis === 'closed' ? 0.05 : 0.5;
-    } else {
-      // Idle / Listening: natural breathing, blinks, occasional curious/warm micro-glances
-      targetVis = 'closed';
-      if (nowMs >= nextBlinkAt) {
-        blinkUntil = nowMs + 130;
-        if (!doubleBlinkQueued && Math.random() < 0.22) {
-          doubleBlinkQueued = true;
-          nextBlinkAt = nowMs + 270;
-        } else {
-          doubleBlinkQueued = false;
-          nextBlinkAt = nowMs + 2700 + Math.random() * 3400;
-        }
-      }
-      wantBlink = nowMs < blinkUntil;
-
-      if (state === 'listening') {
-        targetEmo = 'warm';
-      } else if (state === 'idle') {
-        if (nowMs >= nextGlanceAt) {
-          glanceUntil = nowMs + 1800 + Math.random() * 1000;
-          glanceEmo = Math.random() < 0.55 ? 'think' : 'warm';
-          nextGlanceAt = nowMs + 11000 + Math.random() * 10000;
-        }
-        if (nowMs < glanceUntil) targetEmo = glanceEmo;
-
-        if (nowMs >= nextSpontaneousAt) {
-          nextSpontaneousAt = nowMs + 28000 + Math.random() * 18000;
-          if (!document.hidden) {
-            const ctxQ = getContextQuip && getContextQuip();
-            const q = ctxQ || QUIPS[quipIdx++ % QUIPS.length];
-            sayCaption(q.text, q.emo, 4800, true);
-          }
-        }
-      }
+  let tx = 0,
+    ty = 0,
+    x = 0,
+    y = 0,
+    vx = 0,
+    vy = 0;
+  function attachParallax(host) {
+    function move(e) {
+      if (e.pointerType === 'touch') return;
+      const r = frame.getBoundingClientRect();
+      tx = clamp((e.clientX - r.left) / r.width) * 2 - 1;
+      ty = clamp((e.clientY - r.top) / r.height) * 2 - 1;
     }
-
-    // Update target viseme & smooth upper-face emotion weights
-    setTargetViseme(targetVis, nowMs);
-    for (const k of ['warm', 'focused', 'think', 'excited']) {
-      const goal = targetEmo === k ? 1.0 : 0.0;
-      emoWeights[k] += (goal - emoWeights[k]) * 0.16;
+    function reset() {
+      tx = ty = 0;
     }
-    const blinkGoal = wantBlink ? 1.0 : 0.0;
-    emoWeights.blink += (blinkGoal - emoWeights.blink) * (wantBlink ? 0.55 : 0.35);
-
-    // Update live equalizer bars with REAL audio RMS energy!
-    if (state === 'speaking') {
-      const mults = [0.65, 1.0, 0.85, 1.05, 0.7];
-      for (let i = 0; i < eqBars.length; i++) {
-        const hPx = Math.round(3 + liveEnergy * 11 * mults[i] * (0.8 + 0.2 * Math.sin(t * 15 + i * 1.4)));
-        eqBars[i].style.height = `${Math.max(3, Math.min(14, hPx))}px`;
-      }
-    }
-
-    // Organic breathing + lively head motion scaled to real speech energy
-    const isTalking = state === 'speaking' || nowMs < lipBurstUntil;
-    const breathAmp = isTalking ? 0.013 : state === 'dreaming' ? 0.013 : 0.01;
-    const breathSpeed = isTalking ? 2.2 : state === 'dreaming' ? 1.05 : 1.45;
-    const breath = Math.sin(t * breathSpeed);
-    const emoTilt = targetEmo === 'think' ? 2.5 : targetEmo === 'warm' ? -1.8 : targetEmo === 'excited' ? -1.0 : 0;
-    const sway = Math.sin(t * 0.72) * 1.05 + Math.sin(t * 1.31) * 0.4 + (isTalking ? Math.sin(t * 3.4) * (0.6 + liveEnergy * 1.1) : 0);
-    const bobY = -breath * 1.9 + (isTalking ? -liveEnergy * 2.6 : 0);
-    const leanScale = state === 'listening' ? 1.04 : targetEmo === 'excited' ? 1.028 : isTalking ? 1.015 : 1.0;
-
-    puppet.style.transform =
-      `translate3d(0, ${bobY.toFixed(2)}px, 0) ` +
-      `scale(${(leanScale * (1 + breath * breathAmp * 0.35)).toFixed(4)}, ${(leanScale * (1 + breath * breathAmp)).toFixed(4)}) ` +
-      `rotate(${(sway + emoTilt).toFixed(2)}deg)`;
-
-    frame.style.transform = `perspective(720px) rotateX(${curRx.toFixed(2)}deg) rotateY(${curRy.toFixed(2)}deg)`;
-
-    drawCanvas(nowMs);
+    host.addEventListener('pointermove', move);
+    host.addEventListener('pointerleave', reset);
+    return () => {
+      host.removeEventListener('pointermove', move);
+      host.removeEventListener('pointerleave', reset);
+    };
+  }
+  let prev = 0,
+    blinkAt = performance.now() + 2200,
+    double = false,
+    nextLook = 0;
+  let vis = 'closed',
+    lastVis = vis,
+    changed = 0,
+    jaw = 0,
+    nod = 0,
+    level = 0,
+    lean = 0,
+    tilt = 0;
+  const weights = { warm: 0, focused: 0, think: 0, excited: 0 };
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  function tick(now) {
+    if (!enabled) return;
     raf = requestAnimationFrame(tick);
+    if (!images.idle.ready || !root.getClientRects().length) return;
+    const dt = Math.min(0.033, (now - prev) / 1000),
+      t = now / 1000;
+    prev = now;
+    vx += ((tx - x) * 118 - vx * 19) * dt;
+    vy += ((ty - y) * 118 - vy * 19) * dt;
+    x += vx * dt;
+    y += vy * dt;
+    const clip = session?.clips.find((c) => ac.currentTime >= c.start && ac.currentTime < c.end);
+    if (!clip) bands.fill(0);
+    const voice = clip ? sample(session, clip) : { energy: 0, vis: now < browserUntil ? browserWord : 'closed' };
+    const energy = state === 'listening' ? mic : voice.energy;
+    nod += (Math.max(0, voice.energy - level) * 11 - nod) * dt * 12;
+    level += (energy - level) * dt * 14;
+    lean += ((state === 'listening' ? 0.7 + mic : 0) - lean) * dt * 7;
+    if (now > nextLook + 1650) nextLook = now + 7000 + Math.random() * 12000;
+    const mood =
+      voice.emo ||
+      (state === 'thinking'
+        ? 'think'
+        : state === 'listening'
+          ? 'warm'
+          : now < captionUntil
+            ? captionMood
+            : now > nextLook
+              ? 'think'
+              : 'idle');
+    if (emotion !== mood) {
+      emotion = mood;
+      onEmotion?.(mood);
+    }
+    const age = now - blinkAt;
+    const blink = state === 'dreaming' ? 1 : age < 55 ? ease(age / 55) : 1 - ease((age - 55) / 95);
+    if (age > 150) {
+      double = !double && Math.random() < 0.17;
+      blinkAt = now + (double ? 120 : 2400 + Math.random() * 3500);
+    }
+    ctx.clearRect(0, 0, 512, 512);
+    ctx.drawImage(images.idle.img, 0, 0);
+    for (const key in weights) {
+      weights[key] = clamp(weights[key] + (key === mood ? 1 : -1) * dt * 4.8);
+      if (weights[key] && images[key].ready) {
+        ctx.globalAlpha = ease(weights[key]);
+        ctx.drawImage(images[key].img, 0, 0);
+      }
+    }
+    if (blink && images.blink.ready) {
+      ctx.globalAlpha = blink;
+      ctx.drawImage(images.blink.img, 0, 0);
+    }
+    const eye = eyes[id];
+    ctx.globalAlpha = (1 - blink) * (0.48 + 0.13 * Math.sin(t * 3));
+    ctx.fillStyle = '#fff';
+    for (const cx of [eye[0], eye[1]]) {
+      ctx.beginPath();
+      ctx.arc(cx - 2 + x, eye[2] - 3 + y, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    const p = DEFAULT_PATCHES[id];
+    if (vis !== voice.vis) {
+      lastVis = vis;
+      vis = voice.vis;
+      changed = now;
+    }
+    const blend = ease((now - changed) / 28);
+    if (images.m_closed.ready && images['m_' + vis]?.ready) {
+      lips.clearRect(0, 0, p.w, p.h);
+      const old = images['m_' + lastVis];
+      if (blend < 1 && old?.ready && vis !== 'closed') lips.drawImage(old.img, 0, 0);
+      lips.globalAlpha = vis === 'closed' ? 1 : blend;
+      lips.drawImage(images['m_' + vis].img, 0, 0);
+      lips.globalAlpha = 1;
+      lips.globalCompositeOperation = 'destination-in';
+      lips.drawImage(mask, 0, 0);
+      lips.globalCompositeOperation = 'source-over';
+      ctx.drawImage(patch, p.x, p.y);
+    }
+    const open = { closed: 0, fv: 0.15, mid: 0.54, ee: 0.32, oo: 0.66, aa: 1 }[vis] || 0;
+    jaw += (open * (0.5 + voice.energy) - jaw) * dt * 28;
+    tilt += (weights.think * 0.043 - weights.warm * 0.023 - tilt) * dt * 5;
+    const still = reduced.matches,
+      breath = still ? 0 : Math.sin(t * 1.47);
+    render({
+      mouth: [p.x + p.w / 2, p.y + p.h / 2],
+      eye,
+      rim: RIMS[id] || RIMS.ira,
+      pose: still
+        ? [0, 0, 0, 0]
+        : [x + 0.13 * Math.sin(t * 0.8), y - 0.25 * breath, tilt + 0.009 * Math.sin(t * 0.77), breath],
+      motion: [jaw, still ? 0 : nod, still ? 0 : lean, level + bands[2] * 0.4],
+    });
+    const shimmer = !still && ['thinking', 'dreaming'].includes(state) ? 0.5 + 0.5 * Math.sin(t * 3) : 0;
+    root.style.setProperty('--pulse', String(level + 0.05 * breath + 0.2 * shimmer));
+    for (let i = 0; i < 3; i++) root.style.setProperty('--band' + i, String(bands[i]));
   }
-
-  raf = requestAnimationFrame(tick);
-
+  function setActive(on) {
+    enabled = on;
+    cancelAnimationFrame(raf);
+    if (on) raf = requestAnimationFrame(tick);
+    else stopAudio();
+  }
+  setActive(true);
   return {
     el: root,
     setAvatar,
-    getAvatar() { return curAvatar; },
-    setState(next) {
-      state = next || 'idle';
-      root.className = `ira-stage ira-st-${state}`;
-      root.dataset.state = state;
-      if (state === 'speaking') lipBurstUntil = 0;
-      if (state === 'idle') {
-        setTargetViseme('closed', performance.now());
-        setEmotion('idle');
-      }
-    },
-    getState() { return state; },
-    sayCaption,
-    playSyncPayload,
-    startBrowserSpeech,
-    pulseBrowserWord,
-    clearBrowserSpeech,
+    getAvatar: () => id,
+    setActive,
+    unlock,
     stopAudio,
+    stream,
     attachParallax,
+    setState(next) {
+      root.dataset.state = state = next || 'idle';
+    },
+    getState: () => state,
+    setMicLevel(v) {
+      mic = clamp(v);
+    },
+    sayCaption,
+    async playSyncPayload(payload, done) {
+      if (!payload?.audio_b64) return false;
+      await stream(payload.text || 'Audio', () => payload, '+0%', done);
+      return true;
+    },
+    startBrowserSpeech: sayCaption,
+    pulseBrowserWord,
+    clearBrowserSpeech() {
+      browserUntil = 0;
+    },
     destroy() {
-      alive = false;
-      stopAudio();
-      cancelAnimationFrame(raf);
+      setActive(false);
+      for (const event of ['pointerdown', 'keydown']) window.removeEventListener(event, unlock);
+      ac?.close();
     },
   };
 }

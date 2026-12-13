@@ -111,11 +111,26 @@
 .step svg { flex: none; color: var(--ink-3); }
 
 
-/* ---------- cute little-king badges, multi-agent pills, Nirmana workflows in Talk & sleek greeting ---------- */
-.king-badge { display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--hue, #A78BFA);
-  filter: drop-shadow(0 0 6px rgba(var(--hue-rgb, 167, 139, 250), .5)); transition: transform .15s ease; }
-.royal-chip:hover .king-badge { transform: translateY(-1px) scale(1.1); }
-.royal-chip.on .king-badge { transform: scale(1.08); }
+/* Celestial medallions share a dark glass base for contrast in both themes. */
+.king-badge { display: inline-grid; place-items: center; flex: none; vertical-align: middle; border-radius: 50%;
+  color: var(--hue, #a78bfa); --aura: var(--hue-rgb, 167, 139, 250);
+  background: linear-gradient(145deg, rgba(var(--aura), .46), transparent 58%), #10132c;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.21), 0 0 0 1px rgba(var(--aura), .42), 0 0 6px rgba(var(--aura), .3); }
+.king-badge svg { display: block; }
+.ff-ag-orb .king-badge svg { width: 32px; height: 32px; }
+.royal-chip.on .king-badge, .ag-av-btn.on .king-badge, .ac-orb .king-badge {
+  box-shadow: 0 0 0 1px var(--hue, #a78bfa), 0 0 10px rgba(var(--aura), .55); }
+@keyframes badge-orbit {
+  0%, 100% { opacity: .8; }
+  50% { opacity: .42; }
+  100% { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .king-badge { transition: transform .18s ease; }
+  :is(.royal-chip, .ag-av-btn, .ac-crest):is(:hover, :focus-visible) .king-badge { transform: translateY(-1px) scale(1.08); }
+  :is(.royal-chip, .ag-av-btn, .ag-hue-btn, .ac-crest):is(:hover, :focus-visible, .on, [aria-pressed="true"]) .badge-orbit,
+  .ac-orb:hover .badge-orbit { transform-origin: 16px 16px; animation: badge-orbit 9s linear infinite; }
+}
 .multi-chip { --hue: #E58AD0; --hue-rgb: 229, 138, 208; border-style: dashed; }
 .multi-chip.on { border-style: solid; background: rgba(229, 138, 208, .16) !important; border-color: rgba(229, 138, 208, .55) !important; color: var(--ink) !important; }
 .add-agent-chip { border-style: dashed; opacity: .82; }
@@ -138,10 +153,15 @@
 .ag-create-body { padding: 8px 20px 20px; display: flex; flex-direction: column; gap: 13px; }
 .ag-field { display: flex; flex-direction: column; gap: 6px; }
 .ag-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.ag-av-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
-.ag-av-btn { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 9px 6px; border-radius: 12px;
+.ag-av-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+.ag-av-btn .king-badge svg { width: 34px; height: 34px; }
+.ag-av-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+@media (max-width: 420px) {
+  .ag-av-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.ag-av-btn { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 10px 4px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--field, var(--card)); color: var(--ink-2); font: 500 10.5px/1 var(--f-ui); cursor: pointer;
-  transition: all .14s ease; }
+  transition: border-color .14s ease, background-color .14s ease; }
 .ag-av-btn:hover { color: var(--ink); border-color: rgba(var(--hue-rgb, 139, 124, 246), .5); }
 .ag-av-btn.on { color: var(--ink); border-color: var(--hue, #8B7CF6); background: rgba(var(--hue-rgb, 139, 124, 246), .16);
   box-shadow: 0 0 0 2px rgba(var(--hue-rgb, 139, 124, 246), .15); }

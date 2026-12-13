@@ -42,7 +42,7 @@ ENV = {"CALENDAR_ICS_URL": ("calendar", "ics_url"), "IMAP_HOST": ("mail", "imap_
        "OWNER_EMAIL": ("owner", "email"), "OWNER_PHONE": ("owner", "phone"), "OWNER_TZ": ("owner", "tz")}
 DEFAULTS = {"owner": {"name": "", "email": "", "phone": "", "tz": "Asia/Kolkata"}, "calendar": {"ics_url": ""},
             "mail": {"imap_host": "", "imap_port": 993}, "voice": {"voice": "", "lang": "en-IN"}, "agent": "Lead",
-            "thread_id": "", "contacts": []}
+            "thread_id": "", "contacts": [], "rules": ""}
 SECRET_FIELDS = {("calendar", "ics_url")}
 OUTWARD = ("send_email", "add_event", "call_phone")
 
@@ -183,7 +183,7 @@ class Personal:
         voice_ok = bool(getattr(self.hub, "voice", None) and self.hub.voice.installed())
         rows = {
             "email": {"ok": mail.ready(smtp), "how": "in the app: Crew > Alerts > Email (Gmail: smtp.gmail.com, 465, your address, an app "
-                      "password), or secrets SMTP_HOST/PORT/USER/PASSWORD; reading uses IMAP on the same account"},
+                      "password), or secrets SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD; reading uses IMAP on the same account"},
             "calendar": {"ok": bool(self.cfg["calendar"].get("ics_url")), "how": "in the app: Crew > Personal > Calendar, paste Google Calendar > Settings > "
                          "your calendar > Secret address in iCal format (or secret CALENDAR_ICS_URL). New events are emailed invitations (needs email)"},
             "phone": {"ok": phone.ready(call), "how": "in the app: Crew > Alerts > Phone call, provider twilio (or secrets TWILIO_SID, TWILIO_TOKEN, "
@@ -214,6 +214,8 @@ class Personal:
                         self.cfg[sec][k] = v if isinstance(v, (int, float)) else str(v or "").strip()
         if isinstance(body.get("agent"), str) and body["agent"].strip():
             self.cfg["agent"] = body["agent"].strip()
+        if isinstance(body.get("rules"), str):
+            self.cfg["rules"] = body["rules"].strip()[:3000]
         if isinstance(body.get("contacts"), list):
             self.cfg["contacts"] = [c for c in body["contacts"] if isinstance(c, dict) and c.get("name")][:500]
         self._write()
@@ -233,7 +235,7 @@ class Personal:
         if o.get("email"):
             who += f" <{o['email']}>"
         return PERSONAL_RULES.format(owner=who, now=t, tz=o["tz"], connected=", ".join(k for k, v in con.items() if v["ok"]) or "nothing yet",
-                                     missing=", ".join(k for k, v in con.items() if not v["ok"]) or "nothing")
+                                     missing=", ".join(k for k, v in con.items() if not v["ok"]) or "nothing") + "\n" + self.cfg["rules"]
 
     # ------------------------------------------------------------ tools (blocking: Talk runs them in a thread)
 
