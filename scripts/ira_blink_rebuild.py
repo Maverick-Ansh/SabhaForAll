@@ -92,18 +92,18 @@ def eye_mask(idle, old, e, s, brow):
     near = (l < sl - 18) | pale | odd
     mask = mask | (ndi.binary_dilation(mask, iterations=3) & near)
     mask = ndi.binary_dilation(mask, iterations=2) & (d < 1.0)
-    skin = ~(ndi.binary_dilation(l < sl - 30, iterations=1) | pale | odd)
+    skin = ~(ndi.binary_dilation(l < sl - 20, iterations=1) | pale | odd)
     return mask, skin, d < 1.0
 
 
 def lid_fill(img, mask, skin, win):
-    """Harmonic fill over the eye and every stray lash pixel connected to it.
+    """Harmonic fill over the eye and every stray lash or sclera pixel close to it.
 
     A harmonic surface takes its colours from the boundary and never goes darker than it. Growing the
-    region through every non-skin pixel touching the eye leaves only skin on that boundary (shadowed
+    region over every non-skin pixel near the eye leaves only skin on that boundary (shadowed
     skin included, so the socket keeps its shading), and the lid meets the face with no edge."""
-    zone = ndi.binary_dilation(mask, iterations=8) & win
-    region = ndi.binary_propagation(mask, mask=mask | (~skin & zone))
+    near = ndi.binary_dilation(mask, iterations=6) & win
+    region = ndi.binary_fill_holes(mask | (near & ~skin))
     return harmonic_fill(img, region)
 
 
