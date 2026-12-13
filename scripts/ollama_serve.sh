@@ -66,7 +66,8 @@ api() { curl -s -m "${2:-900}" "http://127.0.0.1:$PORT/api/$1" "${@:3}"; }
 
 ready=0
 while true; do
-  "$OLLAMA_BIN" serve >> "$LOG" 2>&1 &
+  # Request lines ([GIN]) are dropped: the supervisor polls every few seconds and would bury the progress.
+  "$OLLAMA_BIN" serve > >(grep --line-buffered -v '\[GIN\]' >> "$LOG") 2>&1 &
   SP=$!
   for _ in $(seq 60); do api version 3 > /dev/null && break; sleep 1; done
   if [ $ready = 0 ]; then
@@ -74,8 +75,11 @@ while true; do
     "$OLLAMA_BIN" pull "$TAG" 2>&1 | tr '\r' '\n' | grep -v '^\s*$' | awk 'NR % 40 == 1 || /success|error|Error/' >> "$LOG"
     say "loading $TAG into memory (first answer warms it up)"
     api generate 900 -d "{\"model\":\"$TAG\",\"prompt\":\"Hi\",\"stream\":false,\"options\":{\"num_predict\":1}}" > /dev/null
-    # The role's name last: the supervisor counts the role as up once this name exists.
-    "$OLLAMA_BIN" cp "$TAG" "$ROLE" >> "$LOG" 2>&1 && api generate 300 -d "{\"model\":\"$ROLE\",\"prompt\":\"Hi\",\"stream\":false,\"options\":{\"num_predict\":1}}" > /dev/null
+    # The role's model last, with its context baked in (newer Ollama picks a small VRAM-based default and
+    # would cut long agent prompts): the supervisor counts the role as up once this name exists.
+    printf 'FROM %s\nPARAMETER num_ctx %s\n' "$TAG" "$CTX" > "$RUN/ollama_$ROLE.Modelfile"
+    "$OLLAMA_BIN" create "$ROLE" -f "$RUN/ollama_$ROLE.Modelfile" 2>&1 | tail -1 >> "$LOG" \
+      && api generate 600 -d "{\"model\":\"$ROLE\",\"prompt\":\"Hi\",\"stream\":false,\"options\":{\"num_predict\":1}}" > /dev/null
     if api tags 5 | grep -q "\"$ROLE:"; then
       ready=1; say "ready: $ROLE = $TAG"
     else

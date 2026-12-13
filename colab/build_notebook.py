@@ -1,8 +1,9 @@
 """Writes the 2-cell launcher notebooks: kaggle/sabha_kaggle.ipynb and colab/sabha_colab.ipynb.
 
 Run: python colab/build_notebook.py   (edit this file, never the .ipynb files)
-Cell 1: Clones/updates Sabha, boots the Hub + Tunnel + Supervisor + Dual 9B models (2x Qwen3.5 9B 4-bit, one per GPU)
-        detached, and prints your phone-ready Sabha link in ~1 minute.
+Cell 1: Clones/updates Sabha, boots the Hub + Tunnel + Supervisor + the models that fit the runtime (Dual 9B on
+        Kaggle 2x T4, 9B on one T4, 27B on an A100, Ollama on P100 / TPU / CPU), detached, and prints the plan and
+        your phone-ready Sabha link in ~1 minute.
 Cell 2: Phone-friendly Status, Link & Keepalive Heartbeat — safe to re-run anytime without restarting models.
 """
 
@@ -23,27 +24,58 @@ Your own **Dual-9B AI Council, Code Codex, Research & Paper Study Studio** runni
 - **Talk, Research, Desk, Nirmana & Ira:** multi-agent Talk with instant voice, continuous multi-wave research, verified file analysis, visual `MakeYourWorkFlow` plays & `Fan Favourites`, plus **Ira** — your personal executive agent with 5 animated Pixar-3D companions, free neural voice lip-sync, voice brain-dump scheduling, and Anthropic-style self-refining memory.
 
 ### How to run (even from your phone):
-1. Right panel → **Session options**: Accelerator **GPU T4 x2**, Internet **ON**.
+1. Right panel → **Session options**: Accelerator **GPU T4 x2** (best; **P100**, TPU and CPU work too, see the table below), Internet **ON**.
 2. **Run Cell 1** — boots Sabha & starts loading **2x Qwen3.5-9B (4-bit)** (one per T4) in the background, and prints your private Sabha link in ~1 minute.
 3. **Run Cell 2** — shows live GPU & model readiness, re-prints your link, and keeps the Kaggle session alive with a gentle 4-minute heartbeat.
+### Models spin up to fit your hardware (automatic)
+Cell 1 detects the runtime and prints what it found, the engine, what each agent runs, and the other layouts that fit.
+
+| Your runtime | Engine | Default | Other layouts that fit |
+|---|---|---|---|
+| Colab free: 1x T4 | vLLM | Qwen3.5 9B (4-bit), 32k context | Architect 14B, Coder 14B (8k), Fast 4B, 2B pair |
+| Colab: L4 | vLLM | Qwen3.5 9B (4-bit), 32k | gpt-oss 20B, 9B + 2B reader, Architect / Coder 14B (32k) |
+| Colab: A100 40 GB | vLLM | Qwen3.5 27B (4-bit) | 27B + 9B reader, 35B-A3B MoE, gpt-oss 20B |
+| Colab: A100 80 GB, H100, RTX PRO 6000 | vLLM | Qwen3.5 27B (full precision) | 27B + 9B reader, 35B-A3B MoE, gpt-oss 120B, Llama 3.3 70B |
+| Kaggle: 2x T4 | vLLM | Dual 9B (one per GPU) | 27B over both GPUs, Dual 14B, 9B + 4B, 4x 2B swarm |
+| Kaggle: P100 | Ollama on the GPU | Qwen3.5 9B (4-bit GGUF), 32k | Architect 14B, Coder 14B, Fast 4B |
+| Colab or Kaggle: CPU only | Ollama on the CPU | Qwen3.5 2B (12 GB RAM) or 4B (30 GB+) | 0.8B, 9B (slow) |
+| Colab or Kaggle: TPU | Ollama on the TPU VM's CPU | 4B (small VMs) or 35B-A3B MoE (big VMs) | 9B, 2B, 0.8B |
+
+To pick another layout, set `SABHA_PRESET` to its id (Cell 1 prints them) before running Cell 1, or switch live in the app's **Models** panel.
 """,
     "colab": """
 # Sabha on Colab (2-Cell Launcher)
 
-Runtime → Change runtime type → **T4 / L4 / A100 GPU**, then run **Cell 1** (prints your link in ~1 min) and **Cell 2** (live status + keepalive).
+Runtime → Change runtime type → any runtime (**T4**, **L4**, **A100**, **H100**, **TPU** or **CPU**), then run **Cell 1** (prints your link in ~1 min) and **Cell 2** (live status + keepalive).
+
+### Models spin up to fit your hardware (automatic)
+Cell 1 detects the runtime and prints what it found, the engine, what each agent runs, and the other layouts that fit.
+
+| Your runtime | Engine | Default | Other layouts that fit |
+|---|---|---|---|
+| Colab free: 1x T4 | vLLM | Qwen3.5 9B (4-bit), 32k context | Architect 14B, Coder 14B (8k), Fast 4B, 2B pair |
+| Colab: L4 | vLLM | Qwen3.5 9B (4-bit), 32k | gpt-oss 20B, 9B + 2B reader, Architect / Coder 14B (32k) |
+| Colab: A100 40 GB | vLLM | Qwen3.5 27B (4-bit) | 27B + 9B reader, 35B-A3B MoE, gpt-oss 20B |
+| Colab: A100 80 GB, H100, RTX PRO 6000 | vLLM | Qwen3.5 27B (full precision) | 27B + 9B reader, 35B-A3B MoE, gpt-oss 120B, Llama 3.3 70B |
+| Kaggle: 2x T4 | vLLM | Dual 9B (one per GPU) | 27B over both GPUs, Dual 14B, 9B + 4B, 4x 2B swarm |
+| Kaggle: P100 | Ollama on the GPU | Qwen3.5 9B (4-bit GGUF), 32k | Architect 14B, Coder 14B, Fast 4B |
+| Colab or Kaggle: CPU only | Ollama on the CPU | Qwen3.5 2B (12 GB RAM) or 4B (30 GB+) | 0.8B, 9B (slow) |
+| Colab or Kaggle: TPU | Ollama on the TPU VM's CPU | 4B (small VMs) or 35B-A3B MoE (big VMs) | 9B, 2B, 0.8B |
+
+To pick another layout, set `SABHA_PRESET` to its id (Cell 1 prints them) before running Cell 1, or switch live in the app's **Models** panel.
 """,
 }
 
 CELL_1 = f"""
-# CELL 1 — Boot Sabha + Load Dual 9B Models (2x Qwen3.5-9B 4-bit, one per T4) + Wake 2 Agents
+# CELL 1 — Boot Sabha + Load the Models That Fit This Runtime + Wake 2 Agents
 import importlib, os, subprocess, sys
 
-# Model preset on Kaggle 2x T4:
-#   "dual9b"   -> Qwen3.5-9B-AWQ-4bit (GPU 0) + Qwen3.5-9B-AWQ-4bit (GPU 1) (2x parallel 9B, single download) [DEFAULT]
-#   "27b"      -> Qwen3.5-27B-AWQ-4bit across both T4s (TP=2, strongest reasoning & code architecture)
-#   "dual14b"  -> Qwen3-14B-AWQ (GPU 0) + Qwen2.5-Coder-14B-Instruct-AWQ (GPU 1) (two dedicated 14B models)
-#   "balanced" -> Qwen3.5-9B-AWQ (GPU 0) + Qwen3.5-4B (GPU 1) (fastest paper throughput)
-os.environ.setdefault("SABHA_PRESET", "dual9b")
+# Models are picked for the hardware Sabha finds (it prints the plan): vLLM on T4 / L4 / A100 / H100,
+# Ollama on Kaggle's P100 and on TPU or CPU runtimes. Kaggle 2x T4 default: Dual 9B, one Qwen3.5-9B per GPU.
+# To choose another layout, set its id (the cell prints the ones that fit), for example:
+# os.environ["SABHA_PRESET"] = "strong-27b"      # Kaggle 2x T4: Qwen3.5 27B across both GPUs
+# os.environ["SABHA_PRESET"] = "architect-14b"   # one T4 or L4: Qwen3 14B
+# os.environ["SABHA_PRESET"] = "fast-4b"         # one T4: Qwen3.5 4B, about twice as fast
 os.environ["SABHA_KEEPALIVE"] = "0"  # return as soon as the link is printed (Cell 2 handles status & keepalive)
 
 # --- Optional settings (or add them as Kaggle / Colab Secrets once): ---
@@ -52,7 +84,8 @@ os.environ["SABHA_KEEPALIVE"] = "0"  # return as soon as the link is printed (Ce
 # os.environ["NTFY_TOPIC"] = "sabha-..."      # optional: phone push alerts via ntfy app
 
 BRANCH = os.environ.get("SABHA_BRANCH") or "main"
-BASE = next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~"))
+BASE = ("/kaggle/working" if any(k.startswith("KAGGLE_") for k in os.environ) else "/content" if any(k.startswith("COLAB_") for k in os.environ)
+        else next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~")))
 APP = os.path.join(BASE, "sabha")
 if os.path.isdir(os.path.join(APP, ".git")):
     subprocess.run(["git", "-C", APP, "fetch", "-q", "--depth", "1", "origin", BRANCH], check=False)
@@ -74,7 +107,8 @@ CELL_2 = """
 # CELL 2 — Phone-Friendly Live Status, Link & Keepalive Heartbeat (safe to re-run anytime)
 import os, subprocess, sys, time
 
-BASE = next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~"))
+BASE = ("/kaggle/working" if any(k.startswith("KAGGLE_") for k in os.environ) else "/content" if any(k.startswith("COLAB_") for k in os.environ)
+        else next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~")))
 APP = os.path.join(BASE, "sabha")
 if APP not in sys.path:
     sys.path.insert(0, APP)
