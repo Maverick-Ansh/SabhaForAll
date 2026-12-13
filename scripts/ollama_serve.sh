@@ -2,7 +2,8 @@
 # Serve one Sabha role with Ollama: the engine for GPUs vLLM has no kernels for (Kaggle's P100, compute 6.0)
 # and for sessions with no GPU at all (Colab and Kaggle TPU or CPU runtimes). OpenAI-compatible at
 # http://127.0.0.1:PORT/v1 with the model named after the role, exactly like a vLLM server of research/serve.sh,
-# so the hub, the crew and the research agents need no change. A keep-alive loop: if Ollama dies, it restarts.
+# so the hub, the crew and the research agents need no change. Ollama itself listens on PORT+10000; on PORT a
+# small shim (ollama_dialect.py) turns vLLM's thinking switch into Ollama's. A keep-alive loop restarts either.
 #
 # usage: ollama_serve.sh ROLE PORT TAG CTX GPUS     GPUS: "0", "0,1" or "cpu"
 #        ollama_serve.sh stop ROLE
@@ -53,8 +54,12 @@ install || { say "FAILED: could not install Ollama (see the lines above); retryi
 flock -u 9
 say "ollama $("$OLLAMA_BIN" --version 2>/dev/null | tail -1)"
 
-export OLLAMA_HOST=127.0.0.1:$PORT OLLAMA_MODELS=$OLL/models OLLAMA_CONTEXT_LENGTH=$CTX OLLAMA_KEEP_ALIVE=-1
+IPORT=$((PORT + 10000))
+export OLLAMA_HOST=127.0.0.1:$IPORT OLLAMA_MODELS=$OLL/models OLLAMA_CONTEXT_LENGTH=$CTX OLLAMA_KEEP_ALIVE=-1
 export OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NOPRUNE=1
+# The first answer on a new GPU JIT-compiles some CUDA kernels (about 40 s on a T4): keep them in Sabha's
+# folder (not /root, which goes read-only on Kaggle) and big enough that a restart does not compile again.
+export CUDA_CACHE_PATH=$OLL/cuda-cache CUDA_CACHE_MAXSIZE=2147483647
 if [ "$GPUS" = cpu ]; then
   export CUDA_VISIBLE_DEVICES=-1 OLLAMA_NUM_PARALLEL=${SLOTS:-1}
   say "serving $TAG on the CPU ($(nproc) cores), ${CTX} context, port $PORT"
@@ -62,7 +67,8 @@ else
   export CUDA_VISIBLE_DEVICES=$GPUS OLLAMA_NUM_PARALLEL=${SLOTS:-2}
   say "serving $TAG on GPU $GPUS, ${CTX} context, port $PORT"
 fi
-api() { curl -s -m "${2:-900}" "http://127.0.0.1:$PORT/api/$1" "${@:3}"; }
+api() { curl -s -m "${2:-900}" "http://127.0.0.1:$IPORT/api/$1" "${@:3}"; }
+( while true; do python3 "$(dirname "$0")/ollama_dialect.py" "$PORT" "$IPORT" >> "$LOG" 2>&1; sleep 2; done ) &
 
 ready=0
 while true; do
@@ -78,9 +84,9 @@ while true; do
     # The role's model last, with its context baked in (newer Ollama picks a small VRAM-based default and
     # would cut long agent prompts): the supervisor counts the role as up once this name exists.
     printf 'FROM %s\nPARAMETER num_ctx %s\n' "$TAG" "$CTX" > "$RUN/ollama_$ROLE.Modelfile"
-    "$OLLAMA_BIN" create "$ROLE" -f "$RUN/ollama_$ROLE.Modelfile" 2>&1 | tail -1 >> "$LOG" \
+    "$OLLAMA_BIN" create "$ROLE" -f "$RUN/ollama_$ROLE.Modelfile" 2>&1 | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tail -1 >> "$LOG" \
       && api generate 600 -d "{\"model\":\"$ROLE\",\"prompt\":\"Hi\",\"stream\":false,\"options\":{\"num_predict\":1}}" > /dev/null
-    if api tags 5 | grep -q "\"$ROLE:"; then
+    if curl -s -m 5 "http://127.0.0.1:$PORT/api/tags" | grep -q "\"$ROLE:"; then  # through the shim, as the hub sees it
       ready=1; say "ready: $ROLE = $TAG"
     else
       say "not ready yet (download or load failed); retrying in 15 s"
