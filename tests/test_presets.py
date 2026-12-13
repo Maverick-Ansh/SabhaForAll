@@ -78,6 +78,7 @@ def main():
     assert translate({"chat_template_kwargs": {"enable_thinking": True}}) == {"reasoning_effort": "medium"}
     assert translate({"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": False}}) == {"reasoning_effort": "high"}
     assert translate({"messages": []}) == {"messages": []}
+    assert translate({"think": False})["reasoning_effort"] == "none"
     print("PASS  Ollama shim maps enable_thinking to reasoning_effort")
     print("ALL PRESET TESTS PASSED")
 

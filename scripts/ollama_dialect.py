@@ -16,6 +16,8 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host"
 
 
 def translate(body: dict) -> dict:
+    if body.get("think") is False and "reasoning_effort" not in body:  # Ollama's native switch, sent to /v1
+        body["reasoning_effort"] = "none"
     kw = body.pop("chat_template_kwargs", None)
     if isinstance(kw, dict) and "enable_thinking" in kw and "reasoning_effort" not in body:
         body["reasoning_effort"] = "none" if kw["enable_thinking"] is False else "medium"
