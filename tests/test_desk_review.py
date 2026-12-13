@@ -138,3 +138,9 @@ def test_mixed_workbook_export(tmp_path):
         book.close()
 
     asyncio.run(scenario())
+
+
+def test_numeric_support_is_per_source():
+    evidence = {1: ["Pay by 21 June."], 2: ["Pay by 5 June. Escalate after 21 days."]}
+    assert desk_review.supported_ids("Pay by 21 June.", [1, 2], evidence) == [1]
+    assert desk_review.supported_ids("Pay by 15 June.", [1, 2], evidence) == []

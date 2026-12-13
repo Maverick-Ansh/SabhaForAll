@@ -1,8 +1,12 @@
-﻿# Desk document review
+# Desk document review
 
-Open Desk, drop files, then choose **Review documents**. Select up to 200 ready documents. Search filters the selection controls. Clear shown and Select shown apply to the filtered list. If a filename already exists, rename the incoming file before retrying. Inspect the loading and failed counts before starting.
+Open Desk, drop files, then choose **Review files**. Select up to 200 ready files. Search filters the selection controls. Clear shown and Select shown apply to the filtered list. If a filename already exists, rename the incoming file before retrying. Inspect the loading and failed counts before starting.
 
 Enter a few focus terms or leave the goal empty for general highlights. The default review runs on the Sabha hub without a model or an API key. Existing Drive cloud backup settings still apply. PDF extraction requires pypdf. Word documents containing tables may also require the existing Desk table dependencies. Use **Analyze & build** for spreadsheet analysis.
+
+## Spreadsheets
+
+Review files includes an exact count of extra duplicate rows and SQL nulls in each loaded table. It uses cached values, skips empty columns dropped at ingestion and does not recalculate workbook formulas. Open Sources and filter by Data quality. With openpyxl installed, review.xlsx contains sheet checks, missing values by column and cited evidence. The agent command `data TABLE --audit` returns the same checks as JSON. Use `sql "SELECT ..." --out out/result.xlsx` for custom joins and totals.
 
 ## Reading the results
 
@@ -15,9 +19,9 @@ Enter a few focus terms or leave the goal empty for general highlights. The defa
 
 ## Optional agent comparison
 
-Enabling model comparison sends the goal and up to two excerpts per distinct document to the configured Desk model in groups of ten. A final comparison uses representative passages from successful groups. Up to 21 model requests can run per 200-document review. Model costs and data handling depend on the configured provider. Use a local model to avoid metered API calls. If the model is unavailable, the extractive brief remains usable.
+Enabling model comparison sends the goal and up to five excerpts (1,100 characters total) per distinct document to the configured Desk model in groups of ten. A final comparison uses representative passages from successful groups. Up to 21 model requests can run per 200-document review. Model costs and data handling depend on the configured provider. Use a local model to avoid metered API calls. If the model is unavailable, the extractive brief remains usable.
 
-Only source IDs in the prompt are accepted. The model's interpretation still needs human review. The brief displays up to eight observations. The JSON export includes all accepted observations. Demo mode uses mock models and only shows extracted evidence.
+Only source IDs in the prompt are accepted. Each citation is checked for the numbers and common day-month formats in the claim. The model's interpretation still needs human review. The brief displays up to eight observations. The JSON export includes all accepted observations. Demo mode uses mock models and only shows extracted evidence.
 
 ## Validation
 

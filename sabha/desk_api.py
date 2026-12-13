@@ -101,6 +101,8 @@ def add_routes(router, hub_of, body_of) -> None:
         except ValueError:
             raise ApiError(400, "Page must be a number")
         e = hub.drive.get(name)
+        if not e.get("text_path"):
+            raise ApiError(400, "Use table preview for spreadsheets")
         if e.get("status") != "ready" or e.get("mtime") != job["versions"][name]:
             raise ApiError(409, "Source has changed since review")
 
