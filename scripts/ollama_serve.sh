@@ -57,7 +57,7 @@ say "ollama $("$OLLAMA_BIN" --version 2>/dev/null | tail -1)"
 IPORT=$((PORT + 10000))
 export OLLAMA_HOST=127.0.0.1:$IPORT OLLAMA_MODELS=$OLL/models OLLAMA_CONTEXT_LENGTH=$CTX OLLAMA_KEEP_ALIVE=-1
 export OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NOPRUNE=1
-# The first answer on a new GPU JIT-compiles some CUDA kernels (about 40 s on a T4): keep them in Sabha's
+# The first answer on a new GPU JIT-compiles some CUDA kernels (about 3 min on a T4): keep them in Sabha's
 # folder (not /root, which goes read-only on Kaggle) and big enough that a restart does not compile again.
 export CUDA_CACHE_PATH=$OLL/cuda-cache CUDA_CACHE_MAXSIZE=2147483647
 if [ "$GPUS" = cpu ]; then
