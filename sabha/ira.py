@@ -1690,7 +1690,8 @@ class IraManager:
                 src = m.group(1)
         if not src:
             step("Searching arXiv for the paper…")
-            hits = await asyncio.to_thread(webtools.papers, webtools.keywords(t["prompt"], 4), 3)
+            q = " ".join(webtools.keywords(t["prompt"], 4)) or t["prompt"][:80]
+            hits = await asyncio.to_thread(webtools.papers, q, 3)
             if hits:
                 src = hits[0].get("id") or hits[0].get("url") or ""
                 step(f"Found arXiv paper: {hits[0].get('title', src)}")
@@ -1742,13 +1743,14 @@ class IraManager:
 
     async def _exec_research(self, t: dict, step) -> None:
         step("Scouting arXiv + web sources for deep research…")
-        q = webtools.keywords(t["prompt"], 4) or t["prompt"][:80]
+        q = " ".join(webtools.keywords(t["prompt"], 4)) or t["prompt"][:80]
         if self.hub.cfg.demo:
             papers = [{"id": "2309.06180", "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention", "summary": "PagedAttention cuts KV-cache waste."}]
             web_hits = [{"title": "Demo research synthesis", "url": "https://arxiv.org/abs/2309.06180", "snippet": "Demo finding."}]
         else:
             papers = await asyncio.to_thread(webtools.papers, q, 5)
-            web_hits = await asyncio.to_thread(webtools.search, t["prompt"][:120], 5)
+            raw_web = await asyncio.to_thread(webtools.search, t["prompt"][:120], 5)
+            web_hits = raw_web[0] if isinstance(raw_web, tuple) else (raw_web or [])
         step(f"Collected {len(papers)} paper(s) and {len(web_hits)} web source(s); synthesizing…")
         evidence = []
         for p in papers[:5]:
@@ -1774,11 +1776,14 @@ class IraManager:
             ]
         else:
             q1 = t["prompt"][:120]
-            hits = await asyncio.to_thread(webtools.search, q1, 6)
+            raw_hits = await asyncio.to_thread(webtools.search, q1, 6)
+            hits = raw_hits[0] if isinstance(raw_hits, tuple) else (raw_hits or [])
             if not hits:
-                kw = webtools.keywords(t["prompt"], 5)
+                kw = " ".join(webtools.keywords(t["prompt"], 5))
                 if kw:
-                    hits = await asyncio.to_thread(webtools.search, kw, 6)
+                    raw_hits = await asyncio.to_thread(webtools.search, kw, 6)
+                    hits = raw_hits[0] if isinstance(raw_hits, tuple) else (raw_hits or [])
+            hits = [h for h in hits if isinstance(h, dict)]
         step(f"Scouted {len(hits)} live result(s); building tailored shortlist…")
         blob = "\n".join(
             f"{i + 1}. **{h.get('title', '')}**\n   URL: {h.get('url', '')}\n   Snippet: {short(h.get('snippet', ''), 240)}"
