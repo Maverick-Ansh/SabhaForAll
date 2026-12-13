@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -14,7 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sabha.ira_lipsync import build_timeline, parse_acted_text, word_to_visemes
+from sabha.ira_lipsync import build_timeline, detect_sentence_emotion, parse_acted_text, word_to_visemes
 from sabha.ira_memory import IraMemory
 from sabha.server import Config, Hub, create_app
 from sabha.util import ApiError
@@ -47,7 +48,8 @@ async def run() -> None:
 
         # 2. Full HTTP API integration in --demo mode
         cfg = Config(data_dir=base / "hub_data", demo=True, no_auth=True)
-        app = create_app(Hub(cfg))
+        hub = Hub(cfg)
+        app = create_app(hub)
         async with TestClient(TestServer(app)) as cli:
             # Initial state
             r = await cli.get("/api/ira")
@@ -56,6 +58,19 @@ async def run() -> None:
             assert st["mood"] == "idle"
             assert "ntfy_ring" in st["channels"] and "calendar" in st["channels"]
             print("PASS  GET /api/ira state & 7 reach channels")
+
+            assert {"call", "twilio", "webhook", "discord", "slack", "telegram", "email"} <= st["channels"].keys()
+            for route, field in (("agenda", "events"), ("inbox", "messages")):
+                result = await (await cli.get("/api/ira/" + route)).json()
+                assert result == {"ok": False, "configured": False, field: []}, result
+            brief = await (await cli.get("/api/ira/brief")).json()
+            assert brief["greeting"] and "[warm]" in brief["spoken_script"]
+            assert not brief["upcoming_events"] and not brief["unread_emails"]
+            assert "approvals" in brief and "memory_highlights" in brief
+            for name in ("gmail", "calendar", "telegram", "twilio", "ntfy", "discord", "slack", "webhook"):
+                result = await (await cli.post("/api/ira/connectors/test", json={"channel": name})).json()
+                assert not result["ok"] and result["channel"] == name and result["message"]
+            print("PASS  Daily brief, unlinked feeds and missing credentials")
 
             # Brain-dump multi-task parsing + dispatch
             dump_text = (
@@ -135,6 +150,14 @@ async def run() -> None:
             clean, cues = parse_acted_text("[warm] Hey Mom! [think] Look at the moon, [excited] awesome voice!")
             assert "[" not in clean and "Hey Mom!" in clean, clean
             assert cues == [(0, "warm"), (2, "think"), (6, "excited")], cues
+            # The face rig acts 13 moods; aliases normalise, unknown tags stay plain text.
+            clean2, cues2 = parse_acted_text("[surprised] Whoa! [caring] Oh no. [laughing] Haha [proud] nice [bogus] ok")
+            assert [e for _, e in cues2] == ["surprised", "concerned", "laugh", "proud"], cues2
+            assert "bogus" in clean2 and "[" not in clean2, clean2
+            assert detect_sentence_emotion("Sorry, that sounds rough.") == "concerned"
+            assert detect_sentence_emotion("Congrats, you nailed it!") == "proud"
+            assert detect_sentence_emotion("Wow, no way") == "surprised"
+            assert detect_sentence_emotion("Let me check that") == "think"
             assert word_to_visemes("mom")[0][0] == "closed" and word_to_visemes("moon")[1][0] == "oo"
             assert word_to_visemes("five")[0][0] == "fv" and word_to_visemes("see")[1][0] == "ee"
             assert word_to_visemes("awesome")[0][0] == "aa"
@@ -164,6 +187,62 @@ async def run() -> None:
                 emos = [e["emo"] for e in sp["emotions"]]
                 assert "warm" in emos and "think" in emos and "excited" in emos, emos
             print("PASS  Precision WordBoundary lip-sync + multi-voice viseme & emotion timelines (Ava & Sonia)")
+
+            # Speech data is reused, while acting cues are specific to this request.
+            with patch("edge_tts.Communicate") as synth:
+                class FakeSpeech:
+                    async def stream(self):
+                        yield {"type": "audio", "data": b"mp3"}
+                        yield {"type": "WordBoundary", "offset": 0, "duration": 1000000, "text": "Hello"}
+
+                synth.return_value = FakeSpeech()
+                for mood in ("warm", "focused"):
+                    res = await cli.post("/api/ira/speak", json={"text": f"[{mood}] Hello", "rate": "-10%", "sync": True})
+                    payload = await res.json()
+                    assert payload["emotions"][0]["emo"] == mood and payload["rate"] == "-10%"
+                assert synth.call_count == 1 and synth.call_args.kwargs["rate"] == "-10%"
+                res = await cli.post("/api/ira/speak", json={"text": "Hello", "rate": "+10%"})
+                assert await res.read() == b"mp3" and synth.call_count == 2
+                for i in range(65):
+                    await hub.ira.synthesize_speech_sync(f"Test {i}")
+                assert len(hub.ira._speech_cache) == 64
+                await hub.ira.synthesize_speech_sync("Hello", rate="-10%")
+                assert synth.call_count == 68
+                assert (await cli.post("/api/ira/speak", json={"text": "Hello", "rate": "bad"})).status == 400
+            print("PASS  Rate-aware speech cache, eviction and independent acting cues")
+
+            secret = "unique-secret-1234"
+            url = "https://example.invalid/" + secret
+            body = {"email": {"user": "ira@gmail.com", "password": secret},
+                    "calendar": {"ics_url": url}, "owner": {"name": "Owner", "tz": "Asia/Kolkata"},
+                    "call": {"twilio_sid": "AC123", "twilio_token": secret, "twilio_from": "+100", "to": "+101"},
+                    "ntfy": {"topic": secret}, "hooks": {"discord_webhook": url, "slack_webhook": url,
+                    "webhook_url": url, "webhook_token": secret}, "contacts": [{"name": "Alex"}],
+                    "rules": "Ask before booking", "config": {"speech_rate": "+10%"}}
+            res = await cli.put("/api/ira/connectors", json=body)
+            assert res.status == 200 and secret not in await res.text()
+            state = await res.json()
+            assert state["fields"]["email"]["host"] == "smtp.gmail.com" and state["fields"]["email"]["port"] == "587"
+            assert state["mail"]["imap_host"] == "imap.gmail.com" and state["contacts"] == body["contacts"]
+            assert state["rules"] == body["rules"] and state["config"]["speech_rate"] == "+10%"
+            assert state["channels"]["ntfy_ring"]["hint"] == "…1234"
+            await cli.put("/api/ira/connectors", json={"email": {"password": ""}})
+            assert hub.notifier.ch("email")["password"] == secret
+            assert secret not in await (await cli.get("/api/ira")).text()
+            event = {"title": "Review", "start": "2027-01-02T11:00+05:30"}
+            with patch("sabha.personal.agenda.upcoming", return_value=[event]), \
+                    patch("sabha.personal.mail.inbox", return_value=[{"unread": True}, {"unread": False}]):
+                brief = await (await cli.get("/api/ira/brief")).json()
+                assert brief["counts"]["unread"] == 1 and brief["upcoming_events"] == [event]
+                assert "Review" in brief["spoken_script"]
+                summary = await (await cli.post("/api/ira/chat", json={"context": "inbox"})).json()
+                assert "1 unread out of 2" in summary["message"]["text"]
+                for name in ("gmail", "calendar", "twilio"):
+                    assert (await (await cli.post("/api/ira/connectors/test", json={"channel": name})).json())["ok"]
+            with patch("sabha.personal.mail.inbox", side_effect=OSError(secret)):
+                res = await cli.post("/api/ira/connectors/test", json={"channel": "gmail"})
+                assert not (await res.json())["ok"] and secret not in await res.text()
+            print("PASS  Connector updates, Gmail defaults, masked snapshot, sync and offline failures")
 
     print("ALL IRA TESTS PASSED")
 

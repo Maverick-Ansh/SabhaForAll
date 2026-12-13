@@ -4,6 +4,7 @@ import { get, post, patch, del, enc } from './api.js';
 import { subscribe, getState, agents, upsert, remove } from './store.js';
 import { HUES, hueOf, truncate } from './format.js';
 import { toast } from './notify.js';
+import { avatarIdFor, kingBadge, ROYAL_AVATARS } from './avatars.js';
 import { renderBox } from './box.js';
 import { renderAlerts } from './alerts.js';
 import { renderPersonal } from './personal.js';
@@ -69,12 +70,26 @@ function agentCard(a, { onSaved, onCancel } = {}) {
   const harness = h('select.select', { 'aria-label': 'Harness' },
     HARNESS.map(([v, l]) => h('option', { value: v, selected: v === (a.harness || (dshOk ? 'dsh' : 'mock')), disabled: v === 'dsh' && !dshOk }, l + (v === 'dsh' && !dshOk ? ' (not installed)' : ''))));
   const hint = !dshOk ? h('div.ac-hint.micro', null, 'dsh is not on this box’s PATH, so the tool harness is off.') : null;
+  let avatar = avatarIdFor(a);
+  const orb = h('span.ac-orb', null, kingBadge(a, 24));
+  const crests = ROYAL_AVATARS.map(({ id, label }) => h('button.ac-crest', {
+    type: 'button', title: label, 'aria-label': label, 'aria-pressed': String(avatar === id),
+    onclick: (event) => {
+      if (avatar === id) return;
+      avatar = id;
+      clear(orb).append(kingBadge(id, 24));
+      crests.forEach(button => button.setAttribute('aria-pressed', String(button === event.currentTarget)));
+      markDirty();
+    },
+  }, kingBadge(id, 20)));
   const swatches = HUES.map((x) => h('button', { class: 'swatch' + (x === hue ? ' on' : ''), 'data-hue': x, title: x, 'aria-label': x, onclick: () => { hue = x; card.dataset.hue = x; swatches.forEach((s) => s.classList.toggle('on', s.dataset.hue === x)); markDirty(); } }));
   const save = h('button.btn.sm.ink', { disabled: !dirty, onclick: doSave }, icon('check', 13), isNew ? 'Seat agent' : 'Save');
   let armed = 0;
   const delBtn = h('button.btn.sm.ghost.danger', { onclick: doDelete }, icon('trash', 13), isNew ? 'Cancel' : 'Remove');
   const card = h('div.agent-card.card', { 'data-hue': hue },
-    h('div.ac-top', null, h('span.ac-orb'), h('div.ac-names', null, name, role)),
+    h('div.ac-top', null, orb, h('div.ac-names', null, name, role)),
+    h('div.ac-row.ac-avatars', null, h('span.micro', null, 'crest'),
+      h('div.ac-crests', { role: 'group', 'aria-label': 'Agent crest' }, crests)),
     h('div.ac-row', null, h('span.micro', null, 'hue'), h('div.swatches', null, swatches)),
     h('div.field', null, h('span.micro', null, 'persona'), persona),
     h('div.ac-grid', null, h('label.field', null, h('span.micro', null, 'model'), model), h('label.field', null, h('span.micro', null, 'harness'), harness)),
@@ -85,7 +100,7 @@ function agentCard(a, { onSaved, onCancel } = {}) {
   [name, role, persona].forEach((x) => x.addEventListener('input', markDirty));
   [model, harness].forEach((x) => x.addEventListener('change', markDirty));
   async function doSave() {
-    const body = { name: name.value.trim() || 'Agent', role: role.value.trim(), persona: persona.value, model_id: model.value, harness: harness.value, hue };
+    const body = { name: name.value.trim() || 'Agent', role: role.value.trim(), persona: persona.value, model_id: model.value, harness: harness.value, hue, avatar };
     save.disabled = true;
     try {
       const r = isNew ? await post('/api/agents', body) : await patch(`/api/agents/${enc(a.id)}`, body);

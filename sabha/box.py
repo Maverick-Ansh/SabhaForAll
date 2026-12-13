@@ -46,6 +46,11 @@ from sabha import catalog  # noqa: E402  (standard library only, like this file)
 def _base() -> str:
     if os.environ.get("SABHA_BASE"):
         return os.environ["SABHA_BASE"]
+    # The platform's own environment first: a stray /kaggle/working on Colab must not move the data.
+    if any(k.startswith("KAGGLE_") for k in os.environ) and os.path.isdir("/kaggle/working"):
+        return "/kaggle/working"
+    if any(k.startswith("COLAB_") for k in os.environ) and os.path.isdir("/content"):
+        return "/content"
     for d in ("/kaggle/working", "/content"):
         if os.path.isdir(d):
             return d
@@ -355,6 +360,8 @@ def import_secrets() -> list[str]:
 
 
 def gpus() -> list[dict]:
+    if os.environ.get("SABHA_FORCE_CPU") == "1":  # treat the box as GPU-less everywhere: printout, layout, the app's panel
+        return []
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=30).stdout
@@ -373,22 +380,25 @@ def gpus() -> list[dict]:
 
 def _as_model(srv: dict) -> dict:
     """A layout.json server -> the dict the supervisor and serve.sh use."""
-    gp = [int(x) for x in srv.get("gpus") or [0]]
-    m = {"role": srv["role"], "name": srv.get("name") or f"{srv.get('label') or srv['hf']} ({srv['role']})", "hf": srv["hf"],
+    gp = [int(x) for x in (srv.get("gpus") if srv.get("gpus") is not None else [0])]
+    m = {"role": srv["role"], "engine": srv.get("engine") or "vllm", "name": srv.get("name") or f"{srv.get('label') or srv['hf']} ({srv['role']})", "hf": srv["hf"],
          "gpu": ",".join(map(str, gp)), "gpus": gp, "tp": int(srv.get("tp") or len(gp)), "port": int(srv.get("port") or catalog.PORTS.get(srv["role"], 8003)),
          "util": f"{float(srv.get('util') or 0.9):.2f}", "ctx": int(srv.get("ctx") or 32768), "seqs": int(srv.get("seqs") or 8),
          "dtype": srv.get("dtype") or "float16", "tool_parser": srv.get("tool_parser", "qwen3_xml"),
          "reasoning_parser": srv.get("reasoning_parser", "qwen3"), "mm": bool(srv.get("mm", True)),
          "no_think": bool(srv.get("no_think", True)), "label": srv.get("label") or srv["hf"].split("/")[-1]}
-    m["sig"] = "|".join(str(m[k]) for k in ("hf", "gpu", "tp", "util", "ctx", "seqs", "dtype", "tool_parser", "reasoning_parser", "mm"))
+    m["sig"] = "|".join(str(m[k]) for k in ("engine", "hf", "gpu", "tp", "util", "ctx", "seqs", "dtype", "tool_parser", "reasoning_parser", "mm"))
     return m
 
 
 def default_servers(ok: list[dict]) -> list[dict]:
-    """First boot: the catalog's default preset for these GPUs (or SABHA_PRESET=dual9b|27b|dual14b|balanced)."""
+    """First boot: the catalog's default preset for this hardware (or SABHA_PRESET=<preset id or word>, e.g.
+    dual9b | 27b | dual14b | balanced | architect | coder | fast | pair | cpu-9b)."""
     pre = catalog.presets(ok)
     pick = pre[0] if pre else None
     want = (os.environ.get("SABHA_PRESET") or "").strip().lower()
+    if want in ("dual9b", "2x9b", "auto") and len(ok) < 2:
+        want = ""  # older notebooks always set dual9b: on one GPU, a TPU or the CPU it means "pick for me"
     if want and pre:
         for p in pre:
             pid = (p.get("id") or "").lower()
@@ -402,7 +412,7 @@ def default_servers(ok: list[dict]) -> list[dict]:
     servers = [dict(x) for x in pick["servers"]] if pick else []
     for srv in servers:
         hf = os.environ.get("SABHA_DEEP_MODEL" if srv["role"] == "deep" else "SABHA_READER_MODEL")
-        if hf and hf != srv["hf"]:
+        if hf and hf != srv["hf"] and srv.get("engine", "vllm") == "vllm":
             m = catalog.entry(hf) or {"hf": hf, "label": hf.split("/")[-1], "family": catalog.family_of(hf), "weights_gib": 9,
                                       "kv_kib": 32, "min_sm": 75, "max_ctx": 32768}
             srv.update({k: v for k, v in catalog.server(srv["role"], m, {"gpus": srv["gpus"], "tp": srv["tp"], "util": srv["util"],
@@ -433,7 +443,7 @@ def my_default(have: set) -> list[dict]:
             except Exception:  # noqa: BLE001 (no default saved yet, or offline: Sabha's preset)
                 doc = None
     servers = [x for x in ((doc or {}).get("servers") or []) if isinstance(x, dict) and x.get("hf") and x.get("role")
-               and set(x.get("gpus") or [0]) <= have] if isinstance(doc, dict) else []
+               and set(x.get("gpus") if x.get("gpus") is not None else [0]) <= have] if isinstance(doc, dict) else []
     return servers
 
 
@@ -441,24 +451,66 @@ def layout(g: list[dict]) -> tuple[list[dict], str]:
     """(models to serve, problem). The saved layout (the app's Models panel) when it fits these GPUs, else the default."""
     if os.environ.get("SABHA_MODELS", "1") == "0" or box_mode() == "coordinator":
         return [], ""
-    if not g:
-        return [], ("No GPU found. In the notebook: Settings > Accelerator > GPU T4 x2, then run the cell again. "
-                    "(To start only the hub, for models behind an API, set SABHA_MODELS=0.)")
-    if any("P100" in x["name"] for x in g):
-        return [], ("This session has a P100, which the model server (vLLM) no longer supports. "
-                    "Settings > Accelerator > GPU T4 x2, then run the cell again.")
+    if os.environ.get("SABHA_FORCE_CPU") == "1":
+        g = []
+    # No GPU (a TPU or CPU runtime) and Kaggle's P100 are served by Ollama: see catalog.presets.
     ok = [x for x in g if x["mem_mb"] >= 14000]
-    if not ok:
+    if g and not ok:
         return [], f"The GPU has {g[0]['mem_mb']} MB of memory; the models need a 15 GB card (a T4 or larger)."
     have = {x["index"] for x in ok}
-    saved = [x for x in (read_json(LAYOUT, {}) or {}).get("servers") or []
-             if isinstance(x, dict) and x.get("hf") and x.get("role") and set(x.get("gpus") or [0]) <= have]
-    mine = [] if saved else my_default(have)
+    old_gpu = bool(ok) and min(catalog.gpu_sm(x["name"]) for x in ok) < 75
+
+    def usable(x):  # a saved server that fits this hardware (vLLM needs a GPU it supports)
+        gp = set(x.get("gpus") if x.get("gpus") is not None else [0])
+        eng = x.get("engine") or "vllm"
+        return (isinstance(x, dict) and x.get("hf") and x.get("role") and gp <= have
+                and not (eng == "vllm" and (not ok or old_gpu)) and not (eng == "ollama" and not ok and gp))
+
+    saved = [x for x in (read_json(LAYOUT, {}) or {}).get("servers") or [] if isinstance(x, dict) and usable(x)]
+    mine = [] if saved else [x for x in my_default(have) if usable(x)]
     servers = saved or mine or default_servers(ok)
+    if not servers:
+        return [], "No model fits this box. Set SABHA_MODELS=0 to run the hub with models behind an API."
     if not saved and servers:
         write_json(LAYOUT, {"servers": servers, "ts": time.time(),
-                            "by": "your default (Nirmana)" if mine else "default for " + ", ".join(x["name"] for x in ok)})
+                            "by": "your default (Nirmana)" if mine else "default for " + (", ".join(x["name"] for x in ok) or "the CPU")})
     return [_as_model(x) for x in servers], ""
+
+
+def where(m: dict) -> str:
+    """'GPU 0', 'GPUs 0,1' or 'the CPU', for labels."""
+    gp = m.get("gpus") or []
+    return "the CPU" if not gp else ("GPU " if len(gp) == 1 else "GPUs ") + ",".join(map(str, gp))
+
+
+def profile(g: list[dict], models: list[dict]) -> list[str]:
+    """What this box is and what it serves, in plain lines for the notebook cell."""
+    if os.environ.get("SABHA_FORCE_CPU") == "1":
+        g = []
+    ok = [x for x in g if x["mem_mb"] >= 14000]
+    h = catalog.host_info(ok)
+    plat = {"colab": "Colab", "kaggle": "Kaggle"}.get(h["platform"], "This machine")
+    if g:
+        count: dict[str, int] = {}
+        for x in g:
+            count[x["name"]] = count.get(x["name"], 0) + 1
+        hw = ", ".join(f"{n}x {k} ({next(x['mem_mb'] for x in g if x['name'] == k) / 1024:.0f} GB, compute "
+                       f"{catalog.gpu_sm(k) / 10:.1f})" for k, n in count.items())
+    else:
+        hw = "no GPU (" + ("a TPU runtime: the models run on its CPU cores" if h["accel"] == "tpu" else "a CPU runtime") + ")"
+    lines = [f"Hardware: {plat} | {hw} | {h['ram_gb']:.0f} GB RAM | {h['cores']} CPU cores | {h['disk_gb']} GB disk free"]
+    if any(m.get("engine") == "ollama" for m in models):
+        why = ("vLLM has no kernels for this GPU's compute capability" if ok and min(catalog.gpu_sm(x["name"]) for x in ok) < 75
+               else "SABHA_ENGINE=ollama" if ok else "no GPU, so the models run on the CPU: expect a few words per second")
+        lines.append(f"Engine: Ollama, 4-bit GGUF ({why})")
+    elif models:
+        lines.append("Engine: vLLM (fast batched GPU serving)")
+    for m in models:
+        lines.append(f"  {m['role']:<7} {m['label']} | {m['ctx'] // 1024}k context | " + where(m))
+    alts = [p["id"] for p in catalog.presets(ok, h)[1:]]
+    if alts:
+        lines.append("Other layouts that fit (SABHA_PRESET=<id> before Cell 1, or the app's Models panel): " + ", ".join(alts))
+    return lines
 
 
 # ---------------------------------------------------------------- up (the notebook cell)
@@ -551,6 +603,11 @@ def up() -> str:
     say("Sabha box: " + (", ".join(f"GPU {x['index']} {x['name']}" for x in g) or "no GPU") +
         (" | models: " + ", ".join(m["name"] for m in models) if models else " | no model servers"))
     try:
+        for line in profile(g, models):
+            say(line)
+    except Exception as e:  # never let the printout stop the boot
+        say(f"(hardware summary unavailable: {type(e).__name__})")
+    try:
         import aiohttp  # noqa: F401
     except ImportError:
         say("Installing aiohttp (the hub's only dependency)...")
@@ -627,12 +684,17 @@ class Boot:
     def __init__(self, g: list[dict], models: list[dict]):
         self.lock = threading.Lock()
         self.d = {"pid": os.getpid(), "started": time.time(), "stage": "setup", "ready": False, "note": "", "gpus": g,
-                  "steps": [{"id": "tools", "short": "tools", "label": "Agent tools: Node 24, dsh, vLLM", "status": "running",
-                             "detail": "", "since": time.time(), "secs": 0, "expect_s": 300}] +
-                           [{"id": "model:" + m["role"], "short": m["role"], "label": f"{m['name']} on GPU {m['gpu']}",
-                             "status": "waiting", "detail": "waits for the tools", "since": time.time(), "secs": 0,
-                             "expect_s": 600, "model": m["hf"], "port": m["port"]} for m in models]}
+                  "steps": [{"id": "tools", "short": "tools", "status": "running", "detail": "", "since": time.time(), "secs": 0,
+                             "label": "Agent tools: Node 24, dsh" + (", vLLM" if any(m.get("engine") != "ollama" for m in models) else ""),
+                             "expect_s": 300}] + [self._model_step(m) for m in models]}
         self.save()
+
+    @staticmethod
+    def _model_step(m: dict) -> dict:
+        ollama = m.get("engine") == "ollama"
+        return {"id": "model:" + m["role"], "short": m["role"], "label": f"{m['name']} on {where(m)}", "status": "waiting",
+                "detail": "Ollama downloads and loads it" if ollama else "waits for the tools", "since": time.time(), "secs": 0,
+                "expect_s": 300 if ollama else 600, "model": m["hf"], "port": m["port"]}
 
     def step(self, sid: str, **fields) -> None:
         with self.lock:
@@ -649,8 +711,7 @@ class Boot:
         """A step for model m (a model switched in the app gets a fresh step; the old one is replaced)."""
         sid = "model:" + m["role"]
         with self.lock:
-            fresh = {"id": sid, "short": m["role"], "label": f"{m['name']} on GPU {m['gpu']}", "status": "waiting",
-                     "detail": "waits for the tools", "since": time.time(), "secs": 0, "expect_s": 600, "model": m["hf"], "port": m["port"]}
+            fresh = self._model_step(m)
             for i, s in enumerate(self.d["steps"]):
                 if s["id"] == sid:
                     if s.get("model") != m["hf"] or s.get("label") != fresh["label"]:
@@ -727,7 +788,10 @@ def prefetch(boot: Boot, m: dict, done: threading.Event) -> None:
     vLLM downloads whatever is missing when it starts)."""
     sid = "model:" + m["role"]
     try:
-        if port_up(m["port"]):
+        if model_up(m):
+            return
+        if m.get("engine") == "ollama":  # ollama_serve.sh pulls the GGUF itself (its log shows the progress)
+            boot.step(sid, status="downloading", detail="Ollama downloads the weights when its server starts")
             return
         boot.step(sid, status="downloading", detail="downloading the weights")
         code = "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])"
@@ -747,9 +811,27 @@ def prefetch(boot: Boot, m: dict, done: threading.Event) -> None:
         done.set()
 
 
+def model_up(m: dict) -> bool:
+    """The role answers. vLLM: its port is open (it opens once the model is loaded). Ollama: its port opens
+    before the pull, so the role counts as up once ollama_serve.sh has pulled, warmed and named the model."""
+    if m.get("engine") != "ollama":
+        return port_up(m["port"])
+    if not port_up(m["port"]):
+        return False
+    try:
+        tags = http_json("GET", f"http://127.0.0.1:{m['port']}/api/tags", timeout=4) or {}
+    except Exception:
+        return False
+    return any((x.get("name") or "").split(":")[0] == m["role"] for x in tags.get("models") or [])
+
+
 def start_server(m: dict) -> None:
     role = m["role"]
-    if find(f"serve.sh {role} ") or port_up(m["port"]):
+    if find(f"serve.sh {role} ") or model_up(m):
+        return
+    if m.get("engine") == "ollama":
+        spawn(["bash", os.path.join(APP, "scripts", "ollama_serve.sh"), role, str(m["port"]), m["hf"], str(m["ctx"]),
+               m["gpu"] or "cpu"], os.path.join(LOGS, f"{role}.serve.log"), env=box_env())
         return
     env = box_env()
     env.update(SABHA_TOOL_PARSER=m.get("tool_parser") or "", SABHA_REASONING_PARSER=m.get("reasoning_parser") or "",
@@ -764,6 +846,7 @@ def stop_server(role: str, port: int) -> None:
     if pid:
         kill_group(pid, 2)
     subprocess.run(["bash", os.path.join(APP, "sabha", "research", "serve.sh"), "stop", role], check=False)
+    subprocess.run(["bash", os.path.join(APP, "scripts", "ollama_serve.sh"), "stop", role], check=False)
     for _ in range(30):
         if not port_up(port):
             break
@@ -772,8 +855,11 @@ def stop_server(role: str, port: int) -> None:
 
 
 def last_log_line(role: str) -> str:
-    """The newest line of the vLLM log, without colour codes and the "(APIServer pid=1) INFO 11-16 12:00:00 [x.py:1]" prefix."""
-    for line in reversed(tail(os.path.join(LOGS, f"{role}.vllm.log"), 3000).splitlines()):
+    """The newest line of the role's engine log (vLLM or Ollama), without colour codes and the
+    "(APIServer pid=1) INFO 11-16 12:00:00 [x.py:1]" prefix."""
+    logs = [os.path.join(LOGS, f"{role}.{e}.log") for e in ("vllm", "ollama")]
+    newest = max(logs, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+    for line in reversed(tail(newest, 3000).replace("\r", "\n").splitlines()):
         line = ANSI.sub("", line).strip()
         line = LOG_PREFIX.sub("", line).strip() or line
         if len(line) > 12:
@@ -801,7 +887,8 @@ def register(models: list[dict], token: str) -> bool:
         url = f"http://127.0.0.1:{m['port']}/v1"
         want = {"name": m["name"], "base_url": url, "served_name": m["role"], "context_window": m["ctx"],
                 "extra_body": NO_THINK if m.get("no_think") else {},
-                "notes": f"{m['hf']} on GPU {m['gpu']}, started by the box launcher"}
+                "notes": f"{m['hf']} on {'GPU ' + m['gpu'] if m.get('gpus') else 'the CPU'}"
+                         f"{' (Ollama)' if m.get('engine') == 'ollama' else ''}, started by the box launcher"}
         x = mine(m["role"])
         if x is None:
             x = http_json("POST", hub + "/api/models", {"kind": "chat", **want}, token=token)
@@ -853,7 +940,7 @@ def supervise() -> int:
             lead_role, lead_ev = prior
             def wait_shared() -> None:
                 sid = "model:" + m["role"]
-                if not port_up(m["port"]):
+                if not model_up(m):
                     boot.step(sid, status="downloading", detail=f"sharing weight download with {lead_role}")
                     lead_ev.wait(1500)
                     boot.step(sid, detail=f"weights on disk ({cache_gb(m['hf']):.1f} GB)")
@@ -866,7 +953,8 @@ def supervise() -> int:
     for m in models:
         fetch(m)
     setup_ok: list[bool] = []
-    threading.Thread(target=lambda: setup_ok.append(run_setup(boot, bool(models))), daemon=True).start()
+    want_vllm = any(m["engine"] == "vllm" for m in models)
+    threading.Thread(target=lambda: setup_ok.append(run_setup(boot, want_vllm)), daemon=True).start()
 
     registered, launched, t_end = False, {}, time.time() + 12 * 3600  # launched: role -> signature of what runs
     layout_mtime = os.path.getmtime(LAYOUT) if os.path.exists(LAYOUT) else 0
@@ -905,24 +993,24 @@ def supervise() -> int:
             boot.d["stage"] = "failed"
             boot.d["note"] = "The tools did not install. Run the notebook cell again to retry. Details: " + boot.get("tools").get("detail", "")
             for m in models:
-                if not port_up(m["port"]):
+                if not model_up(m):
                     boot.step("model:" + m["role"], status="failed", detail="the tools did not install")
             boot.save()
             say("[boot] setup failed: " + boot.get("tools").get("detail", ""))
             return 1
         for m in models:
             sid, role = "model:" + m["role"], m["role"]
-            if port_up(m["port"]) and launched.get(role) in (None, m["sig"]):
+            if model_up(m) and launched.get(role) in (None, m["sig"]):
                 if boot.get(sid).get("status") != "ready":
                     boot.step(sid, status="ready", detail="ready")
                     say(f"[boot] {role} is ready ({m['hf']})")
                 launched.setdefault(role, m["sig"])
                 continue
-            if not setup_ok or not fetched.get(role, threading.Event()).is_set():
-                continue
+            if (m["engine"] == "vllm" and not setup_ok) or not fetched.get(role, threading.Event()).is_set():
+                continue  # Ollama needs none of the tools: it starts while they install
             if role not in launched or not find(f"serve.sh {role} "):
                 if role not in launched and any(o is not m and set(o["gpus"]) & set(m["gpus"]) and o["role"] in launched
-                                                and not port_up(o["port"]) for o in models):
+                                                and not model_up(o) for o in models):
                     continue  # two servers on one GPU: the second starts after the first is up (both profile memory)
                 start_server(m)
                 launched[role] = m["sig"]
@@ -956,6 +1044,7 @@ def stop() -> None:
             kill_group(pid, 2)
         subprocess.run(["bash", os.path.join(APP, "sabha", "research", "serve.sh"), "stop", role], check=False)
         subprocess.run(["bash", os.path.join(APP, "scripts", "llamacpp_serve.sh"), "stop", role], check=False)
+        subprocess.run(["bash", os.path.join(APP, "scripts", "ollama_serve.sh"), "stop", role], check=False)
     say("stopped the model servers. A research run, if any, is stopped from the app (or it ends on its own).")
 
 

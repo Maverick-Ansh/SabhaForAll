@@ -1,15 +1,14 @@
-// Cute little-king & royal mini-SVG badges for Sabha agents (replaces plain colored balls).
 import { h } from './dom.js';
 
 export const ROYAL_AVATARS = [
-  { id: 'crown', label: 'Little King' },
-  { id: 'tiara', label: 'Lotus Crown' },
-  { id: 'knight', label: 'Little Knight' },
-  { id: 'owl', label: 'Royal Owl' },
-  { id: 'wizard', label: 'Star Wizard' },
-  { id: 'tinker', label: 'Royal Builder' },
-  { id: 'compass', label: 'Royal Scout' },
-  { id: 'shield', label: 'Royal Crest' },
+  { id: 'crown', label: 'Sovereign Halo' },
+  { id: 'tiara', label: 'Lotus Prism' },
+  { id: 'knight', label: 'Aegis Visor' },
+  { id: 'owl', label: 'Oracle Noctis' },
+  { id: 'wizard', label: 'Astral Weaver' },
+  { id: 'tinker', label: 'Chrono Architect' },
+  { id: 'compass', label: 'Nova Wayfinder' },
+  { id: 'shield', label: 'Vanguard Crest' },
 ];
 
 const BY_NAME = {
@@ -35,73 +34,126 @@ export function avatarIdFor(agent) {
   return ROYAL_AVATARS[sum % ROYAL_AVATARS.length].id;
 }
 
-function shapes(id) {
-  if (id === 'tiara') {
-    return [
-      h('path', { d: 'M4 17.5L6.5 9.5L12 13L17.5 9.5L20 17.5Z', fill: 'currentColor', 'fill-opacity': '.24', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }),
-      h('path', { d: 'M12 5.5L14.3 10.5L12 13L9.7 10.5Z', fill: 'currentColor' }),
-      h('path', { d: 'M4.5 19.5H19.5', stroke: 'currentColor', 'stroke-width': '1.9', 'stroke-linecap': 'round' }),
-      h('circle', { cx: '6.3', cy: '8.2', r: '1.2', fill: 'currentColor' }),
-      h('circle', { cx: '17.7', cy: '8.2', r: '1.2', fill: 'currentColor' }),
-    ];
+const palette = {
+  crown: ['#fff2aa', '#ffac47'],
+  tiara: ['#ffccf5', '#f464bc'],
+  knight: ['#adeeff', '#498aff'],
+  owl: ['#ffeb94', '#ff805d'],
+  wizard: ['#f1caff', '#a16aff'],
+  tinker: ['#a1ffe3', '#12d7ad'],
+  compass: ['#c1ffff', '#26cffa'],
+  shield: ['#cdceff', '#8375ff'],
+};
+
+const dark = '#101331';
+const path = (d, fill, stroke, width = 1) =>
+  h('path', { d, fill, stroke, 'stroke-width': width });
+const dot = (cx, cy, r, fill, stroke, width = 1) =>
+  h('circle', { cx, cy, r, fill, stroke, 'stroke-width': width });
+const spark = (x, y, scale = 1) => h('g', { transform: `translate(${x} ${y}) scale(${scale})` },
+  path('M0-4L1-1 4 0 1 1 0 4-1 1-4 0-1-1Z', 'white'));
+
+function artwork(id, glass, light, accent) {
+  const crystal = (d) => path(d, glass, light, .85);
+  const line = (d, width = 1) => path(d, 'none', light, width);
+  switch (id) {
+    case 'crown':
+      return [
+        crystal('M4 10L11 15 16 6 21 15 28 10 24 22Q16 20 8 22Z'),
+        path('M4 10L11 15 8 22ZM16 6V21L11 15ZM28 10L24 22 21 15Z', light),
+        path('M11 15L16 21 21 15 16 17Z', dark),
+        line('M7 24Q16 21 25 24', 1.8),
+        path('M16 2L18 4 16 6 14 4ZM5 6L7 8 5 10 3 8ZM27 6L29 8 27 10 25 8Z', light),
+        spark(16, 15, .78),
+      ];
+    case 'tiara':
+      return [
+        crystal('M16 25Q5 24 3 13Q12 13 16 25Q20 13 29 13Q27 24 16 25Z'),
+        h('g', { opacity: .85 }, crystal('M16 24Q6 19 8 7Q16 10 16 24Q16 10 24 7Q26 19 16 24Z')),
+        crystal('M16 3Q7 14 16 23Q25 14 16 3Z'),
+        path('M16 5V21Q9 14 16 5Z', light),
+        dot(16, 17, 4, dark, accent), spark(16, 17),
+        line('M8 24L16 27 24 24', 1.5),
+      ];
+    case 'knight':
+      return [
+        crystal('M13 12L6 3 14 7 16 12 18 7 26 3 19 12Z'),
+        crystal('M5 14L9 9 16 6 23 9 27 14 24 23 16 29 8 23Z'),
+        path('M16 6L9 9 5 14 16 17ZM16 19L24 16 23 22 16 28Z', light),
+        path('M5 12L16 16 27 12 24 19 19 20 16 28 13 20 8 19Z', dark),
+        path('M7 15L16 17 25 15 22 18 16 19 10 18Z', '#89ffff'),
+        line('M16 8V14M16 21V25', 1.5),
+      ];
+    case 'owl':
+      return [
+        crystal('M5 5L16 10 27 5 25 15 28 24 22 21 16 28 10 21 4 24 7 15Z'),
+        path('M6 7L16 12 26 7 22 19 16 24 10 19Z', dark),
+        line('M7 17L6 21 10 18M25 17L26 21 22 18M12 21L16 25 20 21'),
+        [11, 21].map(x => [
+          dot(x, 14, 4.6, dark, light, 1.45), dot(x, 14, 2.6, accent),
+          dot(x, 14, 1.45, dark), dot(x + .7, 13, .75, 'white'),
+        ]),
+        path('M13.5 18L16 16 18.5 18 16 22Z', light),
+      ];
+    case 'wizard':
+      return [
+        crystal('M5 24L13 8 22 3 19 10 26 23 16 28Z'),
+        path('M13 8L22 3 16 11 5 24Z', light),
+        path('M10 23Q16 6 22 23L16 27Z', dark, accent),
+        spark(16, 20, .85),
+        line('M10 16C-10 30 27 23 29 14Q29 11 22 13', 1.6),
+        spark(7, 10, .77), spark(25, 8, .63), dot(25, 19, 1.65, light),
+      ];
+    case 'tinker':
+      return [
+        ...[0, 60, 120].map(angle => h('g', { transform: `rotate(${angle} 16 16)` },
+          h('ellipse', { cx: 16, cy: 16, rx: 6.8, ry: 13, stroke: glass, 'stroke-width': 1.65 }),
+          dot(16, 3, 1.85, light, dark, .65))),
+        crystal('M16 9L22 12.5V19.5L16 23 10 19.5V12.5Z'),
+        path('M10 13L16 16 22 13V19L16 23 10 19Z', dark),
+        dot(16, 16, 3.6, accent), dot(16, 16, 2.2, 'white'),
+      ];
+    case 'compass':
+      return [
+        dot(16, 16, 12.5, 'none', accent), dot(16, 16, 10.5, 'none', light, .65),
+        ...[0, 90, 180, 270].map(angle => h('g', { transform: `rotate(${angle} 16 16)` },
+          line('M13 3L13.5 5M19 3L18.5 5'),
+          path('M16 13L8 8 13 16Z', accent),
+          crystal('M16 2L19 13 16 16 13 13Z'), path('M16 2V16L13 13Z', light))),
+        dot(16, 16, 3.2, dark, light), dot(16, 16, 1.45, 'white'),
+      ];
+    case 'shield':
+      return [
+        crystal('M16 3L28 8 25 21 16 29 7 21 4 8Z'),
+        path('M16 3V29L7 21 4 8Z', light),
+        path('M16 6L25 10 23 19 16 25 9 19 7 10Z', dark),
+        path('M8 11L16 16 24 11 23 16 16 22 9 16Z', glass),
+        line('M16 7V24M9 17L16 12 23 17M8 11L16 17 24 11'),
+        spark(16, 15, 1.25),
+      ];
   }
-  if (id === 'knight') {
-    return [
-      h('path', { d: 'M9 4.5C11.5 3 15 3.5 16.5 5.5', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', fill: 'none' }),
-      h('path', { d: 'M6 12.5C6 8.6 8.7 6 12 6C15.3 6 18 8.6 18 12.5V17.5C18 18.6 17.1 19.5 16 19.5H8C6.9 19.5 6 18.6 6 17.5Z', fill: 'currentColor', 'fill-opacity': '.22', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }),
-      h('path', { d: 'M8.5 12.8H15.5M12 11.2V16', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round' }),
-    ];
-  }
-  if (id === 'owl') {
-    return [
-      h('path', { d: 'M7 7L9.5 5L12 6.8L14.5 5L17 7', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
-      h('rect', { x: '5.5', y: '7.5', width: '13', height: '12', rx: '6', fill: 'currentColor', 'fill-opacity': '.22', stroke: 'currentColor', 'stroke-width': '1.7' }),
-      h('circle', { cx: '9.6', cy: '12.6', r: '1.6', fill: 'currentColor' }),
-      h('circle', { cx: '14.4', cy: '12.6', r: '1.6', fill: 'currentColor' }),
-      h('path', { d: 'M11 15.2L12 16.6L13 15.2Z', fill: 'currentColor' }),
-    ];
-  }
-  if (id === 'wizard') {
-    return [
-      h('path', { d: 'M5 17.8L11.6 4.8L18.5 17.8Z', fill: 'currentColor', 'fill-opacity': '.22', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }),
-      h('path', { d: 'M3.5 18.2Q12 20.5 20.5 18.2', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' }),
-      h('circle', { cx: '12', cy: '13', r: '1.35', fill: 'currentColor' }),
-      h('circle', { cx: '17.6', cy: '6.8', r: '1.1', fill: 'currentColor' }),
-    ];
-  }
-  if (id === 'tinker') {
-    return [
-      h('path', { d: 'M6 9L9 6L12 8.2L15 6L18 9', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
-      h('circle', { cx: '12', cy: '14', r: '4.5', fill: 'currentColor', 'fill-opacity': '.22', stroke: 'currentColor', 'stroke-width': '1.7' }),
-      h('circle', { cx: '12', cy: '14', r: '1.7', fill: 'currentColor' }),
-      h('path', { d: 'M12 8.4V9.5M12 18.5V19.6M6.4 14H7.5M16.5 14H17.6', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round' }),
-    ];
-  }
-  if (id === 'compass') {
-    return [
-      h('circle', { cx: '12', cy: '12.5', r: '7.2', fill: 'currentColor', 'fill-opacity': '.18', stroke: 'currentColor', 'stroke-width': '1.6' }),
-      h('path', { d: 'M12 7.5L13.7 11L17.2 12.5L13.7 14L12 17.5L10.3 14L6.8 12.5L10.3 11Z', fill: 'currentColor' }),
-      h('circle', { cx: '12', cy: '3.6', r: '1.1', fill: 'currentColor' }),
-    ];
-  }
-  if (id === 'shield') {
-    return [
-      h('path', { d: 'M12 4.2L18.5 6.8V12.2C18.5 16.2 15.8 18.9 12 20.2C8.2 18.9 5.5 16.2 5.5 12.2V6.8Z', fill: 'currentColor', 'fill-opacity': '.22', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }),
-      h('path', { d: 'M9 12.5L10.4 9.5L12 11.2L13.6 9.5L15 12.5Z', fill: 'currentColor' }),
-    ];
-  }
-  // default: cute little King's Crown with 3 round jewel tips
-  return [
-    h('path', { d: 'M4.2 16.8L5.5 8.8L9.6 12.4L12 7.2L14.4 12.4L18.5 8.8L19.8 16.8Z', fill: 'currentColor', 'fill-opacity': '.28', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }),
-    h('path', { d: 'M5 19.3H19', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' }),
-    h('circle', { cx: '5.3', cy: '7.4', r: '1.35', fill: 'currentColor' }),
-    h('circle', { cx: '12', cy: '5.6', r: '1.5', fill: 'currentColor' }),
-    h('circle', { cx: '18.7', cy: '7.4', r: '1.35', fill: 'currentColor' }),
-  ];
 }
 
+// SVG paint servers share a document-wide namespace, including across repeated messages.
+let serial = 0;
 export function kingBadge(agentOrId, size = 16) {
-  const id = typeof agentOrId === 'string' ? agentOrId : avatarIdFor(agentOrId);
+  const key = typeof agentOrId === 'string' ? agentOrId : avatarIdFor(agentOrId);
+  const id = Object.hasOwn(palette, key) ? key : 'crown';
+  const [light, accent] = palette[id];
+  const uid = 'sba' + (++serial).toString(36);
+  const stop = (offset, color, opacity = 1) =>
+    h('stop', { offset, 'stop-color': color, 'stop-opacity': opacity });
+  const defs = h('defs', null,
+    h('linearGradient', { id: uid + 'p', x2: '85%', y2: '100%' },
+      stop(0, 'white'), stop(.28, light), stop(.52, accent), stop(.76, 'currentColor'), stop(1, '#85faff')),
+    h('radialGradient', { id: uid + 'g' },
+      stop(0, light, .7), stop(.48, accent, .32), stop(1, 'currentColor', 0)));
   return h('span.king-badge', { 'aria-hidden': 'true' },
-    h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none' }, shapes(id)));
+    h('svg', { width: size, height: size, viewBox: '0 0 32 32', fill: 'none',
+      'stroke-linejoin': 'round', 'stroke-linecap': 'round' },
+      defs, dot(16, 16, 16, `url(#${uid}g)`),
+      h('g.badge-orbit', { opacity: .8 },
+        h('circle', { cx: 16, cy: 16, r: 15, stroke: light, 'stroke-width': .8, 'stroke-dasharray': '24 4 2 7 5 5' }),
+        spark(5.5, 26, .48), dot(27, 6, .9, 'white')),
+      artwork(id, `url(#${uid}p)`, light, accent)));
 }

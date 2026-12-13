@@ -10,12 +10,19 @@ Fit, per server: weights / TP + the KV cache of one full-length request + overhe
 Every number here is an estimate from file sizes and config.json; vLLM has the last word (the boot strip
 shows its log line if it refuses).
 
+Two engines, picked from the hardware (host_info + presets): vLLM on GPUs of compute 7.5 or newer (T4, L4,
+A100, H100), and Ollama (GGUF, prebuilt CUDA and CPU builds) where vLLM cannot run: Kaggle's P100 (compute
+6.0) and sessions with no GPU at all (Colab and Kaggle TPU or CPU runtimes). SABHA_ENGINE=ollama forces
+Ollama on any GPU; SABHA_FORCE_CPU=1 (read by the box) ignores the GPUs.
+
 Measured repo sizes (Hugging Face API from a Kaggle box, 2026-11-17) are in CATALOG. Search results get
 their size from the safetensors metadata (element counts per dtype) and their KV size from config.json.
 """
 from __future__ import annotations
 
+import glob
 import json
+import os
 import re
 import threading
 import time
@@ -48,15 +55,16 @@ FAMILIES = {
 }
 
 # id, label, family, weights GiB (files), KV KiB per token (fp16), min compute capability x10, max context, note
+# (KV = 2 x layers x KV heads x head dim x 2 bytes: Qwen3 14B 40x8x128 -> 160 KiB, Qwen2.5 14B 48x8x128 -> 192 KiB)
 CATALOG = [
     ("Qwen/Qwen3.5-0.8B", "Qwen3.5 0.8B", "qwen3.5", 1.6, 24, 75, 32768, "tiny and fast; too weak for agent work"),
     ("Qwen/Qwen3.5-2B", "Qwen3.5 2B", "qwen3.5", 4.2, 24, 75, 32768, "fast triage; weak as an agent"),
     ("Qwen/Qwen3.5-4B", "Qwen3.5 4B", "qwen3.5", 8.7, 32, 75, 32768, "the default reader: reads papers fast"),
     ("cyankiwi/Qwen3.5-9B-AWQ-4bit", "Qwen3.5 9B (4-bit)", "qwen3.5", 8.4, 32, 75, 32768, "default on T4 (2x on Kaggle 2x T4)"),
     ("Qwen/Qwen3.5-9B", "Qwen3.5 9B", "qwen3.5", 18.0, 32, 75, 32768, "full precision 9B: better than 4-bit, needs 20+ GB"),
-    ("Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", "Qwen2.5 Coder 14B (4-bit)", "qwen2.5", 9.3, 48, 75, 32768,
+    ("Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", "Qwen2.5 Coder 14B (4-bit)", "qwen2.5", 9.3, 192, 75, 32768,
      "dedicated 14B code specialist; fits on one T4"),
-    ("Qwen/Qwen3-14B-AWQ", "Qwen3 14B (4-bit)", "qwen3", 9.3, 48, 75, 32768,
+    ("Qwen/Qwen3-14B-AWQ", "Qwen3 14B (4-bit)", "qwen3", 9.3, 160, 75, 32768,
      "strong 14B architect & reasoner; fits on one T4"),
     ("cyankiwi/Qwen3.5-27B-AWQ-4bit", "Qwen3.5 27B (4-bit)", "qwen3.5", 18.7, 64, 75, 32768,
      "strong 27B model across both GPUs via TP=2"),
@@ -132,6 +140,137 @@ def _row(row) -> dict:
             "note": note, "curated": True}
 
 
+# ---------------------------------------------------------------- Ollama and the host
+
+# tag, label, family, size GiB (Ollama registry, 4-bit GGUF), KV KiB per token (f16), max context.
+# Sizes measured from the registry manifests on 2026-12-13. Qwen3.5 keeps a KV cache in one layer of four
+# (the rest are linear attention), so its long contexts are cheap.
+OLLAMA = [
+    ("qwen3.5:0.8b", "Qwen3.5 0.8B", "qwen3.5", 1.2, 24, 32768),
+    ("qwen3.5:2b", "Qwen3.5 2B", "qwen3.5", 2.5, 24, 32768),
+    ("qwen3.5:4b", "Qwen3.5 4B", "qwen3.5", 3.1, 32, 32768),
+    ("qwen3.5:9b", "Qwen3.5 9B", "qwen3.5", 6.1, 32, 32768),
+    ("qwen3:14b", "Qwen3 14B", "qwen3", 8.6, 160, 32768),
+    ("qwen2.5-coder:14b", "Qwen2.5 Coder 14B", "qwen2.5", 8.4, 192, 32768),
+    ("qwen3.5:27b", "Qwen3.5 27B", "qwen3.5", 16.3, 64, 32768),
+    ("qwen3.5:35b-a3b", "Qwen3.5 35B-A3B MoE", "qwen3.5", 20.6, 40, 32768),
+]
+OLLAMA_BY_TAG = {r[0]: r for r in OLLAMA}
+OLLAMA_PORT_NOTE = "Ollama serves it at the role's port, model name = the role"
+
+
+def host_info(gpus: list[dict] | None = None) -> dict:
+    """Where this box runs and what it has besides GPUs: platform (colab | kaggle | other), accelerator
+    (gpu | tpu | cpu), system RAM, CPU cores and free disk. Read from /proc and the environment, so it is
+    right on the box itself (the hub and the supervisor both run there)."""
+    env = os.environ
+    ram = 0.0
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    ram = int(line.split()[1]) / 2**20
+                    break
+    except OSError:
+        pass
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cores = os.cpu_count() or 1
+    # The environment first: a stray /kaggle/working folder (any script can make one) proves nothing.
+    if any(k.startswith("KAGGLE_") for k in env):
+        platform = "kaggle"
+    elif any(k.startswith("COLAB_") for k in env):
+        platform = "colab"
+    elif os.path.isdir("/kaggle/input") and not os.path.isdir("/content"):
+        platform = "kaggle"
+    elif os.path.isdir("/content/sample_data"):
+        platform = "colab"
+    else:
+        platform = "other"
+    tpu = (any(k.startswith("TPU_") for k in env) or "COLAB_TPU_ADDR" in env or "XRT_TPU_CONFIG" in env
+           or os.path.exists("/dev/accel0") or bool(glob.glob("/dev/vfio/[0-9]*")))
+    disk = 0.0
+    for d in ("/kaggle/working", "/content", os.path.expanduser("~")):
+        if os.path.isdir(d):
+            try:
+                st = os.statvfs(d)
+                disk = st.f_bavail * st.f_frsize / 2**30
+            except (AttributeError, OSError):
+                pass
+            break
+    accel = "gpu" if gpus else ("tpu" if tpu else "cpu")
+    return {"platform": platform, "accel": accel, "ram_gb": round(ram, 1), "cores": cores, "disk_gb": round(disk)}
+
+
+def ollama_server(role: str, tag: str, gpus: list[dict], host: dict, ctx_want: int = 32768) -> dict:
+    """One layout.json entry served by Ollama: on the given GPUs, or on the CPU when gpus is empty."""
+    _tag, label, fam_id, gib, kv, max_ctx = OLLAMA_BY_TAG[tag]
+    fam = FAMILIES.get(fam_id, FAMILIES["other"])
+    if gpus:
+        budget = sum(g["mem_mb"] for g in gpus) / 1024 * 0.92
+        where = " + ".join(f"GPU {g['index']}" for g in gpus)
+    else:  # the CPU: leave room for the hub, the tools and the page cache
+        budget = max(0.0, host.get("ram_gb", 0) * 0.62 - 1.5)
+        where = f"the CPU ({host.get('cores', '?')} cores, {host.get('ram_gb', 0):.0f} GB RAM)"
+    over = 0.8 + 0.05 * gib
+    ctx = min(ctx_want, max_ctx)
+    while ctx > 8192 and gib + over + kv * ctx / 2**20 > budget:
+        ctx //= 2
+    need = gib + over + kv * ctx / 2**20
+    fits = "yes" if need * 1.15 <= budget else ("tight" if need <= budget else "no")
+    why = (f"{gib:.1f} GB of 4-bit weights on {where}, {max(budget - need, 0):.1f} GB to spare at {ctx // 1024}k context"
+           if fits != "no" else f"too big: needs about {need:.0f} GB, {where} has about {budget:.0f} GB for models")
+    return {"role": role, "engine": "ollama", "hf": tag, "name": f"{label} ({role})", "label": f"{label} (Ollama)",
+            "family": fam_id, "gpus": [g["index"] for g in gpus], "tp": 1, "port": PORTS.get(role, 8003), "util": 0.9,
+            "ctx": int(ctx), "seqs": 4, "dtype": "gguf", "tool_parser": "", "reasoning_parser": "", "mm": False,
+            "no_think": fam["no_think"], "weights_gib": gib, "fits": fits, "why": why}
+
+
+def _ollama_presets(gpus: list[dict], host: dict) -> list[dict]:
+    """Ready layouts served by Ollama: Kaggle's P100 (vLLM has no kernels for compute 6.0), a forced
+    SABHA_ENGINE=ollama, and sessions with no GPU (Colab or Kaggle TPU and CPU runtimes)."""
+    out = []
+
+    def lay(title, why, servers):
+        out.append({"id": re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-"), "title": title, "why": why,
+                    "engine": "ollama", "servers": servers})
+
+    if gpus:
+        g0 = [gpus[0]]
+        if len(gpus) >= 2:
+            lay("Dual 9B (Ollama)", "Two Qwen3.5 9B servers, one per GPU, for the deep and reader agents in parallel",
+                [ollama_server("deep", "qwen3.5:9b", g0, host), ollama_server("reader", "qwen3.5:9b", [gpus[1]], host)])
+        lay("Single GPU 9B (Ollama)", "Qwen3.5 9B (4-bit GGUF) serves every role with 32k context",
+            [ollama_server("deep", "qwen3.5:9b", g0, host)])
+        lay("Architect 14B (Ollama)", "Qwen3 14B (4-bit GGUF) serves every role: stronger reasoning, shorter context",
+            [ollama_server("deep", "qwen3:14b", g0, host, 16384)])
+        lay("Coder 14B (Ollama)", "Qwen2.5 Coder 14B (4-bit GGUF) serves every role: the code specialist",
+            [ollama_server("deep", "qwen2.5-coder:14b", g0, host, 16384)])
+        lay("Fast 4B (Ollama)", "Qwen3.5 4B serves every role: about twice as fast, weaker on hard tasks",
+            [ollama_server("deep", "qwen3.5:4b", g0, host)])
+        return out
+    ram, cores = host.get("ram_gb", 0), host.get("cores", 1)
+    big = ram >= 96 and cores >= 32  # TPU VMs (Colab v5e/v6e, Kaggle v5e-8 / v3-8) have huge RAM and many cores
+    if big:
+        lay("Big CPU MoE (default)", "Qwen3.5 35B-A3B on the CPU: 35B of knowledge, only 3B active per token, so the "
+            "TPU VM's many cores run it at a usable speed (the TPU itself needs JAX, not these servers)",
+            [ollama_server("deep", "qwen3.5:35b-a3b", [], host, 16384)])
+        lay("CPU 9B", "Qwen3.5 9B on the CPU: dense, steadier, a little slower",
+            [ollama_server("deep", "qwen3.5:9b", [], host, 16384)])
+    if ram >= 24:
+        lay("CPU 4B" + ("" if big else " (default)"), "Qwen3.5 4B on the CPU: the best speed and quality balance without a GPU",
+            [ollama_server("deep", "qwen3.5:4b", [], host, 16384)])
+    lay("CPU 2B" + ("" if ram >= 24 else " (default)"), "Qwen3.5 2B on the CPU: answers in seconds on 2 cores; fine for chat, weak as an agent",
+        [ollama_server("deep", "qwen3.5:2b", [], host, 16384)])
+    lay("CPU 0.8B", "Qwen3.5 0.8B on the CPU: the fastest, for quick replies only",
+        [ollama_server("deep", "qwen3.5:0.8b", [], host, 16384)])
+    if not big and ram >= 12:
+        lay("CPU 9B (slow)", "Qwen3.5 9B on the CPU: the strongest that fits, a few words per second",
+            [ollama_server("deep", "qwen3.5:9b", [], host, 8192)])
+    return out
+
+
 # ---------------------------------------------------------------- fit
 
 
@@ -174,13 +313,25 @@ def plan_for(m: dict, gpus: list[dict], share: float = 1.0, ctx_want: int = 3276
     return best[1]
 
 
-def presets(gpus: list[dict]) -> list[dict]:
-    """Ready layouts for this hardware, best first. Each is a list of servers (role, model, plan)."""
-    if not gpus:
-        return []
+def engine_for(gpus: list[dict]) -> str:
+    """vllm on GPUs of compute 7.5+, ollama on older GPUs (Kaggle P100), no GPU, or SABHA_ENGINE=ollama."""
+    if not gpus or min(gpu_sm(g["name"]) for g in gpus) < 75 or os.environ.get("SABHA_ENGINE", "").strip().lower() == "ollama":
+        return "ollama"
+    return "vllm"
+
+
+def presets(gpus: list[dict], host: dict | None = None) -> list[dict]:
+    """Ready layouts for this hardware, best first. Each is a list of servers (role, model, plan).
+
+    Colab and Kaggle combinations: Colab T4 (free), L4, A100 40 GB, A100 80 GB / H100 and the 96 GB RTX PRO
+    6000 go to vLLM; Kaggle 2x T4 to vLLM (one model per GPU); Kaggle P100 to Ollama on the GPU; Colab and
+    Kaggle TPU or CPU runtimes to Ollama on the CPU, sized by RAM and cores."""
+    host = host or host_info(gpus)
+    if engine_for(gpus) == "ollama":
+        return [p for p in _ollama_presets(gpus, host) if _worst(p) != "no"]
+    sm = min(gpu_sm(g["name"]) for g in gpus)
     mem = min(g["mem_mb"] for g in gpus) / 1024
     n = len(gpus)
-    sm = min(gpu_sm(g["name"]) for g in gpus)
     out = []
 
     def lay(title, why, servers):
@@ -218,14 +369,29 @@ def presets(gpus: list[dict]) -> list[dict]:
             [("deep", "cyankiwi/Qwen3.5-35B-A3B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
         if sm >= 80:
             lay("gpt-oss 20B", "OpenAI's open 20B model serves every role", [("deep", "openai/gpt-oss-20b", [gpus[0]["index"]], 1.0)])
-    elif mem >= 20:  # L4 / A10G 24 GB
+    elif mem >= 20:  # Colab L4 (22.5 GB) / A10G 24 GB
         lay("Single GPU (default)", "Qwen3.5 9B (4-bit) serves every role, with room for long context",
             [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        if sm >= 80:
+            lay("gpt-oss 20B", "OpenAI's open 20B model (MXFP4) serves every role: an L4 runs it natively",
+                [("deep", "openai/gpt-oss-20b", [gpus[0]["index"]], 1.0)])
+        lay("9B and a quick reader", "Qwen3.5 9B (4-bit) thinks, Qwen3.5 2B reads and triages, two servers on one GPU",
+            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 0.66), ("reader", "Qwen/Qwen3.5-2B", [gpus[0]["index"]], 0.32)])
+        lay("Architect 14B", "Qwen3 14B (4-bit) serves every role, with long context", [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Coder 14B", "Qwen2.5 Coder 14B (4-bit) serves every role", [("deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", [gpus[0]["index"]], 1.0)])
         lay("Full 9B", "Qwen3.5 9B in full precision serves every role", [("deep", "Qwen/Qwen3.5-9B", [gpus[0]["index"]], 1.0)])
         lay("Fast MoE", "Qwen3.5 35B-A3B (4-bit) serves every role", [("deep", "cyankiwi/Qwen3.5-35B-A3B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
-    else:  # one T4
-        lay("Single GPU (default)", "Qwen3.5 9B (4-bit) serves every role", [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
-        lay("Fast reader", "Qwen3.5 4B serves every role: faster, weaker", [("deep", "Qwen/Qwen3.5-4B", [gpus[0]["index"]], 1.0)])
+    else:  # one T4 (Colab free) or any other 15-16 GB card vLLM supports
+        lay("Single GPU (default)", "Qwen3.5 9B (4-bit) serves every role with 32k context: the best quality one T4 holds",
+            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        lay("Architect 14B", "Qwen3 14B (4-bit) serves every role: stronger planning and reasoning, shorter context",
+            [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Coder 14B", "Qwen2.5 Coder 14B (4-bit) serves every role: the code specialist",
+            [("deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Fast 4B", "Qwen3.5 4B serves every role: about twice as fast, weaker on hard tasks",
+            [("deep", "Qwen/Qwen3.5-4B", [gpus[0]["index"]], 1.0)])
+        lay("Pair 2B + 2B", "Two Qwen3.5 2B servers share the T4: a deep and a reader agent answer at the same time",
+            [("deep", "Qwen/Qwen3.5-2B", [gpus[0]["index"]], 0.49), ("reader", "Qwen/Qwen3.5-2B", [gpus[0]["index"]], 0.49)])
     by_index = {g["index"]: g for g in gpus}
     for p in out:
         servers = []
@@ -234,15 +400,21 @@ def presets(gpus: list[dict]) -> list[dict]:
             plan = plan_for(m, [by_index[i] for i in idx], share)
             servers.append(server(role, m, plan, gpus))
         p["servers"] = servers
-        p["fits"] = min((s["fits"] for s in servers), key=lambda v: {"yes": 2, "tight": 1, "no": 0}[v])
+        p["fits"] = _worst(p)
+        p["engine"] = "vllm"
     return [p for p in out if p["fits"] != "no"]
+
+
+def _worst(p: dict) -> str:
+    p["fits"] = min((s["fits"] for s in p["servers"]), key=lambda v: {"yes": 2, "tight": 1, "no": 0}[v])
+    return p["fits"]
 
 
 def server(role: str, m: dict, plan: dict, gpus: list[dict]) -> dict:
     """One entry of layout.json: everything serve.sh needs."""
     fam = FAMILIES.get(m.get("family") or "other", FAMILIES["other"])
     sm = min((gpu_sm(g["name"]) for g in gpus), default=80)
-    return {"role": role, "hf": m["hf"], "name": f"{m['label']} ({role})", "label": m["label"], "family": m.get("family"),
+    return {"role": role, "engine": "vllm", "hf": m["hf"], "name": f"{m['label']} ({role})", "label": m["label"], "family": m.get("family"),
             "gpus": plan.get("gpus") or [], "tp": plan.get("tp", 1), "port": PORTS.get(role, 8003),
             "util": plan.get("util", 0.9), "ctx": plan.get("ctx", 16384), "seqs": 8 if plan.get("ctx", 0) >= 16384 else 6,
             "dtype": "float16" if sm < 80 else "auto", "tool_parser": fam["tool_parser"],

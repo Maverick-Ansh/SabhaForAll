@@ -35,7 +35,7 @@ def fetch(url: str, max_age: float = 300) -> str:
 
 def _unfold(text: str) -> list[str]:
     out: list[str] = []
-    for line in text.replace("\r\n", "\n").split("\n"):
+    for line in text.replace("\r", "").split("\n"):
         if line[:1] in (" ", "\t") and out:
             out[-1] += line[1:]
         elif line:
