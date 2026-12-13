@@ -306,11 +306,7 @@ class Drive:
         elif ext == ".pptx":
             self._pages(e, stem, _pptx_pages(src))
         else:
-            text = src.read_text("utf-8", errors="replace")
-            if ext in (".html", ".htm"):
-                text = re.sub(r"(?s)<(script|style).*?</\1>", " ", text)
-                text = re.sub(r"<[^>]+>", " ", text)
-            self._pages(e, stem, _cut(text))
+            self._pages(e, stem, _cut(document_text(src)))
         unique_tables(self.index, e)
 
     def _parquet_path(self, e: dict, name: str) -> Path:
@@ -536,6 +532,15 @@ def unique_tables(index: dict, e: dict) -> None:
             t["name"] = f"{base}_{n}"
             n += 1
         taken.add(t["name"])
+
+
+def document_text(src: Path) -> str:
+    ext = src.suffix.lower()
+    text = src.read_text("utf-8", errors="replace")
+    if ext in (".html", ".htm"):
+        text = re.sub(r"(?s)<(script|style).*?</\1>", " ", text)
+        text = re.sub(r"<[^>]+>", " ", text)
+    return text
 
 
 def _cut(text: str) -> list[str]:

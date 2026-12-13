@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import desk_guide
 from .util import ApiError, inside
 
 
@@ -161,6 +162,8 @@ def add_routes(router, hub_of, body_of) -> None:
                             z.writestr(name, _json.dumps({k: v for k, v in desk.job(jid).items() if k != "key"}))
                         else:
                             z.write(d / name, name)
+                if desk_guide.ready(d / "guide.sqlite", desk.job(jid)):
+                    z.writestr("review-log.csv", desk_guide.ledger(d / "guide.sqlite"))
                 out = d / "work" / "out"
                 for p in out.rglob("*") if out.is_dir() else []:
                     if p.is_file() and p.stat().st_size < 200 * 2**20:
@@ -190,6 +193,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/drive/file/{name}/ingest", drive_reingest)
     router.add_delete("/api/drive/file/{name}", drive_delete)
     router.add_get("/api/drive/table/{table}", drive_table)
+    desk_guide.routes(router, hub_of, body_of)
     router.add_get("/api/desk", desk_list)
     router.add_post("/api/desk/jobs", desk_create)
     router.add_get("/api/desk/rewards", desk_rewards)

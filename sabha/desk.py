@@ -447,6 +447,9 @@ class Desk:
         self.jobs: dict[str, dict] = {}
         self.loops: dict[str, asyncio.Task] = {}
         self.review_slots = asyncio.Semaphore(2)
+        self.guide_slot = asyncio.Semaphore(1)
+        self.guides = {}
+        self.guide_tasks = {}
         self.review_progress: dict[str, list[dict]] = {}
         self.stops: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, list[dict]] = {}  # one live list per job: the loop, notes and the demo worker share it
@@ -622,6 +625,8 @@ class Desk:
         job = self.job(jid)
         if jid in self.loops and not self.loops[jid].done():
             return brief(job)
+        if jid in self.guide_tasks:
+            raise ApiError(409, "Wait for the guide to finish checking sources")
         hours = max(0.0, min(float(body.get("hours") or 1), 12.0))
         job.update(status="running", phase="working", ends_at=self._deadline(hours), error="")
         job.pop("stop", None)
@@ -636,6 +641,9 @@ class Desk:
             t = self.loops.get(jid)
             if t:
                 await asyncio.wait({t}, timeout=20)
+        if jid in self.guide_tasks:
+            await self.guide_tasks[jid]
+        self.guides.pop(jid, None)
         self.jobs.pop(jid, None)
         self._tasks.pop(jid, None)
         await asyncio.to_thread(shutil.rmtree, self.dir(jid), True)
@@ -699,6 +707,8 @@ class Desk:
     async def close(self) -> None:
         if getattr(self, "_beat", None):
             self._beat.cancel()
+        for t in list(self.guide_tasks.values()):
+            t.cancel()
         for t in self.loops.values():
             t.cancel()
         if self.loops:
@@ -717,6 +727,9 @@ class Desk:
                 try:
                     async with self.review_slots:
                         await run(self, job, stop)
+                        if job["status"] == "finished" and hasattr(self.hub.drive, "path_of"):
+                            from . import desk_guide
+                            desk_guide.start(self, job, force=True)
                 finally:
                     self.review_progress.pop(jid, None)
                 return
