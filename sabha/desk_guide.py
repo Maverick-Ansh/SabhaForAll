@@ -53,8 +53,14 @@ def digest(src):
     return h.hexdigest()
 
 
-def original(desk, job, name):
+def original(desk, job, name, stamp=None):
+    """The source file this review read. stamp (its content digest when the guide was built) also accepts a file
+    whose date moved but whose bytes did not: a new box pulls the drive back from the cloud copy with new dates."""
     e = desk.hub.drive.index.get(name)
+    if stamp and e and e.get("status") == "ready":
+        src = desk.hub.drive.path_of(e)
+        if src.is_file() and digest(src) == stamp:
+            return src
     if not e or e.get("status") != "ready" or e["mtime"] != job["versions"].get(name):
         raise ApiError(409, "Source removed or changed. Start a new review.")
     src = desk.hub.drive.path_of(e)
@@ -305,6 +311,8 @@ def start(desk, job, force=False):
             async with desk.guide_slot:
                 await asyncio.to_thread(build, desk, job, progress)
             progress.update(status="ready")
+            if hasattr(desk, "backup"):
+                desk.backup(job, final=True)  # the guide and its decisions outlive the box
         except Exception:
             log.exception("Desk guide build failed")
             progress.update(status="failed")
@@ -377,7 +385,7 @@ def inspect(desk, job, key):
                                (result["source"], result["location"])).fetchone()
             result["context"] = page[0] if page else ""
     try:
-        result["current"] = bool(saved and digest(original(desk, job, name)) == saved[0])
+        result["current"] = bool(saved and digest(original(desk, job, name, saved[0])) == saved[0])
     except (OSError, ApiError):
         result["current"] = False
     return result
@@ -443,7 +451,10 @@ def routes(router, hub_of, body_of):
             return web.json_response(await asyncio.to_thread(inspect, desk, job, key))
         body = await body_of(request)
         if request.path.endswith("/decision"):
-            return web.json_response(await asyncio.to_thread(decide, desk, job, key, body))
+            result = await asyncio.to_thread(decide, desk, job, key, body)
+            if hasattr(desk, "backup_soon"):
+                desk.backup_soon(job)  # one copy after a burst of decisions, not one per click
+            return web.json_response(result)
         record = await asyncio.to_thread(inspect, desk, job, key)
         if not record["current"]:
             raise ApiError(409, "Source unavailable or changed. Start a fresh review.")

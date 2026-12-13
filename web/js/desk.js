@@ -82,11 +82,11 @@ export function createDesk() {
   const cloud = h('div.dk-cloud');
   const fileList = h('div.dk-files');
   const driveCard = h('div.card.dk-drive', null,
-    h('div.dk-sec-h', null, h('h2', null, 'Your files'), h('span.dk-sec-n')),
-    drop, cloud, fileList);
+    h('div.dk-sec-h', null, h('h2', null, 'Library'), h('span.dk-sec-n')),
+    drop, fileList, cloud);
 
   const batch = h('div.dk-hint', { role: 'status' });
-  const findFile = h('input.input', { type: 'search', placeholder: 'Find a file', 'aria-label': 'Find a file', oninput: paintDrive });
+  const findFile = h('input.input', { type: 'search', placeholder: 'Find a job or file', 'aria-label': 'Find a job or file', oninput: paintDrive });
   fileList.before(batch, findFile);
   let uploading = false, drawTimer;
   function scheduleDrive() {
@@ -185,9 +185,63 @@ export function createDesk() {
         h('div.dk-file-b', null, h('div.dk-file-n', null, name),
           u.err ? h('div.dk-file-m.bad', null, u.err, !uploading ? h('button.btn.sm', { onclick: () => addFiles([...uploads.values()].map(x => x.file)) }, 'Retry failed') : null) : h('div.dk-bar', null, h('i', { style: { width: `${Math.round(u.pct * 100)}%` } })))));
     }
-    for (const f of files) if (f.name.toLowerCase().includes(findFile.value.toLowerCase())) rows.push(fileRow(f));
-    if (!rows.length) rows.push(h('div.dk-empty', null, files.length ? 'No matching files.' : 'No files yet.'));
-    replace(fileList, ...rows);
+    paintTree(rows);
+  }
+
+  // ---------- the library: Jobs and Files, each by day; a day's files by kind. Folds remember their state.
+  let folds = {};
+  try { folds = JSON.parse(localStorage.getItem('sabha.desk.folds') || '{}'); } catch { /* private mode */ }
+  const dayOf = (ts) => { const d = new Date((ts || 0) * 1000); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+  function dayLabel(ts) {
+    const d = new Date((ts || 0) * 1000), today = new Date(serverNow() * 1000);
+    const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 864e5);
+    if (days <= 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    if (days < 7) return d.toLocaleDateString(undefined, { weekday: 'long' });
+    return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+  }
+  function byDay(items, ts) {
+    const out = new Map();
+    for (const it of [...items].sort((a, b) => (ts(b) || 0) - (ts(a) || 0))) {
+      const k = dayOf(ts(it));
+      if (!out.has(k)) out.set(k, { key: k, label: dayLabel(ts(it)), items: [] });
+      out.get(k).items.push(it);
+    }
+    return [...out.values()];
+  }
+  function fold(key, label, count, body, open) {
+    const isOpen = findFile.value.trim() ? true : (key in folds ? folds[key] : open);
+    const d = h('details.dk-fold', { open: isOpen },
+      h('summary', { onclick: () => { folds[key] = !d.open; try { localStorage.setItem('sabha.desk.folds', JSON.stringify(folds)); } catch { /* ignore */ } } },
+        icon('chev-right', 12, 2), h('span.dk-fold-t', null, label), h('span.dk-fold-n', null, String(count))),
+      h('div.dk-fold-b', null, body));
+    return d;
+  }
+  const jobRow = (j) => h('button.dk-node', { type: 'button', 'aria-current': String(j.id === openId), title: j.title, onclick: () => openJob(j.id) },
+    h('span.dk-dot', { class: j.status }), h('span.dk-node-t', null, j.title),
+    h('span.dk-node-m', null, new Date((j.created || 0) * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })));
+  const KINDS = [['doc', 'Documents'], ['table', 'Spreadsheets & data'], ['other', 'Other']];
+  let treeSig = '';
+  function paintTree(uploadRows) {
+    const q = findFile.value.trim().toLowerCase();
+    const jobs = (data.jobs || []).filter(j => !q || (j.title || '').toLowerCase().includes(q));
+    const files = (data.drive.files || []).filter(f => !q || f.name.toLowerCase().includes(q));
+    const sig = JSON.stringify([q, openId, uploadRows.length ? Math.random() : 0, jobs.map(j => [j.id, j.status, j.title]), files.map(f => [f.name, f.status, f.synced])]);
+    if (sig === treeSig) return;
+    treeSig = sig;
+    const jobDays = byDay(jobs, j => j.created);
+    const fileDays = byDay(files, f => f.added || f.mtime);
+    const kinds = (list) => {
+      const groups = KINDS.map(([k, label]) => [k, label, list.filter(f => (KINDS.some(x => x[0] === f.kind) ? f.kind : 'other') === k)]).filter(g => g[2].length);
+      return groups.length > 1 ? groups.map(([k, label, fs], i) => fold(`files:${list.day}:${k}`, label, fs.length, fs.map(fileRow), i === 0)) : list.map(fileRow);
+    };
+    replace(fileList,
+      fold('jobs', 'Jobs', jobs.length, jobDays.length
+        ? jobDays.map((d, i) => fold('jobs:' + d.key, d.label, d.items.length, d.items.map(jobRow), i === 0))
+        : h('div.dk-empty', null, q ? 'No matching jobs.' : 'No jobs yet. Start one on the right.'), true),
+      fold('files', 'Files', files.length, [...uploadRows, ...(fileDays.length
+        ? fileDays.map((d, i) => { d.items.day = d.key; return fold('files:' + d.key, d.label, d.items.length, kinds(d.items), i === 0); })
+        : [h('div.dk-empty', null, q ? 'No matching files.' : 'No files yet.')])], true));
   }
 
   async function preview(f) {
@@ -217,8 +271,6 @@ export function createDesk() {
   // ---------- jobs
   const right = h('div.dk-right');
   const compSlot = h('div.dk-comp-slot');
-  const jobsHead = h('div.dk-sec-h.dk-jobs-h', null, h('h2', null, 'Jobs'));
-  const jobsSlot = h('div.dk-jobs');
   let draftGoal = '', draftHours = 1, draftWorkers = 3, lastReadyKey = '';
   let draftNote = '', lastJobSig = '';
 
@@ -317,14 +369,6 @@ export function createDesk() {
       h('div.dk-new-foot', null, h('span.dk-hint', null, review ? 'Local extraction · CSV and JSON included' : 'Findings include reproducible evidence.'), start));
   }
 
-  function jobCard(j) {
-    const s = j.stats || {};
-    return h('button.card.dk-job', { type: 'button', onclick: () => openJob(j.id) },
-      h('div.dk-job-top', null, statusPill(j), h('span.dk-job-when', null, fmtAgo(j.created))),
-      h('div.dk-job-t', null, j.title),
-      h('div.dk-job-s', null, j.mode === 'review' ? `${s.done}/${s.tasks} files · ${s.errors || 0} unreadable` : `${s.verified || 0} verified of ${s.findings || 0} findings · ${s.done || 0}/${s.tasks || 0} tasks · ${s.artifacts || 0} files`));
-  }
-
   function statusPill(j) {
     const live = j.status === 'running' || j.status === 'finishing';
     return h('span.dk-pill', { class: j.status }, live ? h('i') : null, live ? (j.phase || j.status) : j.status);
@@ -333,15 +377,12 @@ export function createDesk() {
   function paintRight() {
     el.classList.toggle('dk-reading', Boolean(openId && detail?.job.mode === 'review'));
     if (openId) { paintJob(); return; }
-    const jobs = (data && data.jobs) || [];
     const readyKey = ((data && data.drive && data.drive.files) || []).map(f => f.name + ':' + f.status).join('|');
-    if (right.firstChild !== compSlot) replace(right, compSlot, jobsHead, jobsSlot);
+    if (right.firstChild !== compSlot || right.children.length > 1) replace(right, compSlot);
     if (!compSlot.firstChild || (readyKey !== lastReadyKey && !compSlot.contains(document.activeElement))) {
       lastReadyKey = readyKey;
       replace(compSlot, composer());
     }
-    jobsHead.hidden = !jobs.length;
-    replace(jobsSlot, jobs.map(jobCard));
   }
 
   // ---------- one job
@@ -726,6 +767,7 @@ export function createDesk() {
     const want = id ? `#/desk/${id}${pane === 'guide' ? '/guide' : ''}` : '#/desk';
     if (location.hash !== want) history.pushState(null, '', want);  // Back returns to where the owner was
     paintRight();
+    if (data) paintDrive();  // the library marks the open job
     load();
   }
 
@@ -753,6 +795,8 @@ export function createDesk() {
   scroll.append(head, h('div.dk-grid', null, driveCard, right));
   return {
     el,
+    // The Desk tab pressed while on Desk: back to the Desk home, at the top.
+    toTop() { if (openId) openJob(null); scroll.scrollTop = 0; },
     setActive(on) {
       active = on;
       if (on) {

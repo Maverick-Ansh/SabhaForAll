@@ -31,6 +31,7 @@ import math
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 
@@ -44,6 +45,25 @@ log = logging.getLogger("sabha.desk")
 FINISHED = ("done", "failed", "stopped")
 TICK_S = 4.0
 BACKUP_S = 600  # copy running jobs (and the box status) to the HF dataset this often
+# a job's own records that the cloud copy keeps (an agent job's, then a review's)
+KEPT = ("report.md", "findings.jsonl", "checks.json", "tasks.json", "rewards.jsonl", "review.json", "review.xlsx")
+
+
+def _snapshot(db: Path) -> bytes | None:
+    """A consistent copy of a SQLite file even while it is being written (the backup API, not a file copy)."""
+    if not db.exists():
+        return None
+    tmp = db.with_name(db.name + ".copy")
+    src, dst = sqlite3.connect(db, timeout=10), sqlite3.connect(tmp)
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
+    try:
+        return tmp.read_bytes()
+    finally:
+        tmp.unlink(missing_ok=True)
 MAX_TRIES = 2
 NUDGE_S = 10 * 60  # a task with no finding after this long gets one interrupt: record now
 TASK_MAX_S = 25 * 60  # then it is stopped
@@ -453,6 +473,7 @@ class Desk:
         self.review_progress: dict[str, list[dict]] = {}
         self.stops: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, list[dict]] = {}  # one live list per job: the loop, notes and the demo worker share it
+        self._soon: dict[str, asyncio.TimerHandle] = {}  # backup_soon(): one pending copy per job
         for d in sorted(self.home.iterdir()) if self.home.is_dir() else []:
             j = _read(d / "job.json", None)
             if isinstance(j, dict) and j.get("id"):
@@ -663,13 +684,81 @@ class Desk:
             jid, d = job["id"], self.dir(job["id"])
             safe = {k: v for k, v in job.items() if k != "key"}
             items = {f"desk/{jid}/job.json": json.dumps(safe, indent=1, default=str).encode()}
-            for name in ("report.md", "findings.jsonl", "checks.json", "tasks.json", "rewards.jsonl"):
+            for name in KEPT:
                 items[f"desk/{jid}/{name}"] = d / name
+            guide = _snapshot(d / "guide.sqlite")  # a review's guide holds the owner's decisions and notes
+            if guide is not None:
+                items[f"desk/{jid}/guide.sqlite"] = guide
             for a in self.artifacts(jid):
                 items[f"desk/{jid}/{a['path']}"] = d / "work" / a["path"]
             sync.mirror_later(items, f"sabha desk: {job.get('title', jid)[:60]} ({'final' if final else job.get('phase') or 'running'})")
         except Exception:  # noqa: BLE001  (a copy must never stop the job)
             log.exception("desk backup %s", job.get("id"))
+
+    def backup_soon(self, job: dict, delay: float = 45) -> None:
+        """Copy once after a burst of guide decisions settles."""
+        old = self._soon.pop(job["id"], None)
+        if old:
+            old.cancel()
+        self._soon[job["id"]] = asyncio.get_running_loop().call_later(delay, self.backup, job, True)
+
+    def restore(self) -> list[str]:
+        """Bring back the jobs an earlier box copied to the dataset: a new Colab or Kaggle session starts empty.
+        Jobs this box already has are left alone. Returns the ids restored."""
+        sync = self.hub.drive.sync
+        if not sync.token():
+            return []
+        from .drive import _hf_symbols
+        _, _, hf_hub_download = _hf_symbols()
+        with sync.lock:
+            if not sync.state["linked"]:
+                sync.link()
+            api, repo = sync.api(), sync.state["repo"]
+            names = api.list_repo_files(repo, repo_type="dataset")
+        by_job: dict[str, list[str]] = {}
+        for f in names:
+            parts = f.split("/", 2)
+            if len(parts) == 3 and parts[0] == "desk" and re.fullmatch(r"dj_[A-Za-z0-9]+", parts[1]) \
+                    and ".." not in parts[2].split("/") and not parts[2].startswith("/"):
+                by_job.setdefault(parts[1], []).append(parts[2])
+        got = []
+        for jid, files in sorted(by_job.items()):
+            if jid in self.jobs or "job.json" not in files:
+                continue
+            stage = self.home / f".restore-{jid}"
+            try:
+                for rel in files:
+                    hf_hub_download(repo, f"desk/{jid}/{rel}", repo_type="dataset", token=sync.token(),
+                                    local_dir=str(stage))
+                d = self.dir(jid)
+                for rel in files:  # the job's own records at the top, everything it built under work/
+                    dest = d / rel if rel in KEPT + ("job.json", "guide.sqlite") else d / "work" / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(stage / "desk" / jid / rel), dest)
+                j = _read(d / "job.json", None)
+                if not isinstance(j, dict) or j.get("id") != jid:
+                    shutil.rmtree(d, True)
+                    continue
+                if j.get("status") in ("running", "finishing"):
+                    j.update(status="stopped", phase="stopped",
+                             error="The box ended before this job finished. Restored from the cloud copy.")
+                j.update(key=secrets.token_hex(16), key_since=round(time.time(), 3), restored=now())
+                _write(d / "job.json", j)
+                self.jobs[jid] = j
+                got.append(jid)
+            except Exception:  # noqa: BLE001  (one bad copy must not stop the rest)
+                log.exception("desk restore %s", jid)
+            finally:
+                shutil.rmtree(stage, True)
+        return got
+
+    async def _restore(self) -> None:
+        try:
+            got = await asyncio.to_thread(self.restore)
+            if got:
+                log.info("desk: restored %d jobs from the cloud copy", len(got))
+        except Exception:  # noqa: BLE001
+            log.exception("desk restore")
 
     def box_status(self) -> dict:
         """What box/status.json in the dataset says: when the hub last spoke, its address and the jobs.
@@ -696,6 +785,7 @@ class Desk:
 
     def start(self) -> None:
         self._beat = asyncio.create_task(self._heartbeat())
+        self._restoring = asyncio.create_task(self._restore())
         for jid, j in self.jobs.items():
             if j.get("status") in ("running", "finishing"):
                 tasks = self.tasks(jid)
@@ -728,6 +818,7 @@ class Desk:
                 try:
                     async with self.review_slots:
                         await run(self, job, stop)
+                        self.backup(job, final=True)
                         if job["status"] == "finished" and hasattr(self.hub.drive, "path_of"):
                             from . import desk_guide
                             desk_guide.start(self, job, force=True)

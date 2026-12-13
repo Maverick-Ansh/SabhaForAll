@@ -171,7 +171,32 @@
 .dk-prev-t { max-height: 64vh; }
 
 /* Keep large collections navigable without moving the job actions off screen. */
-.dk-files { max-height: 45vh; overflow: auto; overscroll-behavior: contain; }
+.dk-files { max-height: calc(100vh - 290px); overflow: auto; overscroll-behavior: contain; }
+/* The library: folding groups, Jobs and Files by day, a day's files by kind. */
+.dk-drive .dk-drop { padding: 12px; display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 2px 12px; text-align: left; }
+.dk-drive .dk-drop-ic { grid-row: span 2; width: 34px; height: 34px; margin: 0; }
+.dk-drive .dk-drop-s { margin: 0; font-size: 11px; }
+.dk-fold { margin: 2px 0; }
+.dk-fold > summary { list-style: none; display: flex; align-items: center; gap: 6px; padding: 7px 6px; border-radius: 10px; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink-2); user-select: none; }
+.dk-fold > summary::-webkit-details-marker { display: none; }
+.dk-fold > summary:hover { background: rgba(var(--core-a-rgb), .07); }
+.dk-fold > summary svg { transition: transform var(--t-fast); flex: none; }
+.dk-fold[open] > summary svg { transform: rotate(90deg); }
+.dk-fold-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-fold-n { font-size: 11px; font-weight: 500; color: var(--ink-3); }
+.dk-fold-b { padding-left: 12px; margin-left: 11px; border-left: 1px solid var(--line); }
+.dk-fold .dk-fold > summary { font-weight: 500; font-size: 12.5px; }
+.dk-node { width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 8px; border: 0; border-radius: 10px; background: none; color: var(--ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.dk-node:hover { background: rgba(var(--core-a-rgb), .07); }
+.dk-node[aria-current="true"] { background: rgba(var(--core-a-rgb), .14); box-shadow: inset 2px 0 0 var(--core-a); }
+.dk-node-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-node-m { flex: none; font-size: 11px; color: var(--ink-3); }
+.dk-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
+.dk-dot.finished { background: var(--mint-deep); }
+.dk-dot.running, .dk-dot.finishing { background: var(--core-a); box-shadow: 0 0 0 3px rgba(var(--core-a-rgb), .2); }
+.dk-dot.failed { background: var(--coral-deep); }
+.dk-fold-b .dk-file { padding: 6px 4px; }
+.dk-fold-b .dk-file-ic { width: 26px; height: 26px; border-radius: 8px; }
 .dk-chips { max-height: 176px; overflow: auto; margin-top: 10px; }
 .dk-chip { max-width: 100%; overflow: hidden; white-space: nowrap; }
 .dk-drive > .input { width: 100%; margin-top: 10px; }
@@ -199,6 +224,10 @@
 /* Keep the review, its evidence and its exports together. */
 .dk-reading .dk-drive, .dk-reading .dk-head { display: none; }
 .dk-reading .dk-grid { grid-template-columns: minmax(0, 1fr); max-width: 1100px; }
+@media (min-width: 1500px) {  /* wide screens keep the library beside a review */
+  .dk-reading .dk-drive { display: block; }
+  .dk-reading .dk-grid { grid-template-columns: 300px minmax(0, 1fr); max-width: 1560px; }
+}
 .dk-reading .dk-jv-head { padding: clamp(16px, 3vw, 30px); }
 .dk-reading .dk-jv-t { font-size: clamp(21px, 2.6vw, 30px); letter-spacing: -.03em; overflow-wrap: anywhere; }
 .dk-reading .dk-jv-goal { overflow-wrap: anywhere; }
