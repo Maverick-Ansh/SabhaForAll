@@ -1372,7 +1372,12 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     f.eyeFx[2] = S.gazeX.x;
     f.eyeFx[3] = S.gazeY.x;
     f.blush = clamp(S.blush.x, 0, 1);
-    if (hold?.frame) Object.assign(f, hold.frame);
+    // Copy held values in: assigning a held array would alias it, and the next tick would overwrite it.
+    if (hold?.frame)
+      for (const [k, v] of Object.entries(hold.frame)) {
+        if (Array.isArray(v) && Array.isArray(f[k])) f[k].splice(0, v.length, ...v);
+        else f[k] = v;
+      }
     renderer.draw(f, rig, shown);
     lastFrame = f;
 
