@@ -13,6 +13,15 @@ from . import desk_guide
 from .util import ApiError, inside
 
 
+def attachment(name: str) -> str:
+    """A download header for any file name: an ASCII fallback plus the exact UTF-8 name (RFC 6266), so a
+    Hindi or accented file name arrives intact instead of as mojibake."""
+    from urllib.parse import quote
+
+    plain = name.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_")
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
+
+
 def add_routes(router, hub_of, body_of) -> None:
     # ------------------------------------------------------------ drive
 
@@ -44,7 +53,7 @@ def add_routes(router, hub_of, body_of) -> None:
         p = drive.path_of(e)
         if not p.exists():
             raise ApiError(404, "the file is not on this box (cloud only): sync first")
-        return web.FileResponse(p, headers={"Content-Disposition": f'attachment; filename="{e["name"]}"'})
+        return web.FileResponse(p, headers={"Content-Disposition": attachment(e["name"])})
 
     async def drive_table(request):
         """First rows of one table (the app's preview)."""
@@ -144,7 +153,7 @@ def add_routes(router, hub_of, body_of) -> None:
         target = (root / request.query.get("path", "")).resolve()
         if not inside(root.resolve(), target) or not target.is_file():
             raise ApiError(404, "no such file")
-        return web.FileResponse(target, headers={"Content-Disposition": f'attachment; filename="{target.name}"'})
+        return web.FileResponse(target, headers={"Content-Disposition": attachment(target.name)})
 
     async def desk_export(request):
         """report.md, findings, checks, rewards, tasks and every built file, as one zip."""

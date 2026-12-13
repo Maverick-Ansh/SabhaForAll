@@ -39,7 +39,7 @@ _HF_IMPORT_LOCK = threading.Lock()
 
 TABLE_EXT = {".csv", ".tsv", ".xlsx", ".xlsm", ".xls", ".xlsb", ".ods", ".parquet", ".json", ".jsonl", ".ndjson"}
 DOC_EXT = {".pdf", ".docx", ".pptx", ".md", ".txt", ".html", ".htm", ".rtf"}
-NAME_OK = re.compile(r"[^A-Za-z0-9._\-() ]+")
+NAME_BAD = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')  # control characters and what Windows, URLs or paths forbid
 MAX_FILE = 4 * 2**30  # 4 GB per file
 PAGE_CHARS = 3000  # text files and Word documents are cut into "pages" of about this size
 KAGGLE_INPUT = Path("/kaggle/input")
@@ -48,11 +48,30 @@ MIRROR_MAX_BYTES = 50 * 2**20  # mirror(): a bigger output file stays on the box
 
 
 def clean_name(name: str) -> str:
-    """A safe flat file name: no folders, no odd characters, at most 120 characters."""
-    base = os.path.basename(str(name or "").replace("\\", "/")).strip()
-    base = NAME_OK.sub("_", base).strip(" ._") or "file"
+    """A safe flat file name: no folders, no control or path characters, at most 120 characters.
+
+    Letters of every script stay (a Hindi or Tamil file keeps its name; it used to collapse to "(_).txt",
+    so two such files collided), and the name is NFC-normalised so the same name typed on two
+    systems is one file."""
+    import unicodedata
+
+    base = os.path.basename(unicodedata.normalize("NFC", str(name or "")).replace("\\", "/")).strip()
+    base = NAME_BAD.sub("_", base).strip(" ._") or "file"
     stem, ext = os.path.splitext(base)
     return (stem[:110] + ext[:10]) if len(base) > 120 else base
+
+
+def read_error(ex: Exception) -> str:
+    """What a person sees when a file cannot be read: the likely cause first, the parser's words after."""
+    detail = f"{type(ex).__name__}: {ex}"
+    low = detail.lower()
+    if "password" in low or "encrypt" in low:
+        lead = "This file is password-protected. Remove the password and upload it again."
+    elif any(k in low for k in ("stream has ended", "eof", "truncat", "badzipfile", "not a zip", "invalid", "corrupt", "unexpected end")):
+        lead = "This file looks damaged or incomplete. Open it on your computer, save a fresh copy and upload that."
+    else:
+        lead = "Desk could not read this file."
+    return f"{lead} ({detail})"[:400]
 
 
 def kind_of(name: str) -> str:
@@ -270,7 +289,7 @@ class Drive:
                 e["status"] = "ready"
             except Exception as ex:  # a bad file must not stop the queue
                 log.exception("ingest %s", name)
-                e["status"], e["error"] = "failed", f"{type(ex).__name__}: {ex}"[:400]
+                e["status"], e["error"] = "failed", read_error(ex)
             e["ingest_s"] = round(time.time() - t0, 1)
             self._changed(e)
 

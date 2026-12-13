@@ -17,20 +17,32 @@ const VERDICT = { verified: ['Verified', 'mint'], partial: ['Partly', 'sun'], un
 const KIND_ICON = { table: 'board', doc: 'file', other: 'file' };
 const tokenQ = () => `token=${enc(getToken() || '')}`;
 
+// "report.pdf" -> "report (2).pdf"
+const numbered = (name, n) => {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+};
+
 async function uploadFile(file, onProgress) {
-  let off = 0, last = null;
+  let off = 0, last = null, name = file.name;
   const upload = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
-  if (!file.size) throw new Error('empty file');
-  while (off < file.size) {
+  if (!file.size) throw new Error('This file is empty');
+  for (let n = 2; off < file.size; ) {
     const blob = file.slice(off, off + CHUNK);
-    const res = await fetch(`/api/drive/upload?name=${enc(file.name)}&upload=${upload}&offset=${off}&total=${file.size}`, {
+    const res = await fetch(`/api/drive/upload?name=${enc(name)}&upload=${upload}&offset=${off}&total=${file.size}`, {
       method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/octet-stream' } });
     const data = await res.json().catch(() => ({}));
+    // A file of that name is already here: keep both, as "name (2).ext", rather than make the owner rename it.
+    if (res.status === 409 && off === 0 && /already exists/.test(data.error || '') && n < 50) {
+      name = numbered(file.name, n++);
+      continue;
+    }
     if (!res.ok) throw new Error(data.error || `${res.status}`);
     off += blob.size;
     last = data;
     onProgress(off / file.size);
   }
+  if (last && name !== file.name) last.renamed = last.name;
   return last;
 }
 
@@ -88,13 +100,15 @@ export function createDesk() {
     uploads.clear();
     for (const item of queue) uploads.set(item.i, item);
     let done = 0, failed = 0;
+    const renamed = [];
     const update = () => setText(batch, `${done} of ${files.length} uploaded · ${failed} failed · ${queue.length} queued`);
     update();
     async function send() {
       while (queue.length) {
         const item = queue.shift();
         try {
-          await uploadFile(item.file, p => { item.pct = p; scheduleDrive(); });
+          const res = await uploadFile(item.file, p => { item.pct = p; scheduleDrive(); });
+          if (res?.renamed) renamed.push(res.renamed);
           uploads.delete(item.i);
           done++;
         } catch (e) {
@@ -107,7 +121,8 @@ export function createDesk() {
     }
     await Promise.all([send(), send(), send()]);
     uploading = false;
-    toast(`${done} uploaded · ${failed} failed`, { tone: failed ? 'sun' : 'mint' });
+    toast(`${done} uploaded · ${failed} failed`, { tone: failed ? 'sun' : 'mint',
+      sub: renamed.length ? `Kept both copies of ${renamed.length === 1 ? 'a file' : renamed.length + ' files'} already here: ${renamed.slice(0, 3).join(', ')}${renamed.length > 3 ? '…' : ''}` : '' });
     refresh();
   }
 
