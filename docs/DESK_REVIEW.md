@@ -78,3 +78,18 @@ Run a second, isolated loopback hub on port 8788 with data directory /content/de
     python -m colab.desk_scale challenge
 
 The workload nests 300, 400 and 500 documents. It places one active payment hold in each ten-file group and includes superseded amounts, cleared cases and late-page evidence. The 497 generated records are synthetic. The three public reports are background documents. The scorer checks the case ID, amount, date and source in exported observations, plus passage matches and ZIP integrity. The separate lead challenge uses zero to three holds per group and evaluates exact ID sets with noisy versus focused input. Do not treat this as a general accuracy estimate.
+
+### Measured results on the Colab T4
+
+The isolated drive ingested 56,351,604 bytes in 44.62 seconds. The 500-file set included three public PDFs and 497 generated six-section reports in PDF, DOCX, Markdown and plain text. The jobs used nested subsets, so the three runs share many inputs. The reader was Qwen2.5 1.5B Instruct and the lead was Qwen3 8B in 4-bit mode.
+
+| Run | Pages or sections | Job seconds | Reader IDs correct | Exact holds in export | Excerpts matching extracted pages | Guide items |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 300 baseline | 3,182 | 171.18 | Free-form reader | 5/30 | 1,500/1,500 | 1,502 |
+| 300 revised | 3,182 | 21.68 | 29/30 | 30/30 | 1,500/1,500 | 1,502 |
+| 400 revised | 3,782 | 44.65 | 38/40 | 40/40 | 2,000/2,000 | 2,002 |
+| 500 revised | 4,382 | 43.44 | 47/50 | 50/50 | 2,500/2,500 | 2,502 |
+
+Job time excludes upload, ingestion, guide indexing and scoring. These are single runs. The independent challenge shared the GPU during some runs. The revised system selects verbatim passages and applies a goal-term heuristic. The 300-file baseline asked the small model to write observations. Those are different tasks, so the speed and accuracy changes reflect the full pipeline. The score measures field and source matches in exported observations, not the correctness of every model statement. Two original documents triggered coverage warnings at each size. The 400-file lead comparison mixed up months and failed the evidence checks. Its source passages remained available.
+
+The independent lead challenge required exact sets of case IDs from ten files, including groups with no holds and groups with up to three. Noisy first and last excerpts yielded 5/12 correct groups. Goal-ranked passages yielded 10/12 on the same groups and 11/12 on a fresh draw. The fresh draw uses the same generated corpus. This is a controlled retrieval benchmark, not evidence of readiness for unsupervised accounting.
