@@ -477,6 +477,12 @@ def layout(g: list[dict]) -> tuple[list[dict], str]:
     return [_as_model(x) for x in servers], ""
 
 
+def where(m: dict) -> str:
+    """'GPU 0', 'GPUs 0,1' or 'the CPU', for labels."""
+    gp = m.get("gpus") or []
+    return "the CPU" if not gp else ("GPU " if len(gp) == 1 else "GPUs ") + ",".join(map(str, gp))
+
+
 def profile(g: list[dict], models: list[dict]) -> list[str]:
     """What this box is and what it serves, in plain lines for the notebook cell."""
     if os.environ.get("SABHA_FORCE_CPU") == "1":
@@ -500,7 +506,7 @@ def profile(g: list[dict], models: list[dict]) -> list[str]:
     elif models:
         lines.append("Engine: vLLM (fast batched GPU serving)")
     for m in models:
-        lines.append(f"  {m['role']:<7} {m['label']} | {m['ctx'] // 1024}k context | " + (f"GPU {m['gpu']}" if m["gpu"] else "CPU"))
+        lines.append(f"  {m['role']:<7} {m['label']} | {m['ctx'] // 1024}k context | " + where(m))
     alts = [p["id"] for p in catalog.presets(ok, h)[1:]]
     if alts:
         lines.append("Other layouts that fit (SABHA_PRESET=<id> before Cell 1, or the app's Models panel): " + ", ".join(alts))
@@ -678,12 +684,17 @@ class Boot:
     def __init__(self, g: list[dict], models: list[dict]):
         self.lock = threading.Lock()
         self.d = {"pid": os.getpid(), "started": time.time(), "stage": "setup", "ready": False, "note": "", "gpus": g,
-                  "steps": [{"id": "tools", "short": "tools", "label": "Agent tools: Node 24, dsh, vLLM", "status": "running",
-                             "detail": "", "since": time.time(), "secs": 0, "expect_s": 300}] +
-                           [{"id": "model:" + m["role"], "short": m["role"], "label": f"{m['name']} on GPU {m['gpu']}",
-                             "status": "waiting", "detail": "waits for the tools", "since": time.time(), "secs": 0,
-                             "expect_s": 600, "model": m["hf"], "port": m["port"]} for m in models]}
+                  "steps": [{"id": "tools", "short": "tools", "status": "running", "detail": "", "since": time.time(), "secs": 0,
+                             "label": "Agent tools: Node 24, dsh" + (", vLLM" if any(m.get("engine") != "ollama" for m in models) else ""),
+                             "expect_s": 300}] + [self._model_step(m) for m in models]}
         self.save()
+
+    @staticmethod
+    def _model_step(m: dict) -> dict:
+        ollama = m.get("engine") == "ollama"
+        return {"id": "model:" + m["role"], "short": m["role"], "label": f"{m['name']} on {where(m)}", "status": "waiting",
+                "detail": "Ollama downloads and loads it" if ollama else "waits for the tools", "since": time.time(), "secs": 0,
+                "expect_s": 300 if ollama else 600, "model": m["hf"], "port": m["port"]}
 
     def step(self, sid: str, **fields) -> None:
         with self.lock:
@@ -700,8 +711,7 @@ class Boot:
         """A step for model m (a model switched in the app gets a fresh step; the old one is replaced)."""
         sid = "model:" + m["role"]
         with self.lock:
-            fresh = {"id": sid, "short": m["role"], "label": f"{m['name']} on GPU {m['gpu']}", "status": "waiting",
-                     "detail": "waits for the tools", "since": time.time(), "secs": 0, "expect_s": 600, "model": m["hf"], "port": m["port"]}
+            fresh = self._model_step(m)
             for i, s in enumerate(self.d["steps"]):
                 if s["id"] == sid:
                     if s.get("model") != m["hf"] or s.get("label") != fresh["label"]:
@@ -877,7 +887,8 @@ def register(models: list[dict], token: str) -> bool:
         url = f"http://127.0.0.1:{m['port']}/v1"
         want = {"name": m["name"], "base_url": url, "served_name": m["role"], "context_window": m["ctx"],
                 "extra_body": NO_THINK if m.get("no_think") else {},
-                "notes": f"{m['hf']} on GPU {m['gpu']}, started by the box launcher"}
+                "notes": f"{m['hf']} on {'GPU ' + m['gpu'] if m.get('gpus') else 'the CPU'}"
+                         f"{' (Ollama)' if m.get('engine') == 'ollama' else ''}, started by the box launcher"}
         x = mine(m["role"])
         if x is None:
             x = http_json("POST", hub + "/api/models", {"kind": "chat", **want}, token=token)
