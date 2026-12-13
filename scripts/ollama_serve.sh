@@ -6,46 +6,50 @@
 #
 # usage: ollama_serve.sh ROLE PORT TAG CTX GPUS     GPUS: "0", "0,1" or "cpu"
 #        ollama_serve.sh stop ROLE
-# env:   SABHA_BASE, SABHA_LOGS, SABHA_RUN, SLOTS (parallel requests, default 2 on a GPU and 1 on the CPU)
-BASE=${SABHA_BASE:-$(for d in /kaggle/working /content "$HOME"; do [ -d "$d" ] && { echo "$d"; break; }; done)}
-LOGS=${SABHA_LOGS:-$BASE/sabha_data/logs}
-RUN=${SABHA_RUN:-$BASE/sabha_data/run}
-OLL=$BASE/ollama
-mkdir -p "$LOGS" "$RUN" "$OLL"
+# env:   SABHA_DATA, SABHA_LOGS, SABHA_RUN, OLLAMA_DIR, SLOTS (parallel requests, default 2 on a GPU and 1 on the CPU)
+# Paths follow the box (box_env passes SABHA_DATA / SABHA_LOGS / SABHA_RUN); by hand, the platform decides.
+if [ -n "${SABHA_DATA:-}" ]; then DATA=$SABHA_DATA
+elif env | grep -q '^KAGGLE_'; then DATA=/kaggle/working/sabha_data
+elif env | grep -q '^COLAB_'; then DATA=/content/sabha_data
+else DATA=${SABHA_BASE:-$HOME}/sabha_data; fi
+LOGS=${SABHA_LOGS:-$DATA/logs}
+RUN=${SABHA_RUN:-$DATA/run}
+OLL=${OLLAMA_DIR:-$(dirname "$DATA")/ollama}
 if [ "$1" = stop ]; then
   P=$(cat "$RUN/ollama_$2.pid" 2>/dev/null)
   [ -n "$P" ] && { kill -9 -- -"$P" 2>/dev/null; kill -9 "$P" 2>/dev/null; }
   rm -f "$RUN/ollama_$2.pid"
   exit 0
 fi
+mkdir -p "$LOGS" "$RUN" "$OLL"
 ROLE=$1 PORT=$2 TAG=$3 CTX=${4:-16384} GPUS=${5:-0}
 LOG=$LOGS/$ROLE.ollama.log
 echo $$ > "$RUN/ollama_$ROLE.pid"
 say() { echo "[ollama $ROLE $(date +%H:%M:%S)] $*" >> "$LOG"; }
 
-# One install for every role (two roles can start together on a two-GPU box).
+# One install for every role (two roles can start together on a two-GPU box), into Sabha's own folder: no
+# system paths, so it also works when Kaggle's root disk turns read-only. Releases ship as .tar.zst; without
+# the zstd tool, Python's zstandard unpacks them.
+unzst() {
+  if command -v zstd > /dev/null 2>&1; then zstd -dc; return; fi
+  python3 -c "import sys, zstandard; zstandard.ZstdDecompressor().copy_stream(sys.stdin.buffer, sys.stdout.buffer)"
+}
 install() {
-  command -v ollama >/dev/null 2>&1 && { OLLAMA_BIN=$(command -v ollama); return 0; }
   [ -x "$OLL/bin/ollama" ] && { OLLAMA_BIN=$OLL/bin/ollama; return 0; }
-  say "installing Ollama (one time, about a minute)"
-  if curl -fsSL https://ollama.com/install.sh | sh >> "$LOG" 2>&1 && command -v ollama >/dev/null 2>&1; then
-    OLLAMA_BIN=$(command -v ollama)
-    return 0
+  command -v ollama > /dev/null 2>&1 && { OLLAMA_BIN=$(command -v ollama); return 0; }
+  say "installing Ollama into $OLL (one time, about a minute)"
+  if ! command -v zstd > /dev/null 2>&1 && ! python3 -c "import zstandard" 2> /dev/null; then
+    apt-get install -y -qq zstd >> "$LOG" 2>&1 || python3 -m pip install -q zstandard >> "$LOG" 2>&1
   fi
-  say "the install script failed; unpacking the release archive into $OLL"
-  for f in ollama-linux-amd64.tar.zst ollama-linux-amd64.tgz; do
-    case $f in
-      *.zst) command -v zstd >/dev/null 2>&1 || continue
-             curl -fsSL "https://ollama.com/download/$f" | zstd -dc | tar -x -C "$OLL" 2>> "$LOG" ;;
-      *) curl -fsSL "https://ollama.com/download/$f" | tar -xz -C "$OLL" 2>> "$LOG" ;;
-    esac
-    [ -x "$OLL/bin/ollama" ] && { OLLAMA_BIN=$OLL/bin/ollama; return 0; }
-  done
+  curl -fsSL https://ollama.com/download/ollama-linux-amd64.tar.zst | unzst | tar -x -C "$OLL" 2>> "$LOG"
+  [ -x "$OLL/bin/ollama" ] && { OLLAMA_BIN=$OLL/bin/ollama; return 0; }
+  curl -fsSL https://ollama.com/download/ollama-linux-amd64.tgz 2> /dev/null | tar -xz -C "$OLL" 2> /dev/null  # older releases
+  [ -x "$OLL/bin/ollama" ] && { OLLAMA_BIN=$OLL/bin/ollama; return 0; }
   return 1
 }
 exec 9> "$OLL/.install.lock"
 flock 9
-install || { say "FAILED: could not install Ollama"; exit 1; }
+install || { say "FAILED: could not install Ollama (see the lines above); retrying in 60 s"; sleep 60; exit 1; }
 flock -u 9
 say "ollama $("$OLLAMA_BIN" --version 2>/dev/null | tail -1)"
 

@@ -46,6 +46,11 @@ from sabha import catalog  # noqa: E402  (standard library only, like this file)
 def _base() -> str:
     if os.environ.get("SABHA_BASE"):
         return os.environ["SABHA_BASE"]
+    # The platform's own environment first: a stray /kaggle/working on Colab must not move the data.
+    if any(k.startswith("KAGGLE_") for k in os.environ) and os.path.isdir("/kaggle/working"):
+        return "/kaggle/working"
+    if any(k.startswith("COLAB_") for k in os.environ) and os.path.isdir("/content"):
+        return "/content"
     for d in ("/kaggle/working", "/content"):
         if os.path.isdir(d):
             return d

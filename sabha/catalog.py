@@ -177,9 +177,14 @@ def host_info(gpus: list[dict] | None = None) -> dict:
         cores = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         cores = os.cpu_count() or 1
-    if env.get("KAGGLE_KERNEL_RUN_TYPE") or os.path.isdir("/kaggle/working"):
+    # The environment first: a stray /kaggle/working folder (any script can make one) proves nothing.
+    if any(k.startswith("KAGGLE_") for k in env):
         platform = "kaggle"
-    elif any(k.startswith("COLAB_") for k in env) or os.path.isdir("/content/sample_data"):
+    elif any(k.startswith("COLAB_") for k in env):
+        platform = "colab"
+    elif os.path.isdir("/kaggle/input") and not os.path.isdir("/content"):
+        platform = "kaggle"
+    elif os.path.isdir("/content/sample_data"):
         platform = "colab"
     else:
         platform = "other"
