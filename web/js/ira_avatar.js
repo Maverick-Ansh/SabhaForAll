@@ -76,14 +76,14 @@ const MOODS = {
   excited: { label: 'Excited', frames: { excited: 1 }, smile: 0.35, brow: 0.55, widen: 0.2, blush: 0.3, once: 'pop' },
   laugh: { label: 'Laughing', frames: { excited: 1 }, smile: 0.6, squint: 0.55, blush: 0.55, brow: 0.3, once: 'laugh' },
   think: { label: 'Thinking', frames: { think: 1 }, browL: 0.55, browR: 0.1, gaze: [-0.55, -0.7], roll: 0.7 },
-  curious: { label: 'Curious', browL: 0.9, browR: 0.2, widen: 0.3, smile: 0.1, gaze: [0.35, -0.25], roll: 1, lean: 0.35 },
+  curious: { label: 'Curious', browL: 1.3, browR: 0.15, inner: 0.3, widen: 0.45, smile: 0.12, gaze: [0.45, -0.3], roll: 1.1, lean: 0.4 },
   focused: { label: 'Focused', frames: { focused: 1 }, brow: -0.35, inner: -0.55, squint: 0.2 },
   surprised: { label: 'Surprised', brow: 1, widen: 0.85, rest: { open: 0.34, round: 0.85 }, once: 'jolt' },
-  concerned: { label: 'Caring', smile: -0.55, inner: 1, brow: 0.1, gaze: [0, 0.35], roll: 0.4, slow: true },
-  sad: { label: 'Sad', smile: -1, inner: 1.15, squint: 0.15, gaze: [0.1, 0.7], roll: 0.55, chin: -0.6, slow: true },
+  concerned: { label: 'Caring', smile: -0.6, inner: 1.25, brow: 0.05, squint: 0.2, gaze: [0, 0.4], roll: 0.5, chin: -0.25, slow: true },
+  sad: { label: 'Sad', smile: -1.05, inner: 1.35, brow: -0.15, squint: 0.4, gaze: [0.1, 0.85], roll: 0.55, chin: -0.7, slow: true },
   playful: { label: 'Playful', frames: { warm: 1 }, smile: 0.3, smirk: 0.7, browL: 0.55, browR: -0.1, roll: -0.65, once: 'wink' },
   proud: { label: 'Proud', frames: { warm: 1 }, smile: 0.35, squint: 0.25, brow: 0.15, chin: 1 },
-  shy: { label: 'Shy', frames: { warm: 1 }, smile: 0.25, blush: 1, gaze: [0.7, 0.55], roll: 0.75 },
+  shy: { label: 'Shy', smile: 0.4, blush: 1, inner: 0.35, squint: 0.35, gaze: [0.75, 0.7], roll: 0.8, chin: -0.4 },
 };
 const ALIAS = { calm: 'idle', thinking: 'think', laughing: 'laugh', caring: 'concerned', sorry: 'concerned', wink: 'playful', smile: 'happy', wow: 'surprised' };
 export const EMOTIONS = Object.entries(MOODS).map(([id, m]) => ({ id, label: m.label }));
@@ -290,7 +290,8 @@ const FRAG = `
 precision highp float;
 precision highp sampler2DArray;
 uniform sampler2DArray frames;   // 0 idle, 1 warm, 2 focused, 3 think, 4 excited, 5 blink
-uniform float px;                // frame-space units per device pixel
+uniform sampler2D mouthMask;     // where any expression frame paints its own mouth (measured on upload)
+uniform float px;               // frame-space units per device pixel
 uniform vec4 pose;               // look x, look y, roll, breath
 uniform vec4 motion;             // nod px, lean, glow, face scale
 uniform vec4 emo;                // expression frame weights (sum <= 1)
@@ -315,14 +316,14 @@ vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
   float s = motion.w;
   q.y += lift * 3.2 * s * bell((q - e.zw) / (vec2(13., 8.) * s));
   vec2 inner = e.zw + vec2(-side * 9., 1.) * s;
-  q.y += brow.z * 2.6 * s * bell((q - inner) / (vec2(8., 7.) * s));
+  q.y += brow.z * 3.4 * s * bell((q - inner) / (vec2(8., 7.) * s));
   vec2 d = (q - e.xy) / s;
   float w = bell(d / vec2(12., 9.));
   float pivot = e.y + 3.5 * s;
   float squash = 0.3 * eyeFx.y - 0.17 * eyeFx.x + 0.85 * smoothstep(0., 0.9, lid);
   q.y = pivot + (q.y - pivot) * (1. + squash * w);
   q.x = e.x + (q.x - e.x) * (1. - 0.08 * eyeFx.x * w);
-  q -= eyeFx.zw * 2. * s * bell(d / vec2(6.5, 5.5));
+  q -= eyeFx.zw * 2.8 * s * bell(d / vec2(6.5, 5.5));
   return q;
 }
 
@@ -348,7 +349,9 @@ void main() {
   float v0 = q.y - seamAt(dx);
   float side = dx / hw;
   float corner = min(side * side, 1.3) * exp(-pow(max(abs(side) - 1., 0.) * 1.6, 2.));
-  q.y += (mood.x + mood.y * clamp(side, -1., 1.)) * 3. * s * corner * exp(-pow(v0 / (9. * s), 2.));
+  // The art is painted smiling, so a frown has to travel further than a smile to read.
+  float lift = mood.x * (mood.x < 0. ? 5.2 : 3.) + mood.y * 3. * clamp(side, -1., 1.);
+  q.y += lift * s * corner * exp(-pow(v0 / (9. * s), 2.));
   // Lips stretch wide for ee and pucker in for oo.
   float k = 0.11 * shape.y - 0.32 * shape.z;
   q.x = mouth.x + dx / (1. + k * bell(vec2(dx / (1.5 * hw), v0 / (11. * s))));
@@ -389,9 +392,11 @@ void main() {
   q = eyeRig(q, eyeR, 1., brow.y, lids.y);
 
   // Expression frames own the whole face, except the mouth while she talks: that stays the rigged
-  // neutral mouth, so a painted grin never fights the lip sync.
+  // neutral mouth, so a painted grin never fights the lip sync. The mask is measured from the art
+  // (every pixel any expression frame repaints around the mouth), so a wide open grin is covered
+  // to its last tooth and never shows as a second lip or a broad mouth.
   vec2 uv = q / 512.;
-  float m = smoothstep(1., 0.55, length(vec2(dx / (hw * 1.75), (v - 2. * s) / (16. * s))));
+  float m = max(smoothstep(1., 0.55, length(vec2(dx / (hw * 1.75), (v - 2. * s) / (16. * s)))), texture(mouthMask, uv).r);
   vec4 w = emo * mix(1., own, m);
   vec4 c = layer(uv, 0.) * (1. - w.x - w.y - w.z - w.w);
   if (w.x > 0.002) c += layer(uv, 1.) * w.x;
@@ -406,7 +411,7 @@ void main() {
   if (fx.x > 0.002) {
     float bw = bell((q - eyeL.xy - vec2(-3., 21.) * s) / (vec2(13., 8.) * s))
              + bell((q - eyeR.xy - vec2(3., 21.) * s) / (vec2(13., 8.) * s));
-    c.rgb = mix(c.rgb, c.rgb * vec3(1., 0.74, 0.76) + vec3(0.06, 0., 0.02) * c.a, fx.x * 0.6 * bw);
+    c.rgb = mix(c.rgb, c.rgb * vec3(1., 0.72, 0.75) + vec3(0.07, 0., 0.02) * c.a, fx.x * 0.75 * bw);
   }
 
   // Inside the mouth: warm dark cavity, tongue, softly shaded teeth. Nothing is pure white.
@@ -428,13 +433,78 @@ void main() {
     }
   }
 
-  float off = pose.x > 0. ? -0.005 : 0.005;
-  float rimA = max(0., c.a - layer(uv + vec2(off, 0.), 0.).a);
-  float rimB = max(0., c.a - layer(uv + vec2(-off * 0.8, -0.002), 0.).a);
-  c.rgb += rimA * rim * (0.26 + motion.z * 0.95 + abs(pose.x) * 0.32);
-  c.rgb += rimB * mix(rim, vec3(0.52, 0.94, 1.), 0.45) * (0.14 + motion.z * 0.45);
+  // Rim light from a softened silhouette (a coarse mip level), so wisps of hair glow as one smooth
+  // edge instead of sparkling pixel by pixel; it also lifts dark hair off a dark stage.
+  float off = pose.x > 0. ? -0.006 : 0.006;
+  float a0 = textureLod(frames, vec3(uv, 0.), 1.6).a;
+  float rimA = max(0., a0 - textureLod(frames, vec3(uv + vec2(off, 0.), 0.), 1.6).a) * c.a;
+  float rimB = max(0., a0 - textureLod(frames, vec3(uv + vec2(-off * 0.8, -0.006), 0.), 1.6).a) * c.a;
+  c.rgb += rimA * rim * (0.34 + motion.z * 0.9 + abs(pose.x) * 0.32);
+  c.rgb += rimB * mix(rim, vec3(0.86, 0.9, 1.), 0.35) * (0.3 + motion.z * 0.4);
   color = c * (1. - smoothstep(425., 512., o.y));
 }`;
+
+// Separable box blur and box max (dilation) over a W x H float map, radius r.
+function boxPass(src, W, H, r, max) {
+  const tmp = new Float32Array(W * H),
+    out = new Float32Array(W * H);
+  for (const [a, b, n, m, stride, step] of [
+    [src, tmp, W, H, 1, W],
+    [tmp, out, H, W, W, 1],
+  ])
+    for (let line = 0; line < m; line++)
+      for (let i = 0; i < n; i++) {
+        let v = 0;
+        for (let k = Math.max(0, i - r); k <= Math.min(n - 1, i + r); k++) {
+          const x = a[line * step + k * stride];
+          v = max ? Math.max(v, x) : v + x;
+        }
+        b[line * step + i * stride] = max ? v : v / (Math.min(n - 1, i + r) - Math.max(0, i - r) + 1);
+      }
+  return out;
+}
+
+// Where any expression frame repaints the mouth: each frame against idle, in a window around the
+// lips (never the eyes or cheeks), cleaned of compression noise, grown 4 px and softened. Measured
+// once per companion, so every face is covered exactly, whatever grin its artist painted.
+function mouthMaskData(px, r) {
+  const N = 512,
+    out = new Uint8Array(N * N);
+  const [cx, cy] = r.seam,
+    [hw, chin] = r.geo,
+    s = r.scale;
+  const up = 18 * s,
+    down = chin + 18 * s,
+    side = 2.7 * hw;
+  const x0 = Math.max(0, Math.floor(cx - side)),
+    x1 = Math.min(N, Math.ceil(cx + side)),
+    y0 = Math.max(0, Math.floor(cy - up)),
+    y1 = Math.min(N, Math.ceil(cy + down));
+  const W = x1 - x0,
+    H = y1 - y0;
+  if (W < 8 || H < 8) return out;
+  const diff = new Float32Array(W * H);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const j = ((y + y0) * N + x + x0) * 4;
+      let m = 0;
+      for (let f = 1; f < px.length; f++)
+        for (let c = 0; c < 4; c++) m = Math.max(m, Math.abs(px[f][j + c] - px[0][j + c]));
+      diff[y * W + x] = m;
+    }
+  const hit = boxPass(diff, W, H, 1, false).map((v) => (v > 14 ? 1 : 0));
+  const soft = boxPass(boxPass(boxPass(hit, W, H, 4, true), W, H, 3, false), W, H, 3, false);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const dy = y + y0 - cy;
+      const e = Math.hypot((x + x0 - cx) / side, dy / (dy < 0 ? up : down));
+      out[(y + y0) * N + x + x0] = Math.round(255 * Math.min(1, soft[y * W + x] * 1.6) * smooth(1, 0.8, e));
+    }
+  return out;
+}
+
+// For the face-rig tests only (they check the mouth mask against the real art).
+export const __rigTest = { faceRig, mouthMaskData, FRAMES, FACE };
 
 // GPU renderer: all frames of one companion live in a texture array, so a frame costs one draw call
 // and a handful of uniforms; nothing is re-uploaded while she talks.
@@ -469,6 +539,17 @@ function gpuRenderer(canvas) {
   // Premultiply on the CPU once per companion: browsers disagree on UNPACK_PREMULTIPLY_ALPHA for
   // texture arrays, and straight alpha would bleed the white transparent pixels into the outline.
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.uniform1i(gl.getUniformLocation(program, 'frames'), 0);
+  gl.uniform1i(gl.getUniformLocation(program, 'mouthMask'), 1);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R8, 512, 512);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.activeTexture(gl.TEXTURE0);
   const scratch = document.createElement('canvas');
   scratch.width = scratch.height = 512;
   const sctx = scratch.getContext('2d', { willReadFrequently: true });
@@ -485,8 +566,8 @@ function gpuRenderer(canvas) {
     get lost() {
       return lost;
     },
-    upload(images) {
-      FRAMES.forEach((k, i) => {
+    upload(images, rig) {
+      const frames = FRAMES.map((k, i) => {
         sctx.clearRect(0, 0, 512, 512);
         sctx.drawImage(images[k].img, 0, 0, 512, 512);
         const px = new Uint8Array(sctx.getImageData(0, 0, 512, 512).data.buffer);
@@ -497,8 +578,13 @@ function gpuRenderer(canvas) {
           px[j + 2] = px[j + 2] * a + 0.5;
         }
         gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px;
       });
       gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      // Frames 1 to 4 are the painted expressions (blink only touches the eyes).
+      gl.activeTexture(gl.TEXTURE1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RED, gl.UNSIGNED_BYTE, mouthMaskData(frames.slice(0, 5), rig));
+      gl.activeTexture(gl.TEXTURE0);
     },
     draw(f, r) {
       if (lost) return;
@@ -760,9 +846,9 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       const swap = () => {
         if (ticket !== loading) return;
         images = next;
-        renderer.upload(images);
-        shown = want;
         rig = faceRig(want);
+        renderer.upload(images, rig);
+        shown = want;
         canvas.classList.remove('is-swapping');
       };
       if (shown && shown !== want) {
@@ -1180,7 +1266,9 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     f.emo[1] = fw.focused * fk;
     f.emo[2] = fw.think * fk;
     f.emo[3] = fw.excited * fk;
-    f.own = (1 - talk) * (1 - clamp(restW * 2.5));
+    // The painted mouth of an expression frame hands over to the rigged one fast when speech starts,
+    // and comes back only once the rigged mouth has nearly closed, so two mouths never overlap.
+    f.own = (1 - smooth(0.08, 0.3, talk)) * (1 - clamp(restW * 2.5));
     f.lids[0] = lids[0];
     f.lids[1] = lids[1];
     f.shape[0] = clamp(S.open.x, 0, 1.1);
