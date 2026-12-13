@@ -155,6 +155,25 @@ def table_text(res: dict, cell: int = CELL) -> str:
 # ---------------------------------------------------------------- commands
 
 
+def audit_table(table):
+    """Exact row counts, repeated rows and missing values for one ingested sheet."""
+    import duckdb
+    con = duckdb.connect()
+    try:
+        con.execute("SET threads=2")
+        con.execute(f"SET memory_limit='{_duck_mem()}'")
+        con.read_parquet(table["parquet"]).create_view("sheet")
+        columns = [c[0] for c in con.execute("DESCRIBE sheet").fetchall()]
+        counts = ", ".join('count(*) - count("' + c.replace('"', '""') + '")' for c in columns)
+        result = con.execute("SELECT count(*), " + counts + " FROM sheet").fetchone()
+        distinct = con.execute("SELECT count(*) FROM (SELECT DISTINCT * FROM sheet)").fetchone()[0]
+        return {"table": table["name"], "sheet": table.get("sheet") or table["name"],
+                "rows": result[0], "duplicates": result[0] - distinct,
+                "missing": {c: n for c, n in zip(columns, result[1:]) if n}}
+    finally:
+        con.close()
+
+
 def cmd_data(args) -> int:
     cat = catalog()
     if args.table:
@@ -163,6 +182,9 @@ def cmd_data(args) -> int:
             near = difflib.get_close_matches(args.table, [t["name"] for t in cat["tables"]], n=3)
             print(f"no table {args.table!r}." + (f" did you mean: {', '.join(near)}" if near else ""))
             return 1
+        if args.audit:
+            print(json.dumps(audit_table(t), ensure_ascii=False))
+            return 0
         prof = _profile_of(t)
         print(f"table {t['name']}  ({t['rows']:,} rows, from {t['file']}{' sheet ' + t['sheet'] if t.get('sheet') else ''})")
         print("| column | type | nulls % | distinct | min | max | mean |\n|---|---|---|---|---|---|---|")
@@ -394,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "data":
         p = argparse.ArgumentParser(prog="data")
         p.add_argument("table", nargs="?")
+        p.add_argument("--audit", action="store_true", help="exact duplicate rows and nulls per column")
         return cmd_data(p.parse_args(rest))
     if sub == "sql":
         p = argparse.ArgumentParser(prog="sql")

@@ -70,6 +70,7 @@ DATA (already loaded; run `data` for the list, `data TABLE` for one table's colu
 {known}
 TOOLS (run them with your shell tool):
   data / data TABLE                           what is there: columns, types, nulls, min, max
+  data TABLE --audit                         exact duplicate row count and missing cells by column, as JSON
   sql "SELECT ..."                            DuckDB SQL over every table. Quote names with spaces: "Net Amount".
                                               --out out/name.csv (or .xlsx/.parquet) saves the whole result
   docs search "words" / docs read FILE --page N   the documents
@@ -556,8 +557,8 @@ class Desk:
         ready = [e for e in self.hub.drive.index.values() if e.get("status") == "ready" and (not files or e["name"] in files)]
         if len(ready) > 200:
             raise ApiError(400, "Select at most 200 files per job")
-        if review and (len(ready) != len(files) or any(e["kind"] != "doc" for e in ready)):
-            raise ApiError(400, "Review needs loaded documents. Use analysis for tables.")
+        if review and (len(ready) != len(files) or any(e["kind"] not in ("doc", "table") for e in ready)):
+            raise ApiError(400, "Review needs loaded documents or tables.")
         if not ready:
             raise ApiError(400, "no ready files: upload a table or a document to the drive first (or wait for it to load)")
         try:
@@ -799,7 +800,7 @@ class Desk:
         return self.hub.nirmana._model_for(role) or self.hub.nirmana._model_for("deep")
 
     async def _ask(self, job: dict, system: str, user: str, max_tokens: int = 2000, step: str = "") -> str:
-        model = self._model("deep")
+        model = self._model("reader" if step == "review-batch" else "deep")
         if model is None or model.get("kind") == "mock":
             return ""
         model = self.hub.router.should_route_model(model) or model

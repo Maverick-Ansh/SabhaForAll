@@ -206,8 +206,8 @@ export function createDesk() {
   function composer() {
     const all = data?.drive.files || [];
     const docs = all.filter(f => f.kind === 'doc');
-    const review = mode ? mode === 'review' : docs.length > 0 && !all.some(f => f.kind === 'table');
-    const ready = all.filter(f => f.status === 'ready' && (!review || f.kind === 'doc'));
+    const review = mode ? mode === 'review' : docs.length > 0;
+    const ready = all.filter(f => f.status === 'ready' && (!review || ['table', 'doc'].includes(f.kind)));
     const picked = new Set(ready.filter(f => !excluded.has(f.name)).map(f => f.name));
     const goal = h('textarea.textarea.dk-goal', {
       rows: 3, 'aria-label': 'Job goal',
@@ -264,17 +264,17 @@ export function createDesk() {
         openJob(j.id);
       } catch (e) { toast('Could not start', { tone: 'coral', sub: e.message }); }
       start.disabled = false;
-    } }, icon('play', 13), review ? 'Review documents' : 'Start working');
+    } }, icon('play', 13), review ? 'Review files' : 'Start working');
     render();
     const pending = all.filter(f => ['new', 'ingesting'].includes(f.status)).length;
     const failed = all.filter(f => f.status === 'failed').length;
     return h('div.card.dk-new', null,
       h('div.dk-sec-h', null, h('h2', null, 'New job')),
-      seg([['review', 'Review documents'], ['analysis', 'Analyze & build']], review ? 'review' : 'analysis', v => {
+      seg([['review', 'Review files'], ['analysis', 'Analyze & build']], review ? 'review' : 'analysis', v => {
         mode = v;
         replace(compSlot, composer());
       }),
-      h('p.dk-hint', null, review ? 'Read up to 200 documents. Get key passages, risks, decisions and deadlines with page references. Tables use Analyze & build.' :
+      h('p.dk-hint', null, review ? 'Review up to 200 files. Find key passages and deadlines, then check sheets for repeated rows and missing values.' :
         'Agents investigate your files with SQL and Python, verify findings and build deliverables.'),
       goal,
       review ? h('label.dk-opt', null, h('input', { type: 'checkbox', checked: synthesis, onchange: e => { synthesis = e.target.checked; } }),
@@ -283,7 +283,7 @@ export function createDesk() {
       ready.length ? h('div.dk-field', null,
         h('div.dk-tools', null, count, h('button.btn.sm', { onclick: () => bulk(true) }, 'Select shown'),
           h('button.btn.sm', { onclick: () => bulk(false) }, 'Clear shown')), search, chips) :
-        h('p.dk-hint', null, review ? 'Add a PDF, DOCX, PPTX or text document to begin.' : 'Add a file to begin.'),
+        h('p.dk-hint', null, review ? 'Add documents or spreadsheets to begin.' : 'Add a file to begin.'),
       review ? null : h('div.dk-field.row', null,
         h('div', null, h('label', null, 'How long'), seg(LENGTHS, draftHours, v => { draftHours = v; })),
         h('div', null, h('label', null, 'Agents'), seg([[1, '1'], [2, '2'], [3, '3'], [4, '4']], draftWorkers, v => { draftWorkers = v; }))),
@@ -295,7 +295,7 @@ export function createDesk() {
     return h('button.card.dk-job', { type: 'button', onclick: () => openJob(j.id) },
       h('div.dk-job-top', null, statusPill(j), h('span.dk-job-when', null, fmtAgo(j.created))),
       h('div.dk-job-t', null, j.title),
-      h('div.dk-job-s', null, j.mode === 'review' ? `${s.done}/${s.tasks} documents · ${s.errors || 0} unreadable` : `${s.verified || 0} verified of ${s.findings || 0} findings · ${s.done || 0}/${s.tasks || 0} tasks · ${s.artifacts || 0} files`));
+      h('div.dk-job-s', null, j.mode === 'review' ? `${s.done}/${s.tasks} files · ${s.errors || 0} unreadable` : `${s.verified || 0} verified of ${s.findings || 0} findings · ${s.done || 0}/${s.tasks || 0} tasks · ${s.artifacts || 0} files`));
   }
 
   function statusPill(j) {
@@ -362,7 +362,7 @@ export function createDesk() {
         h('h2.dk-jv-t', null, j.title),
         j.goal && j.goal !== j.title ? h('p.dk-jv-goal', null, j.goal) : null,
         review ? h('div.dk-stats', null, stat(`${s.done}/${s.tasks}`, 'processed'), !live ? [
-          stat(s.readable || 0, 'distinct', 'mint'), stat(s.duplicates || 0, 'duplicates'), stat(s.errors || 0, 'unreadable', 'coral'), stat(s.warnings || 0, 'check original', 'sun')] : null) :
+          stat(s.readable || 0, 'distinct', 'mint'), stat(s.sheets || 0, 'sheets'), stat(s.duplicates || 0, 'duplicates'), stat(s.errors || 0, 'unreadable', 'coral'), stat(s.warnings || 0, 'check original', 'sun')] : null) :
         h('div.dk-stats', null,
           stat(s.verified || 0, 'verified', 'mint'), stat(s.partial || 0, 'partly', 'sun'), stat(s.unverified || 0, 'not verified', 'coral'),
           stat(`${s.done || 0}/${s.tasks || 0}`, 'tasks done'), stat(s.artifacts || 0, 'files built'),
@@ -407,7 +407,7 @@ export function createDesk() {
     const search = h('input.input', { type: 'search', value: sourceQuery, 'aria-label': 'Search excerpts',
       placeholder: 'Search by filename, [source number] or excerpt', oninput: () => { sourceQuery = search.value; draw(); } });
     const filters = h('select.input', { 'aria-label': 'Filter excerpts', onchange: e => { sourceFilter = e.target.value; draw(); } },
-      ['', 'Deadline', 'Action', 'Risk', 'Decision', 'Duplicates', 'Needs attention'].map(v =>
+      ['', 'Deadline', 'Action', 'Risk', 'Decision', 'Data quality', 'Duplicates', 'Needs attention'].map(v =>
         h('option', { value: v, selected: sourceFilter === v }, v || 'All sources')));
     function draw() {
       const cards = [];
@@ -422,9 +422,11 @@ export function createDesk() {
             !title.toLowerCase().includes(q) && !evidence.some(e => e.quote.toLowerCase().includes(q))) continue;
         cards.push(h('details.card.dk-source', { open: Boolean(q) },
           h('summary', null, title, r.warning ? h('span.dk-hint', null, r.warning) : null, h('span.dk-hint', null, r.error || (r.duplicate ? `Same text as [${r.duplicate}]` :
-            `${r.pages} pages${r.blank ? ' · ' + r.blank + ' without text' : ''}`))),
-          evidence.map(e => h('blockquote', null, h('b', null, [`p. ${e.page}`, ...e.tags].join(' · ')), e.quote,
-            h('button.btn.sm', { onclick: () => showPage(r, e) }, 'View page')))));
+            `${r.pages} ${r.audits ? "sheets" : "pages"}${r.blank ? ' · ' + r.blank + ' without text' : ''}`))),
+          evidence.map(e => h('blockquote', null, h('b', null, [e.sheet || `p. ${e.page}`, ...e.tags].join(' · ')), e.quote,
+            e.table ? h('div.dk-hint', null, 'Table ' + e.table + ' · ' +
+              Object.entries(r.audits[e.page - 1].missing).map(([k, n]) => k + ' missing ' + n).join(', ')) :
+              h('button.btn.sm', { onclick: () => showPage(r, e) }, 'View page')))));
       }
       replace(list, h('p.dk-hint', { role: 'status' }, `${cards.length} matching sources`), cards);
     }
