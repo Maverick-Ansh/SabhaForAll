@@ -342,14 +342,16 @@ vec2 lidWipe(vec2 q, vec4 e, float lid) {
   float win = texture(mouthMask, q / 512.).g * smoothstep(1., 0.85, length(d / vec2(34., 26.)));
   float l = lid * lid * (3. - 2. * lid);
   float u = d.x / 20.;
-  float yl = mix(-15., 22., l) + 5. * (1. - l) * u * u;
+  // The edge starts as the open eye's arch (lower at the corners) and bends into the closed eye's smile
+  // (lower in the middle), so it meets the painted closed lash line along its whole length, never across it.
+  float yl = mix(-15., 28., l) + mix(5., -9., smoothstep(0.1, 0.5, l)) * u * u;
   float on = smoothstep(0., 0.06, lid);
   float cover = win * on * smoothstep(yl + 1.3, yl - 1.3, d.y);
-  // The lid's edge carries its lashes down: a dark line with a soft shadow on the eye below, only inside
-  // the eye, and gone once the closed frame's own lash line takes over.
+  // The lid's edge carries its lashes down: a dark line with a soft shadow on the eye below, only across
+  // the eye itself, fading out as it reaches the closed frame's own lash line.
   float below = d.y - yl;
-  float edge = 0.5 * exp(-below * below / 1.3) + 0.22 * exp(-below * below / 7.) * step(0., below);
-  float lash = smoothstep(0.85, 1., win) * on * edge * (1. - smoothstep(0.62, 0.9, lid));
+  float edge = 0.38 * exp(-below * below / 1.) + 0.18 * exp(-below * below / 6.) * step(0., below);
+  float lash = smoothstep(0.85, 1., win) * (1. - smoothstep(0.72, 0.95, abs(u))) * on * edge * (1. - smoothstep(0.45, 0.62, lid));
   return vec2(cover, lash);
 }
 
