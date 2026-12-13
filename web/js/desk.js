@@ -365,7 +365,8 @@ export function createDesk() {
     const review = j.mode === 'review';
     if (pane === 'guide' && (!review || j.status !== 'finished')) pane = 'report';
     const route = '#/desk/' + j.id + (pane === 'guide' ? '/guide' : '');
-    if (location.hash.startsWith('#/desk/') && location.hash !== route) history.replaceState(null, '', route);
+    // A tab the owner picked is a step Back can undo; a repaint from polling only corrects the address.
+    if (location.hash.startsWith('#/desk/') && location.hash !== route) history[force ? 'pushState' : 'replaceState'](null, '', route);
     const actions = review && !live && j.status === 'finished' ? [] : live ? [
       !review && j.status === 'running' ? h('button.btn.sm', { onclick: () => stop('finish'), title: 'Start no new tasks; let running ones finish, then write the final report' }, icon('check', 13), 'Finish') : null,
       h('button.btn.sm.danger', { onclick: () => stop('now') }, icon('stop', 12), 'Stop now'),
@@ -389,10 +390,10 @@ export function createDesk() {
         h('a.btn.ghost.sm', { href: `/api/desk/jobs/${enc(j.id)}/export?${tokenQ()}`, title: 'Report, findings with proof, tasks and every built file' }, icon('down', 13), 'Export'),
         ...actions),
       h('div.card.dk-jv-head', null,
-        h('div.dk-jv-row', null, statusPill(j), live && left ? h('span.dk-jv-left', null, `${fmtDur(left, true)} left`) : null,
+        h('div.dk-jv-row', null, statusPill(j), live && left && !review ? h('span.dk-jv-left', null, `${fmtDur(left, true)} left`) : null,
           j.wave ? h('span.dk-jv-left', null, `wave ${j.wave}`) : null),
-        h('h2.dk-jv-t', null, j.title),
-        j.goal && j.goal !== j.title ? h('p.dk-jv-goal', null, j.goal) : null,
+        h('h2.dk-jv-t', null, j.goal && j.goal.startsWith(j.title) ? j.goal : j.title),
+        j.goal && !j.goal.startsWith(j.title) ? h('p.dk-jv-goal', null, j.goal) : null,
         review ? reviewSummary(s, live) :
         h('div.dk-stats', null,
           stat(s.verified || 0, 'verified', 'mint'), stat(s.partial || 0, 'partly', 'sun'), stat(s.unverified || 0, 'not verified', 'coral'),
@@ -719,7 +720,7 @@ export function createDesk() {
     openId = id; detail = null; pane = 'report'; filter = 'all'; lastJobSig = ''; draftNote = '';
     if (id && location.hash.endsWith('/' + id + '/guide')) pane = 'guide';
     const want = id ? `#/desk/${id}${pane === 'guide' ? '/guide' : ''}` : '#/desk';
-    if (location.hash !== want) history.replaceState(null, '', want);
+    if (location.hash !== want) history.pushState(null, '', want);  // Back returns to where the owner was
     paintRight();
     load();
   }

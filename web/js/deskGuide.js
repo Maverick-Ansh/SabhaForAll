@@ -85,6 +85,16 @@ export function paintGuide(body, detail, preset = {}) {
       source = ''; scope.hidden = true; kind.value = state.value = query.value = ''; reset();
     } }, 'Reset'));
   const workspace = h('div.dg-work', null, h('div.card.dg-queue', null, rows, footer), panel);
+  // Up and down walk the queue from the keyboard, the way a list should.
+  rows.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const at = document.activeElement?.closest?.('.dg-item') || rows.querySelector('[aria-pressed="true"]');
+    const to = at && (e.key === 'ArrowDown' ? at.nextElementSibling : at.previousElementSibling);
+    if (!to) return;
+    e.preventDefault();
+    to.focus();
+    show(+to.dataset.key);
+  });
   const log = h('a.btn.sm', { href: base + '/log?' + token, hidden: true }, icon('down', 14), 'Review log');
   body.append(h('div.dg-intro', null, h('div', null, h('h3', null, 'Review guide'), overview), log),
     controls, workspace);
@@ -151,6 +161,11 @@ export function paintGuide(body, detail, preset = {}) {
         actions.append(h('button.btn.sm', {
           class: key === 'reviewed' ? 'brand' : '', disabled: !r.current && key === 'reviewed',
           onclick: async () => {
+            if (key === 'follow-up' && !note.value.trim()) {  // say so here, before a round trip refuses it
+              setText(feedback, 'Add a note first: what needs following up, and who should do it?');
+              note.focus();
+              return;
+            }
             const next = rows.querySelector('[aria-pressed="true"]')?.nextElementSibling;
             for (const b of actions.children) b.disabled = true;
             try {
@@ -187,8 +202,15 @@ export function paintGuide(body, detail, preset = {}) {
         h('h3', null, r.name), h('div.dg-address', null, h('code', null, address),
           h('button.btn.sm', { onclick: async e => {
             const b = e.currentTarget;
-            try { await navigator.clipboard.writeText(r.name + ' · ' + address); setText(b, 'Copied'); }
-            catch { setText(b, 'Select the address to copy'); }
+            const textOut = r.name + ' · ' + address;
+            try { await navigator.clipboard.writeText(textOut); setText(b, 'Copied'); }
+            catch {  // no clipboard API (a plain-http link): the old copy command still works
+              const t = h('textarea', { readonly: true, style: 'position:fixed;opacity:0' });
+              t.value = textOut; document.body.append(t); t.select();
+              const ok = document.execCommand('copy'); t.remove();
+              setText(b, ok ? 'Copied' : 'Select the address to copy');
+            }
+            setTimeout(() => setText(b, 'Copy location'), 1800);
           } }, 'Copy location'),
           r.current ? h('a.btn.sm', { href: '/api/drive/file/' + enc(r.name) + '?' + token }, icon('down', 13), 'Original') : null),
         !r.current ? h('p.dk-cloud-err', null, 'This is saved evidence. Check the latest source and run a new review before marking it reviewed.') : null,

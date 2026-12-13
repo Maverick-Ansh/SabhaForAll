@@ -72,3 +72,60 @@ def test_review_log_and_source_changes(tmp_path):
     assert not guide.inspect(desk, job, key)['current']
     with pytest.raises(ApiError):
         guide.decide(desk, job, key, dict(change, state='reviewed', revision=1))
+
+
+def test_formula_errors_from_cached_results(tmp_path):
+    """A formula reads as text; its #DIV/0! lives only in the result Excel cached. Both must reach the guide."""
+    import re
+    import zipfile
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = 'Calc'
+    sheet.append(['Item', 'Ratio'])
+    sheet.append(['a', '=1/0'])
+    sheet.append(['b', 2])
+    book.save(tmp_path / 'raw.xlsx')
+    with zipfile.ZipFile(tmp_path / 'raw.xlsx') as zin, zipfile.ZipFile(tmp_path / 'calc.xlsx', 'w') as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == 'xl/worksheets/sheet1.xml':
+                patched = re.sub(rb'<c r="B2"([^>]*)><f>1/0</f>(<v\s*/>|<v></v>)?', rb'<c r="B2" t="e"><f>1/0</f><v>#DIV/0!</v>', data)
+                assert patched != data
+                data = patched
+            zout.writestr(info, data)
+    rows = [dict(id=1, name='calc.xlsx', audits=[dict(sheet='Calc', rows=2, duplicates=0, missing={})])]
+    (tmp_path / 'review.json').write_text(json.dumps(rows))
+    versions = {'calc.xlsx': (tmp_path / 'calc.xlsx').stat().st_mtime}
+    drive = SimpleNamespace(index={'calc.xlsx': dict(name='calc.xlsx', status='ready', mtime=versions['calc.xlsx'])},
+                            path_of=lambda e: tmp_path / e['name'])
+    desk = SimpleNamespace(hub=SimpleNamespace(drive=drive), dir=lambda _: tmp_path)
+    job = dict(id='calc', versions=versions, ended=1)
+    guide.build(desk, job, {})
+    found = guide.listing(guide.path(desk, job), {'kind': 'Cell error'})
+    assert found['total'] == 1
+    item = guide.inspect(desk, job, found['items'][0]['id'])
+    assert item['location'] == 'Calc!B2' and '#DIV/0!' in item['title'] and '=1/0' in item['title']
+
+
+def test_csv_cells_are_located_like_excel(tmp_path):
+    """A CSV opens in Excel as one sheet named after the file: repeats and blanks get those addresses."""
+    (tmp_path / 'vendors.csv').write_text('vendor,country,owner\nV1,IN,Ops\nV2,IN,\nV1,IN,Ops\n', encoding='utf8')
+    rows = [dict(id=1, name='vendors.csv', audits=[dict(sheet='', rows=3, duplicates=1, missing={'owner': 1})])]
+    (tmp_path / 'review.json').write_text(json.dumps(rows))
+    versions = {'vendors.csv': (tmp_path / 'vendors.csv').stat().st_mtime}
+    drive = SimpleNamespace(index={'vendors.csv': dict(name='vendors.csv', status='ready', mtime=versions['vendors.csv'])},
+                            path_of=lambda e: tmp_path / e['name'])
+    desk = SimpleNamespace(hub=SimpleNamespace(drive=drive), dir=lambda _: tmp_path)
+    job = dict(id='csv', versions=versions, ended=1)
+    guide.build(desk, job, {})
+    db = guide.path(desk, job)
+    def one(kind):
+        found = guide.listing(db, {'kind': kind})
+        assert found['total'] == 1, kind
+        return guide.inspect(desk, job, found['items'][0]['id'])
+    assert one('Missing value')['location'] == 'vendors!C3'
+    repeat = one('Repeated row')
+    assert repeat['prior'] == 2 and repeat['row'] == 4
+    assert one('Sheet check')['proof'] == 'Counts matched'
+    assert not guide.listing(db, {'kind': 'Coverage'})['total']
