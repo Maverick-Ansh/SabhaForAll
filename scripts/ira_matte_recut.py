@@ -21,6 +21,8 @@ Needs rembg and pymatting (pip install "rembg[cpu]" pymatting); runs once, on an
 re-cut frames are what the repo ships. SRC holds the original frames (git show b6c1146:web/assets/ira/...):
 
     python scripts/ira_matte_recut.py SRC_DIR web/assets/ira [diya sora]
+
+Then rebuild their closed-eye frames (scripts/ira_blink_rebuild.py): this re-cut copies the old ones.
 """
 import os
 import sys

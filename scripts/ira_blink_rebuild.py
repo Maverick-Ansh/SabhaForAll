@@ -14,7 +14,8 @@ For each eye of the idle frame:
    on its outer half and the wing the open eye's liner has.
 
 Everything outside the eyes is the idle frame, byte for byte, so blending the frame in a blink can
-never show a seam. Usage (runs once; the rebuilt frames are what the repo ships):
+never show a seam. Run it after ira_matte_recut.py, which rewrites every frame of Diya and Sora (blink
+included) from the originals. Usage (runs once; the rebuilt frames are what the repo ships):
 
     python scripts/ira_blink_rebuild.py web/assets/ira [aria diya chloe sora] [--sheet out.png]
 """

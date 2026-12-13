@@ -290,7 +290,7 @@ const FRAG = `
 precision highp float;
 precision highp sampler2DArray;
 uniform sampler2DArray frames;   // 0 idle, 1 warm, 2 focused, 3 think, 4 excited, 5 blink
-uniform sampler2D mouthMask;     // where any expression frame paints its own mouth (measured on upload)
+uniform sampler2D mouthMask;     // r: where any expression frame paints its own mouth; g: the eyes a blink covers (measured on upload)
 uniform float px;               // frame-space units per device pixel
 uniform vec4 pose;               // look x, look y, roll, breath
 uniform vec4 motion;             // nod px, lean, glow, face scale
@@ -337,9 +337,9 @@ vec2 lidWipe(vec2 q, vec4 e, float lid) {
   if (lid < 0.004) return vec2(0.);
   float s = motion.w;
   vec2 d = (q - e.xy) / s;
-  // The solid core covers the whole painted eye with its lashes and liner (the biggest eyes reach about
-  // 18 x 13 from the iris), so a shut eye is the closed frame alone; outside it the two frames agree.
-  float win = smoothstep(1., 0.74, length(d / vec2(27., 20.)));
+  // Only the eye itself changes: the window is measured from the art (every pixel where some expression
+  // shows eye that the closed frame covers), so a blink in any mood leaves the skin round it alone.
+  float win = texture(mouthMask, q / 512.).g * smoothstep(1., 0.85, length(d / vec2(34., 26.)));
   float l = lid * lid * (3. - 2. * lid);
   float u = d.x / 20.;
   float yl = mix(-15., 22., l) + 5. * (1. - l) * u * u;
@@ -531,8 +531,48 @@ function mouthMaskData(px, r) {
   return out;
 }
 
-// For the face-rig tests only (they check the mouth mask against the real art).
-export const __rigTest = { faceRig, mouthMaskData, FRAMES, FACE };
+// Where a blink repaints the eyes: every pixel near either eye where some expression frame shows eye
+// (sclera, iris, lashes) that the closed frame covers, grown 3 px and softened. The lid then covers
+// whatever eye the face is making, wide or narrowed, and never touches the skin around it.
+function blinkMaskData(px, r) {
+  const N = 512,
+    out = new Uint8Array(N * N),
+    shut = px[5];
+  if (!shut) return out;
+  const s = r.scale;
+  for (const e of [r.eyeL, r.eyeR]) {
+    const rx = 32 * s,
+      ry = 24 * s;
+    const x0 = Math.max(0, Math.floor(e[0] - rx)),
+      x1 = Math.min(N, Math.ceil(e[0] + rx)),
+      y0 = Math.max(0, Math.floor(e[1] - ry)),
+      y1 = Math.min(N, Math.ceil(e[1] + ry));
+    const W = x1 - x0,
+      H = y1 - y0;
+    if (W < 8 || H < 8) continue;
+    const diff = new Float32Array(W * H);
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        const j = ((y + y0) * N + x + x0) * 4;
+        let m = 0;
+        for (let f = 0; f < 5; f++)
+          for (let c = 0; c < 3; c++) m = Math.max(m, Math.abs(px[f][j + c] - shut[j + c]));
+        diff[y * W + x] = m;
+      }
+    const hit = boxPass(diff, W, H, 1, false).map((v) => (v > 34 ? 1 : 0));
+    const soft = boxPass(boxPass(boxPass(hit, W, H, 3, true), W, H, 2, false), W, H, 2, false);
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        const k = (y + y0) * N + x + x0;
+        const v = Math.round(255 * Math.min(1, soft[y * W + x] * 1.5) * smooth(1, 0.85, Math.hypot((x + x0 - e[0]) / rx, (y + y0 - e[1]) / ry)));
+        out[k] = Math.max(out[k], v);
+      }
+  }
+  return out;
+}
+
+// For the face-rig tests only (they check the masks against the real art).
+export const __rigTest = { faceRig, mouthMaskData, blinkMaskData, FRAMES, FACE };
 
 // GPU renderer: all frames of one companion live in a texture array, so a frame costs one draw call
 // and a handful of uniforms; nothing is re-uploaded while she talks.
@@ -572,7 +612,7 @@ function gpuRenderer(canvas) {
   gl.uniform1i(gl.getUniformLocation(program, 'mouthMask'), 1);
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R8, 512, 512);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG8, 512, 512);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -609,9 +649,16 @@ function gpuRenderer(canvas) {
         return px;
       });
       gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
-      // Frames 1 to 4 are the painted expressions (blink only touches the eyes).
+      // Frames 1 to 4 are the painted expressions, frame 5 the closed eyes: one mask each, as r and g.
+      const mouth = mouthMaskData(frames.slice(0, 5), rig),
+        eyes = blinkMaskData(frames, rig),
+        rg = new Uint8Array(512 * 512 * 2);
+      for (let k = 0; k < mouth.length; k++) {
+        rg[2 * k] = mouth[k];
+        rg[2 * k + 1] = eyes[k];
+      }
       gl.activeTexture(gl.TEXTURE1);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RED, gl.UNSIGNED_BYTE, mouthMaskData(frames.slice(0, 5), rig));
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RG, gl.UNSIGNED_BYTE, rg);
       gl.activeTexture(gl.TEXTURE0);
     },
     draw(f, r) {
