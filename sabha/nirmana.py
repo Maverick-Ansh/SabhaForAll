@@ -554,7 +554,7 @@ class Nirmana:
 
     def combos(self) -> dict:
         gpus = self._gpus()
-        builtin = catalog.presets(gpus) if gpus else []
+        builtin = catalog.presets(gpus)  # no GPU: the CPU presets (Ollama), sized by RAM
         saved = self._load_combos()
         saved.sort(key=lambda c: -(c.get("updated_ts") or 0))
         return {

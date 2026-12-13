@@ -563,8 +563,8 @@ async def use_catalog(request):
 
     def apply():
         gpus = _box_gpus(hub)
-        if not gpus:
-            raise ApiError(409, "no GPU on this box (or the box launcher did not start it): nothing to serve models on")
+        if not gpus and not body.get("preset"):  # a GPU-less box serves only its CPU presets (Ollama)
+            raise ApiError(409, "no GPU on this box: pick one of its CPU presets, or run on a GPU for the full catalog")
         cur = _layout(hub).get("servers") or []
         if body.get("preset"):
             pre = next((p for p in catalog.presets(gpus) if p["id"] == body["preset"]), None)
