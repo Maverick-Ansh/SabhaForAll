@@ -195,3 +195,48 @@
 .dk-page::backdrop { background: rgba(20, 18, 40, .4); }
 .dk-page .dk-sec-h { position: sticky; top: -22px; padding: 12px 0; background: inherit; }
 .dk-source blockquote button { display: block; margin-top: 6px; }
+
+/* Keep the review, its evidence and its exports together. */
+.dk-reading .dk-drive, .dk-reading .dk-head { display: none; }
+.dk-reading .dk-grid { grid-template-columns: minmax(0, 1fr); max-width: 1100px; }
+.dk-reading .dk-jv-head { padding: clamp(16px, 3vw, 30px); }
+.dk-reading .dk-jv-t { font-size: clamp(21px, 2.6vw, 30px); letter-spacing: -.03em; overflow-wrap: anywhere; }
+.dk-reading .dk-jv-goal { overflow-wrap: anywhere; }
+.dk-reading .dk-tabs { scroll-margin-top: 16px; flex-wrap: wrap; max-width: 100%; }
+.dk-overview { margin-top: 22px; }
+.dk-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 8px; }
+.dk-metric { padding: 14px; text-align: left; background: var(--wash); border: 1px solid transparent; border-radius: 14px; color: var(--ink); font: inherit; cursor: pointer; }
+.dk-metric:hover, .dk-metric:focus-visible { border-color: var(--core-a); }
+.dk-metric b { font-size: clamp(20px, 2.1vw, 26px); font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.035em; }
+.dk-metric span { display: flex; align-items: center; justify-content: space-between; color: var(--ink-2); margin-top: 5px; font-size: 12px; }
+.dk-metric.warn { background: var(--sun-soft, var(--wash)); }
+.dk-metric.warn b, .desk .dk-issue { color: var(--sun-deep); font-weight: 650; }
+.dk-progress { width: 100%; height: 6px; accent-color: var(--core-a); margin-bottom: 12px; }
+.dk-books, .dk-result-foot { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.dk-result-foot { margin: 16px 0 4px; justify-content: space-between; }
+.dk-reading .dk-report { padding: 0 clamp(15px, 3vw, 30px); }
+.dk-section { padding: 16px 0; border-bottom: 1px solid var(--line); }
+.dk-section:last-child { border-bottom: 0; }
+.dk-section summary { cursor: pointer; font-size: 16px; color: var(--ink); font-weight: 600; }
+.dk-section summary::marker { color: var(--ink-3); }
+.dk-section p { max-width: 86ch; margin: 12px 0 0; }
+.dk-section .btn.sm { display: inline-flex; padding: 1px 5px; font-size: 12px; height: 23px; min-height: 0; color: var(--lilac-deep); vertical-align: baseline; }
+.dk-audit { padding: 0 18px 5px; min-width: 0; }
+.dk-audit-wrap { max-height: 58vh; overflow: auto; }
+.dk-audit table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; text-align: left; white-space: nowrap; }
+.dk-audit th { position: sticky; top: 0; z-index: 1; background: var(--paper); }
+.dk-audit :is(td, th) { padding: 12px; border-bottom: 1px solid var(--line); }
+.dk-audit :is(td, th):nth-child(n+3) { text-align: right; font-variant-numeric: tabular-nums; }
+.dk-audit button { font: inherit; border: 0; padding: 0; background: none; color: var(--ink-2); cursor: pointer; }
+.dk-audit .dk-book-link, .dk-audit th[aria-sort]:not([aria-sort="none"]) button { color: var(--lilac-deep); font-weight: 600; }
+.dk-audit .dk-book-link:hover { text-decoration: underline; }
+.dk-audit tbody tr:hover { background: var(--wash); }
+.dk-tools input { min-width: 0; }
+@media (max-width: 600px) {
+  .dk-reading .dk-scroll { padding-top: 14px; }
+  .dk-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dk-metric { padding: 10px; }
+  .dk-metric:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .dk-books .btn { max-width: 100%; overflow-wrap: anywhere; }
+  .dk-new .dk-start { width: 100%; }
+}

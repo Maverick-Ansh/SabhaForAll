@@ -140,6 +140,7 @@ export function createDesk() {
       h('div.dk-file-b', null,
         h('div.dk-file-n', { title: f.name }, f.name),
         h('div.dk-file-m', null, f.status === 'failed' ? truncate(f.error || 'could not read it', 90) : metaOf(f),
+          f.warning ? h('span.dk-tag.dk-issue', { title: f.warning }, 'Check original') : null,
           f.source === 'kaggle' ? h('span.dk-tag', null, 'Kaggle input') : null,
           f.synced ? h('span.dk-tag.ok', { title: 'Saved in your cloud copy' }, 'cloud') : null)),
       state,
@@ -165,7 +166,7 @@ export function createDesk() {
           u.err ? h('div.dk-file-m.bad', null, u.err, !uploading ? h('button.btn.sm', { onclick: () => addFiles([...uploads.values()].map(x => x.file)) }, 'Retry failed') : null) : h('div.dk-bar', null, h('i', { style: { width: `${Math.round(u.pct * 100)}%` } })))));
     }
     for (const f of files) if (f.name.toLowerCase().includes(findFile.value.toLowerCase())) rows.push(fileRow(f));
-    if (!rows.length) rows.push(h('div.dk-empty', null, 'No files yet.'));
+    if (!rows.length) rows.push(h('div.dk-empty', null, files.length ? 'No matching files.' : 'No files yet.'));
     replace(fileList, ...rows);
   }
 
@@ -201,12 +202,12 @@ export function createDesk() {
   let draftGoal = '', draftHours = 1, draftWorkers = 3, lastReadyKey = '';
   let draftNote = '', lastJobSig = '';
 
-  let mode = '', synthesis = false, query = '';
+  let mode = '', synthesis = false, query = '', fileKind = '';
   const excluded = new Set();
   function composer() {
     const all = data?.drive.files || [];
     const docs = all.filter(f => f.kind === 'doc');
-    const review = mode ? mode === 'review' : docs.length > 0;
+    const review = mode ? mode === 'review' : docs.length > 0 || !all.length;
     const ready = all.filter(f => f.status === 'ready' && (!review || ['table', 'doc'].includes(f.kind)));
     const picked = new Set(ready.filter(f => !excluded.has(f.name)).map(f => f.name));
     const goal = h('textarea.textarea.dk-goal', {
@@ -219,7 +220,10 @@ export function createDesk() {
     const chips = h('div.dk-chips');
     const search = h('input.input', { type: 'search', placeholder: 'Filter sources by name', 'aria-label': 'Filter sources', value: query,
       oninput: () => { query = search.value; render(); } });
-    const shown = () => ready.filter(f => f.name.toLowerCase().includes(query.toLowerCase()));
+    const kinds = h('select.input', { 'aria-label': 'Select file type', onchange: () => { fileKind = kinds.value; render(); } },
+      [['', 'All types'], ['doc', 'Documents'], ['table', 'Spreadsheets & data']].map(([v, label]) =>
+        h('option', { value: v, selected: fileKind === v }, label)));
+    const shown = () => ready.filter(f => (!fileKind || f.kind === fileKind) && f.name.toLowerCase().includes(query.toLowerCase()));
     function select(name, on) {
       if (on) { picked.add(name); excluded.delete(name); }
       else { picked.delete(name); excluded.add(name); }
@@ -229,7 +233,8 @@ export function createDesk() {
       start.disabled = !picked.size || picked.size > 200;
     }
     function render() {
-      replace(chips, shown().map(f => {
+      const matches = shown();
+      replace(chips, matches.map(f => {
         const b = h('button.dk-chip', { 'aria-pressed': String(picked.has(f.name)), title: f.name, onclick: () => {
           select(f.name, !picked.has(f.name));
           b.setAttribute('aria-pressed', String(picked.has(f.name)));
@@ -237,6 +242,7 @@ export function createDesk() {
         } }, icon(KIND_ICON[f.kind] || 'file', 12), truncate(f.name, 34));
         return b;
       }));
+      if (!matches.length) chips.append(h('div.dk-hint', null, 'No files match these filters.'));
       update();
     }
     function bulk(on) {
@@ -282,7 +288,7 @@ export function createDesk() {
       pending || failed ? h('p.dk-hint', null, `${pending} loading · ${failed} failed. Only selected, ready files will be included.`) : null,
       ready.length ? h('div.dk-field', null,
         h('div.dk-tools', null, count, h('button.btn.sm', { onclick: () => bulk(true) }, 'Select shown'),
-          h('button.btn.sm', { onclick: () => bulk(false) }, 'Clear shown')), search, chips) :
+          h('button.btn.sm', { onclick: () => bulk(false) }, 'Clear shown')), h('div.dk-tools', null, search, kinds), chips) :
         h('p.dk-hint', null, review ? 'Add documents or spreadsheets to begin.' : 'Add a file to begin.'),
       review ? null : h('div.dk-field.row', null,
         h('div', null, h('label', null, 'How long'), seg(LENGTHS, draftHours, v => { draftHours = v; })),
@@ -304,6 +310,7 @@ export function createDesk() {
   }
 
   function paintRight() {
+    el.classList.toggle('dk-reading', Boolean(openId && detail?.job.mode === 'review'));
     if (openId) { paintJob(); return; }
     const jobs = (data && data.jobs) || [];
     const readyKey = ((data && data.drive && data.drive.files) || []).map(f => f.name + ':' + f.status).join('|');
@@ -325,7 +332,7 @@ export function createDesk() {
       detail.job.stats, (detail.report || '').length, (detail.findings || []).length, (detail.tasks || []).length, (detail.artifacts || []).length]);
     const activeInNote = jobEl.contains(document.activeElement) && document.activeElement && document.activeElement.classList.contains('dk-note');
     if (!force && sig === lastJobSig && right.firstChild === jobEl) return;
-    if (!force && activeInNote) return;  // never wipe what the owner is actively typing
+    if (!force && (activeInNote || jobEl.querySelector('.dk-tools:focus-within'))) return;  // never wipe what the owner is actively typing
     lastJobSig = sig;
     const j = detail.job, s = j.stats || {};
     const live = j.status === 'running' || j.status === 'finishing';
@@ -344,10 +351,14 @@ export function createDesk() {
       h('button.btn.sm.danger', { onclick: () => stop('now') }, icon('stop', 12), 'Stop now'),
     ] : [h('button.btn.sm', { onclick: async () => { try { await post(`/api/desk/jobs/${enc(j.id)}/resume`, { hours: 1 }); load(); } catch (e) { toast('Could not resume', { tone: 'coral', sub: e.message }); } } }, icon('play', 12), review ? 'Resume review' : 'Work 1 h more')];
     const mean = detail.rewards && detail.rewards.mean != null ? Math.round(detail.rewards.mean * 100) : null;
-    const tabs = review ? [['report', 'Brief'], ['sources', `Sources ${detail.sources.length}`], ['files', 'Files']] : [['report', 'Report'], ['findings', `Findings ${s.findings || 0}`], ['tasks', `Tasks ${s.tasks || 0}`], ['files', `Files ${s.artifacts || 0}`]];
+    const sheetCount = review ? sheetRows().length : 0;
+    const tabs = review ? [['report', 'Brief'], ['sources', `Sources ${detail.sources.length}`],
+      ...(sheetCount ? [['sheets', 'Sheets ' + sheetCount]] : []),
+      ['files', 'Files ' + detail.artifacts.length]] : [['report', 'Report'], ['findings', `Findings ${s.findings || 0}`], ['tasks', `Tasks ${s.tasks || 0}`], ['files', `Files ${s.artifacts || 0}`]];
     const seg = h('div.seg.dk-tabs', null, tabs.map(([k, label]) => h('button', { 'aria-pressed': String(k === pane), onclick: () => { pane = k; paintJob(true); } }, label)));
     const body = h('div.dk-pane');
     if (pane === 'report') paintReport(body);
+    else if (pane === 'sheets') paintSheets(body);
     else if (pane === 'sources') paintSources(body);
     else if (pane === 'findings') paintFindings(body);
     else if (pane === 'tasks') paintTasks(body);
@@ -361,8 +372,7 @@ export function createDesk() {
           j.wave ? h('span.dk-jv-left', null, `wave ${j.wave}`) : null),
         h('h2.dk-jv-t', null, j.title),
         j.goal && j.goal !== j.title ? h('p.dk-jv-goal', null, j.goal) : null,
-        review ? h('div.dk-stats', null, stat(`${s.done}/${s.tasks}`, 'processed'), !live ? [
-          stat(s.readable || 0, 'distinct', 'mint'), stat(s.sheets || 0, 'sheets'), stat(s.duplicates || 0, 'duplicates'), stat(s.errors || 0, 'unreadable', 'coral'), stat(s.warnings || 0, 'check original', 'sun')] : null) :
+        review ? reviewSummary(s, live) :
         h('div.dk-stats', null,
           stat(s.verified || 0, 'verified', 'mint'), stat(s.partial || 0, 'partly', 'sun'), stat(s.unverified || 0, 'not verified', 'coral'),
           stat(`${s.done || 0}/${s.tasks || 0}`, 'tasks done'), stat(s.artifacts || 0, 'files built'),
@@ -372,6 +382,92 @@ export function createDesk() {
         review ? (!live && j.synthesis && !s.observations ? h('p.dk-hint', null, 'No model observations available. Showing source excerpts.') : null) : note),
       seg, body);
     if (right.firstChild !== jobEl) replace(right, jobEl);
+  }
+
+  let sheetQuery = '', sheetSort = 'repeats', descending = true;
+  function sheetRows() {
+    return (detail.sources || []).flatMap(r => (r.audits || []).map(a => ({
+      id: r.id, file: r.name, name: a.sheet, rows: a.rows, repeats: a.duplicates,
+      missing: Object.values(a.missing).reduce((n, v) => n + v, 0),
+    })));
+  }
+
+  function visit(target, query = '', filterBy = '') {
+    sourceFilter = filterBy;
+    sourceQuery = query;
+    pane = target;
+    paintJob(true);
+    jobEl.querySelector('.dk-tabs')?.scrollIntoView({ block: 'start' });
+  }
+
+  function workbookLinks() {
+    const books = (detail.artifacts || []).filter(a => /\.xlsx$/i.test(a.path));
+    if (!books.length) return null;
+    return h('div.dk-books', null, books.map(a => h('a.btn.sm', {
+      href: `/api/desk/jobs/${enc(openId)}/file?path=${enc(a.path)}&${tokenQ()}`,
+      title: 'Download ' + a.path + ' · ' + fmtBytes(a.bytes),
+    }, icon('down', 14), a.path.replace(/^out\//, ''))));
+  }
+
+  function reviewSummary(s, live) {
+    const rows = sheetRows();
+    const sum = key => rows.reduce((n, row) => n + row[key], 0);
+    const flagged = detail.sources.filter(r => r.error || r.warning || r.blank).length;
+    const metric = (n, label, action, tone = '') => h('button.dk-metric', {
+      class: tone, onclick: action, type: 'button',
+    }, h('b', null, n), h('span', null, label, icon('chev-right', 12)));
+    return h('div.dk-overview', null,
+      live ? h('progress.dk-progress', { max: s.tasks || 1, value: s.done || 0, 'aria-label': 'Files processed' }) : null,
+      h('div.dk-metrics', null,
+        metric(`${s.done || 0}/${s.tasks}`, 'Files processed', () => visit('sources')),
+        rows.length ? [
+          metric(sum('rows').toLocaleString(), 'Rows across ' + rows.length + ' sheets', () => visit('sheets')),
+          ...[['repeats', 'Repeated rows'], ['missing', 'Missing cells']].map(([key, label]) =>
+            metric(sum(key).toLocaleString(), label, () => { sheetSort = key; descending = true; sheetQuery = ''; visit('sheets'); })),
+        ] : null,
+        metric(fmtNum(flagged), 'Needs attention', () => visit('sources', '', 'Needs attention'), flagged ? 'warn' : '')),
+      h('div.dk-result-foot', null,
+        !live ? h('span.dk-hint', null, [`${s.readable || 0} distinct files`, `${s.duplicates || 0} duplicate files`,
+          `${s.errors || 0} unreadable`].join(' · ')) : null, workbookLinks()));
+  }
+
+  function paintSheets(body) {
+    const rows = sheetRows();
+    const search = h('input.input', { type: 'search', value: sheetQuery, placeholder: 'Find a workbook or sheet',
+      'aria-label': 'Find a workbook or sheet', oninput: () => { sheetQuery = search.value; draw(); } });
+    const count = h('span.dk-hint', { role: 'status' });
+    const fields = [['file', 'Workbook'], ['name', 'Sheet'], ['rows', 'Rows'], ['repeats', 'Repeated'], ['missing', 'Missing']];
+    const table = h('table', { 'aria-label': 'Spreadsheet checks' });
+    const headers = fields.map(([key, title]) => h('th', { scope: 'col' },
+      h('button', { onclick: () => {
+        descending = sheetSort === key ? !descending : !['name', 'file'].includes(key);
+        sheetSort = key;
+        draw();
+      } }, title, h('span', { 'aria-hidden': 'true' }))));
+    const tbody = h('tbody');
+    table.append(h('thead', null, h('tr', null, headers)), tbody);
+    function draw() {
+      const q = sheetQuery.trim().toLowerCase();
+      const visible = rows.filter(r => (r.file + ' ' + r.name).toLowerCase().includes(q));
+      visible.sort((a, b) => {
+        const x = a[sheetSort], y = b[sheetSort];
+        return (descending ? -1 : 1) * (typeof x === 'number' ? x - y : x.localeCompare(y, undefined, { numeric: true }));
+      });
+      headers.forEach((th, i) => {
+        const selected = fields[i][0] === sheetSort;
+        th.setAttribute('aria-sort', selected ? descending ? 'descending' : 'ascending' : 'none');
+        setText(th.querySelector('span'), selected ? descending ? ' ↓' : ' ↑' : '');
+      });
+      setText(count, `${visible.length} of ${rows.length} sheets`);
+      replace(tbody, visible.map(r => h('tr', null,
+        h('td', null, h('button.dk-book-link', { onclick: () => visit('sources', '[' + r.id + ']') }, r.file)),
+        h('td', null, r.name), ...['rows', 'repeats', 'missing'].map(k =>
+          h('td', { class: k !== 'rows' && r[k] ? 'dk-issue' : '' }, r[k].toLocaleString())))));
+    }
+    body.append(h('div.card.dk-audit', null, h('div.dk-tools', null, search, count),
+      h('div.dk-audit-wrap', { tabindex: 0 }, table),
+      h('p.dk-hint', null, 'Repeated rows count identical copies after the first on each sheet. Select a workbook to see missing values by column.')));
+    draw();
   }
 
   function stat(v, label, tone, title) {
@@ -430,7 +526,9 @@ export function createDesk() {
       }
       replace(list, h('p.dk-hint', { role: 'status' }, `${cards.length} matching sources`), cards);
     }
-    body.append(h('div.dk-tools', null, search, filters), list);
+    body.append(h('div.dk-tools', null, search, filters, h('button.btn.sm', { onclick: () => {
+      search.value = sourceQuery = filters.value = sourceFilter = ''; draw(); search.focus();
+    } }, 'Reset')), list);
     draw();
   }
 
@@ -443,15 +541,24 @@ export function createDesk() {
     }
     const md = h('div.md.dk-md');
     if (j.mode === 'review') {
+      let section = null, skip = false;
+      md.classList.add('dk-brief');
       for (const line of detail.report.split('\n')) {
         if (line === '## Source index') break;
-        if (line.startsWith('#')) md.append(h(line.startsWith('##') ? 'h2' : 'h1', null, line.replace(/^#+ /, '')));
-        else if (line) {
+        if (line.startsWith('## ')) {
+          const title = line.slice(3);
+          skip = title === 'Spreadsheet checks';
+          if (skip) continue;
+          const expanded = title === 'Agent observations' || !section;
+          section = h('details.dk-section', { open: expanded }, h('summary', null, title));
+          md.append(section);
+        } else if (line && section && !skip) {
           const parts = line.replace(/^- /, '').split(/(\[\d+\])/g);
-          md.append(h('p', null, parts.map(part => /^\[\d+\]$/.test(part) ?
-            h('button.btn.sm', { onclick: () => { sourceQuery = part; sourceFilter = ''; pane = 'sources'; paintJob(true); } }, part) : part)));
+          section.append(h('p', null, parts.map(part => /^\[\d+\]$/.test(part) ?
+            h('button.btn.sm', { onclick: () => { visit('sources', part); } }, part) : part)));
         }
       }
+      if (!section) md.append(h('p', null, 'No passages available. Check Sources for file details.'));
     } else renderInto(md, detail.report);
     body.append(listenBar(j), h('div.card.dk-report', null, md));
   }
@@ -565,7 +672,8 @@ export function createDesk() {
 
   // ---------- data
   function openJob(id) {
-    sourceQuery = sourceFilter = '';
+    sheetQuery = sourceQuery = sourceFilter = '';
+    sheetSort = 'repeats'; descending = true; scroll.scrollTop = 0;
     openId = id; detail = null; pane = 'report'; filter = 'all'; lastJobSig = ''; draftNote = '';
     const want = id ? `#/desk/${id}` : '#/desk';
     if (location.hash !== want) history.replaceState(null, '', want);
@@ -576,18 +684,21 @@ export function createDesk() {
   async function load() {
     clearTimeout(timer);
     try {
-      data = await get('/api/desk');
+      if (!openId || !data || detail?.job.mode !== 'review') data = await get('/api/desk');
       if (openId && !(detail?.job.id === openId && detail.job.mode === 'review' && detail.job.status === 'finished')) {
         const id = openId;
         const result = await get(`/api/desk/jobs/${enc(id)}`);
         if (id === openId) detail = result;
       }
-      paintDrive();
+      if (!openId || detail?.job.mode !== 'review') paintDrive();
       paintRight();
     } catch (e) {
       if (e.status === 404 && openId) { openId = null; paintRight(); }
     }
-    if (active) timer = setTimeout(load, document.hidden ? 15000 : 4000);
+    const settled = openId && detail?.job.mode === 'review' && detail.job.status === 'finished';
+    if (active && (!settled || jobEl.querySelector('.dk-tools:focus-within'))) {
+      timer = setTimeout(load, document.hidden ? 15000 : 4000);
+    }
   }
   const refresh = () => load();
 
