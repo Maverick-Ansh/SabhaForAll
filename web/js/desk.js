@@ -2,6 +2,7 @@
 // dataset) and desk jobs (agents working on those files for hours: they compute, check and build, and the hub
 // re-runs every finding's query before it counts). Left: the drive. Right: a new job, or one job's report,
 // findings with their proof, tasks and the files the agents built.
+import { paintGuide } from './deskGuide.js';
 import { h, icon, clear, setText, replace } from './dom.js';
 import { get, post, del, api, getToken, enc } from './api.js';
 import { renderInto } from './md.js';
@@ -346,18 +347,22 @@ export function createDesk() {
       } });
     note.value = draftNote;
     const review = j.mode === 'review';
+    if (pane === 'guide' && (!review || j.status !== 'finished')) pane = 'report';
+    const route = '#/desk/' + j.id + (pane === 'guide' ? '/guide' : '');
+    if (location.hash.startsWith('#/desk/') && location.hash !== route) history.replaceState(null, '', route);
     const actions = review && !live && j.status === 'finished' ? [] : live ? [
       !review && j.status === 'running' ? h('button.btn.sm', { onclick: () => stop('finish'), title: 'Start no new tasks; let running ones finish, then write the final report' }, icon('check', 13), 'Finish') : null,
       h('button.btn.sm.danger', { onclick: () => stop('now') }, icon('stop', 12), 'Stop now'),
     ] : [h('button.btn.sm', { onclick: async () => { try { await post(`/api/desk/jobs/${enc(j.id)}/resume`, { hours: 1 }); load(); } catch (e) { toast('Could not resume', { tone: 'coral', sub: e.message }); } } }, icon('play', 12), review ? 'Resume review' : 'Work 1 h more')];
     const mean = detail.rewards && detail.rewards.mean != null ? Math.round(detail.rewards.mean * 100) : null;
     const sheetCount = review ? sheetRows().length : 0;
-    const tabs = review ? [['report', 'Brief'], ['sources', `Sources ${detail.sources.length}`],
+    const tabs = review ? [['report', 'Brief'], ...(j.status === 'finished' ? [['guide', 'Review guide']] : []), ['sources', `Sources ${detail.sources.length}`],
       ...(sheetCount ? [['sheets', 'Sheets ' + sheetCount]] : []),
       ['files', 'Files ' + detail.artifacts.length]] : [['report', 'Report'], ['findings', `Findings ${s.findings || 0}`], ['tasks', `Tasks ${s.tasks || 0}`], ['files', `Files ${s.artifacts || 0}`]];
-    const seg = h('div.seg.dk-tabs', null, tabs.map(([k, label]) => h('button', { 'aria-pressed': String(k === pane), onclick: () => { pane = k; paintJob(true); } }, label)));
+    const seg = h('div.seg.dk-tabs', null, tabs.map(([k, label]) => h('button', { 'aria-pressed': String(k === pane), onclick: () => { guidePreset = {}; pane = k; paintJob(true); } }, label)));
     const body = h('div.dk-pane');
     if (pane === 'report') paintReport(body);
+    else if (pane === 'guide') paintGuide(body, detail, guidePreset);
     else if (pane === 'sheets') paintSheets(body);
     else if (pane === 'sources') paintSources(body);
     else if (pane === 'findings') paintFindings(body);
@@ -382,6 +387,12 @@ export function createDesk() {
         review ? (!live && j.synthesis && !s.observations ? h('p.dk-hint', null, 'No model observations available. Showing source excerpts.') : null) : note),
       seg, body);
     if (right.firstChild !== jobEl) replace(right, jobEl);
+  }
+
+  let guidePreset = {};
+  function guideFor(source = '', kind = '', query = '') {
+    guidePreset = { source, kind, query };
+    visit('guide');
   }
 
   let sheetQuery = '', sheetSort = 'repeats', descending = true;
@@ -462,11 +473,15 @@ export function createDesk() {
       replace(tbody, visible.map(r => h('tr', null,
         h('td', null, h('button.dk-book-link', { onclick: () => visit('sources', '[' + r.id + ']') }, r.file)),
         h('td', null, r.name), ...['rows', 'repeats', 'missing'].map(k =>
-          h('td', { class: k !== 'rows' && r[k] ? 'dk-issue' : '' }, r[k].toLocaleString())))));
+          h('td', { class: k !== 'rows' && r[k] ? 'dk-issue' : '' },
+            k !== 'rows' && r[k] && detail.job.status === 'finished' ?
+              h('button.dk-book-link', { title: 'Locate in original', onclick: () =>
+                guideFor(r.id, k === 'repeats' ? 'Repeated row' : 'Missing value', r.name + '!') }, r[k].toLocaleString())
+              : r[k].toLocaleString())))));
     }
     body.append(h('div.card.dk-audit', null, h('div.dk-tools', null, search, count),
       h('div.dk-audit-wrap', { tabindex: 0 }, table),
-      h('p.dk-hint', null, 'Repeated rows count identical copies after the first on each sheet. Select a workbook to see missing values by column.')));
+      h('p.dk-hint', null, 'Repeated rows count identical copies after the first on each sheet. Select a highlighted count to locate rows or cells.')));
     draw();
   }
 
@@ -519,6 +534,7 @@ export function createDesk() {
         cards.push(h('details.card.dk-source', { open: Boolean(q) },
           h('summary', null, title, r.warning ? h('span.dk-hint', null, r.warning) : null, h('span.dk-hint', null, r.error || (r.duplicate ? `Same text as [${r.duplicate}]` :
             `${r.pages} ${r.audits ? "sheets" : "pages"}${r.blank ? ' · ' + r.blank + ' without text' : ''}`))),
+          detail.job.status === 'finished' ? h('button.btn.sm', { onclick: () => guideFor(r.id) }, 'Review this source') : null,
           evidence.map(e => h('blockquote', null, h('b', null, [e.sheet || `p. ${e.page}`, ...e.tags].join(' · ')), e.quote,
             e.table ? h('div.dk-hint', null, 'Table ' + e.table + ' · ' +
               Object.entries(r.audits[e.page - 1].missing).map(([k, n]) => k + ' missing ' + n).join(', ')) :
@@ -560,6 +576,11 @@ export function createDesk() {
       }
       if (!section) md.append(h('p', null, 'No passages available. Check Sources for file details.'));
     } else renderInto(md, detail.report);
+    if (j.mode === 'review' && j.status === 'finished') {
+      body.append(h('div.card.dg-launch', null, h('div', null, h('b', null, 'Check the evidence'),
+        h('p.dk-hint', null, 'Find exact cells and passages, ask questions and track follow-ups.')),
+        h('button.btn.brand', { onclick: () => guideFor() }, 'Open review guide', icon('chev-right', 14))));
+    }
     body.append(listenBar(j), h('div.card.dk-report', null, md));
   }
 
@@ -672,10 +693,12 @@ export function createDesk() {
 
   // ---------- data
   function openJob(id) {
+    guidePreset = {};
     sheetQuery = sourceQuery = sourceFilter = '';
     sheetSort = 'repeats'; descending = true; scroll.scrollTop = 0;
     openId = id; detail = null; pane = 'report'; filter = 'all'; lastJobSig = ''; draftNote = '';
-    const want = id ? `#/desk/${id}` : '#/desk';
+    if (id && location.hash.endsWith('/' + id + '/guide')) pane = 'guide';
+    const want = id ? `#/desk/${id}${pane === 'guide' ? '/guide' : ''}` : '#/desk';
     if (location.hash !== want) history.replaceState(null, '', want);
     paintRight();
     load();
