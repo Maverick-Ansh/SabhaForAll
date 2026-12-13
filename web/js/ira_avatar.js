@@ -337,13 +337,17 @@ vec2 lidWipe(vec2 q, vec4 e, float lid) {
   if (lid < 0.004) return vec2(0.);
   float s = motion.w;
   vec2 d = (q - e.xy) / s;
-  float win = smoothstep(1., 0.72, length(d / vec2(21., 16.)));
+  // The solid core covers the whole painted eye with its lashes and liner (the biggest eyes reach about
+  // 18 x 13 from the iris), so a shut eye is the closed frame alone; outside it the two frames agree.
+  float win = smoothstep(1., 0.74, length(d / vec2(27., 20.)));
   float l = lid * lid * (3. - 2. * lid);
-  float u = d.x / 19.;
-  float yl = mix(-13., 17., l) + 4.5 * (1. - l) * u * u;
+  float u = d.x / 20.;
+  float yl = mix(-15., 22., l) + 5. * (1. - l) * u * u;
   float on = smoothstep(0., 0.06, lid);
-  float cover = win * on * smoothstep(yl + 1.1, yl - 1.1, d.y);
-  float lash = win * exp(-pow((d.y - yl) / 1.15, 2.)) * smoothstep(0.03, 0.15, lid) * (1. - smoothstep(0.7, 0.93, lid));
+  float cover = win * on * smoothstep(yl + 1.3, yl - 1.3, d.y);
+  // The lid's edge: a soft shadow it casts on the eye below it, gone once the painted lashes arrive.
+  float below = d.y - yl;
+  float lash = win * on * exp(-below * below / 5.) * step(-1.5, below) * (1. - smoothstep(0.6, 0.9, lid));
   return vec2(cover, lash);
 }
 
@@ -427,7 +431,7 @@ void main() {
   float b = max(wl.x, wr.x);
   if (b > 0.002) c = mix(c, layer(uv, 5.), b);
   float lash = max(wl.y, wr.y);
-  if (lash > 0.002) c.rgb *= 1. - 0.5 * lash;
+  if (lash > 0.002) c.rgb *= 1. - 0.32 * lash;
 
   if (fx.x > 0.002) {
     float bw = bell((q - eyeL.xy - vec2(-3., 21.) * s) / (vec2(13., 8.) * s))

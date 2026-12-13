@@ -11,9 +11,10 @@ figure can be cut out again properly:
 1. BiRefNet (through rembg) mattes the idle frame's full render.
 2. Every frame takes that same alpha: the frames are pixel-aligned renders that differ only in the
    face, so blending moods can never make the outline flicker.
-3. Edge colours are re-estimated (pymatting's multilevel foreground estimation), which removes the
-   purple backdrop that a soft hair edge otherwise carries onto any stage. Inside the figure each
-   frame keeps its own pixels exactly.
+3. Newly covered pixels are smoothed: under the old holes the encoder kept the colour only as coarse
+   8 px blocks, a mosaic once visible. Edge colours are re-estimated (pymatting's multilevel foreground
+   estimation), which removes the purple backdrop a soft hair edge otherwise carries onto any stage.
+   Everywhere the old cutout was solid (the face, the expressions) each frame keeps its own pixels.
 4. The picker badge is the same crop of the re-cut idle frame.
 
 Needs rembg and pymatting (pip install "rembg[cpu]" pymatting); runs once, on any machine, and the
@@ -49,12 +50,27 @@ def matte(rgb, session):
     return np.clip((a - 0.02) / 0.96, 0.0, 1.0)
 
 
+def deblock(img, alpha):
+    """The frame's colour with newly covered pixels smoothed.
+
+    Where the cutout had dropped a pixel the encoder kept its colour only as coarse 8 px blocks, which
+    show as a mosaic once the pixel is visible again. Those pixels (and only those, weighted by how much
+    coverage they gained) take a blurred colour: hair and cloth stay soft, the face stays sharp."""
+    from scipy import ndimage as ndi
+
+    old = img[..., 3] / 255.0
+    gained = np.clip((alpha - old) / np.maximum(alpha, 1e-3), 0.0, 1.0)
+    gained = ndi.gaussian_filter(gained, 1.5)[..., None]
+    smooth = ndi.gaussian_filter(img[..., :3], (2.6, 2.6, 0))
+    return img[..., :3] * (1 - gained) + smooth * gained
+
+
 def recut(src, dst, avatar, session):
     from pymatting import estimate_foreground_ml
 
     idle = load(os.path.join(src, avatar, "idle.webp"))
     alpha = matte(idle[..., :3], session)
-    fg_idle = estimate_foreground_ml(idle[..., :3] / 255.0, alpha) * 255.0
+    fg_idle = estimate_foreground_ml(deblock(idle, alpha) / 255.0, alpha) * 255.0
     edge = alpha < 0.985  # the soft rim: colours from the foreground estimate; inside: each frame's own pixels
     os.makedirs(os.path.join(dst, avatar), exist_ok=True)
     for frame in FRAMES:
@@ -62,10 +78,10 @@ def recut(src, dst, avatar, session):
         if not os.path.isfile(path):
             continue
         img = load(path)
-        rgb = np.where(edge[..., None], fg_idle, img[..., :3])
+        rgb = np.where(edge[..., None], fg_idle, deblock(img, alpha))
         save(os.path.join(dst, avatar, frame + ".webp"), rgb, alpha)
     x, y, size = BADGES[avatar]
-    full = Image.fromarray(np.clip(np.dstack([np.where(edge[..., None], fg_idle, idle[..., :3]), alpha[..., None] * 255.0]) + 0.5, 0, 255).astype(np.uint8))
+    full = Image.fromarray(np.clip(np.dstack([np.where(edge[..., None], fg_idle, deblock(idle, alpha)), alpha[..., None] * 255.0]) + 0.5, 0, 255).astype(np.uint8))
     full.convert("RGBa").resize((160, 160), Image.LANCZOS, box=(x, y, x + size, y + size)).convert("RGBA").save(
         os.path.join(dst, avatar, "badge.webp"), quality=92, method=6, alpha_quality=100
     )
