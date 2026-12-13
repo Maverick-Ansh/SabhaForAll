@@ -12,7 +12,7 @@ import { nav } from './nav.js';
 import { listens, startListen, listenUrl, voiceStatus, voiceReady, openVoiceSettings } from './voice.js';
 
 const CHUNK = 4 * 1024 * 1024;  // one request stays far below the tunnel's 100 MB cap
-const LENGTHS = [[0.5, '30 min'], [1, '1 h'], [2, '2 h'], [4, '4 h'], [8, '8 h'], [0, 'Until the session ends']];
+const LENGTHS = [[-1, 'Until done'], [0.5, '30 min'], [1, '1 h'], [2, '2 h'], [4, '4 h'], [8, '8 h'], [0, 'Until the session ends']];
 const VERDICT = { verified: ['Verified', 'mint'], partial: ['Partly', 'sun'], unverified: ['Not verified', 'coral'] };
 const KIND_ICON = { table: 'board', doc: 'file', other: 'file' };
 const tokenQ = () => `token=${enc(getToken() || '')}`;
@@ -271,7 +271,7 @@ export function createDesk() {
   // ---------- jobs
   const right = h('div.dk-right');
   const compSlot = h('div.dk-comp-slot');
-  let draftGoal = '', draftHours = 1, draftWorkers = 3, lastReadyKey = '';
+  let draftGoal = '', draftHours = -1, draftWorkers = 3, lastReadyKey = '';
   let draftNote = '', lastJobSig = '';
 
   let mode = '', synthesis = false, query = '', fileKind = '';
@@ -337,7 +337,7 @@ export function createDesk() {
       if (uploading) return toast('Wait for the batch to finish uploading', { tone: 'sun' });
       start.disabled = true;
       try {
-        const j = await post('/api/desk/jobs', { mode: review ? 'review' : 'analysis', synthesis, goal: goal.value.trim(), files: [...picked], hours: review ? 1 : draftHours, workers: draftWorkers });
+        const j = await post('/api/desk/jobs', { mode: review ? 'review' : 'analysis', synthesis, goal: goal.value.trim(), files: [...picked], hours: review ? 1 : Math.max(draftHours, 0), until_done: !review && draftHours === -1, workers: draftWorkers });
         draftGoal = '';
         toast('The desk is at work', { tone: 'mint', sub: j.title });
         openJob(j.id);
@@ -415,7 +415,7 @@ export function createDesk() {
     const actions = review && !live && j.status === 'finished' ? [] : live ? [
       !review && j.status === 'running' ? h('button.btn.sm', { onclick: () => stop('finish'), title: 'Start no new tasks; let running ones finish, then write the final report' }, icon('check', 13), 'Finish') : null,
       h('button.btn.sm.danger', { onclick: () => stop('now') }, icon('stop', 12), 'Stop now'),
-    ] : [h('button.btn.sm', { onclick: async () => { try { await post(`/api/desk/jobs/${enc(j.id)}/resume`, { hours: 1 }); load(); } catch (e) { toast('Could not resume', { tone: 'coral', sub: e.message }); } } }, icon('play', 12), review ? 'Resume review' : 'Work 1 h more')];
+    ] : [h('button.btn.sm', { onclick: async () => { try { await post(`/api/desk/jobs/${enc(j.id)}/resume`, review ? { hours: 1 } : { until_done: true }); load(); } catch (e) { toast('Could not resume', { tone: 'coral', sub: e.message }); } } }, icon('play', 12), review ? 'Resume review' : 'Keep going until done')];
     const mean = detail.rewards && detail.rewards.mean != null ? Math.round(detail.rewards.mean * 100) : null;
     const sheetCount = review ? sheetRows().length : 0;
     const tabs = review ? [['report', 'Brief'], ...(j.status === 'finished' ? [['guide', 'Review guide']] : []), ['sources', `Sources ${detail.sources.length}`],
@@ -435,7 +435,7 @@ export function createDesk() {
         h('a.btn.ghost.sm', { href: `/api/desk/jobs/${enc(j.id)}/export?${tokenQ()}`, title: 'Report, findings with proof, tasks and every built file' }, icon('down', 13), 'Export'),
         ...actions),
       h('div.card.dk-jv-head', null,
-        h('div.dk-jv-row', null, statusPill(j), live && left && !review ? h('span.dk-jv-left', null, `${fmtDur(left, true)} left`) : null,
+        h('div.dk-jv-row', null, statusPill(j), live && left && !review ? h('span.dk-jv-left', null, j.until_done ? 'until done' : `${fmtDur(left, true)} left`) : null,
           j.wave ? h('span.dk-jv-left', null, `wave ${j.wave}`) : null),
         h('h2.dk-jv-t', null, j.goal && j.goal.startsWith(j.title) ? j.goal : j.title),
         j.goal && !j.goal.startsWith(j.title) ? h('p.dk-jv-goal', null, j.goal) : null,

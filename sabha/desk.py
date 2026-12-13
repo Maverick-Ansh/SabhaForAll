@@ -591,11 +591,14 @@ class Desk:
         except (TypeError, ValueError):
             raise ApiError(400, "hours must be a number")
         hours = max(0.0, min(hours, 12.0))
+        until_done = bool(body.get("until_done")) and not review
+        if until_done:
+            hours = 12.0  # the cap: a box session; the job ends sooner when its work is done
         workers = max(1, min(int(body.get("workers") or 2), len(WORKERS)))
         jid = new_id("dj")
         title = str(body.get("title") or "").strip()[:100] or (goal[:70] if goal else "Work on " + ", ".join(e["name"] for e in ready[:2]))
         job = {"id": jid, "title": title, "goal": goal, "files": [e["name"] for e in ready], "hours": hours,
-               "workers": workers, "created": now(), "started": now(), "ends_at": self._deadline(hours),
+               "workers": workers, "created": now(), "started": now(), "ends_at": self._deadline(hours), "until_done": until_done,
                "status": "running", "phase": "orienting", "wave": 0, "understanding": "", "next": "",
                "notes": [], "error": "", "stats": {}, "workers_ids": [], "key": secrets.token_hex(16), "key_since": 0}
         if review:
@@ -650,6 +653,8 @@ class Desk:
         if jid in self.guide_tasks:
             raise ApiError(409, "Wait for the guide to finish checking sources")
         hours = max(0.0, min(float(body.get("hours") or 1), 12.0))
+        if body.get("until_done") and job.get("mode") != "review":
+            job["until_done"], hours = True, 12.0
         job.update(status="running", phase="working", ends_at=self._deadline(hours), error="")
         job.pop("stop", None)
         self.save(job)
@@ -830,7 +835,7 @@ class Desk:
             if not job.get("understanding") and not stop.is_set():
                 await self._orient(job)
             last_plan = last_backup = 0.0
-            errors = 0
+            errors = quiet = 0
             while not stop.is_set() and time.time() < job["ends_at"]:
                 tasks = self.tasks(jid)
                 try:
@@ -843,6 +848,11 @@ class Desk:
                         await self._plan(job, tasks)
                         await self._report(job)
                         todo = [t for t in tasks if t["status"] == "todo"]
+                        # Until done: finished when every task is done and the planner twice finds nothing to add.
+                        quiet = quiet + 1 if not todo and not doing else 0
+                    if job.get("until_done") and quiet >= 2:
+                        job["phase"] = "done"
+                        break
                     while len(doing) < job["workers"] and todo:
                         todo.sort(key=lambda t: (t.get("priority", 2), t["created"]))
                         t = todo.pop(0)
@@ -1320,5 +1330,5 @@ def _short_type(t: str) -> str:
 
 
 def brief(job: dict) -> dict:
-    return {k: job.get(k) for k in ("id", "title", "goal", "files", "mode", "synthesis", "hours", "workers", "created", "started", "ends_at",
+    return {k: job.get(k) for k in ("id", "title", "goal", "files", "mode", "synthesis", "hours", "workers", "created", "started", "ends_at", "until_done",
                                     "ended", "status", "phase", "wave", "understanding", "next", "notes", "error", "stats")}
