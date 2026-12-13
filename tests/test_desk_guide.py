@@ -1,0 +1,73 @@
+"""Original-file verification and reviewer decisions, independent of inference."""
+import json
+from types import SimpleNamespace
+
+import openpyxl
+import pytest
+
+from sabha import desk_guide as guide
+from sabha.util import ApiError
+
+
+def example(tmp_path):
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = 'Billing'
+    sheet.append(['Summary'])
+    sheet.append(['Invoice', 'Amount', 'Owner'])
+    sheet.append(['A200', 10, 'Team A'])
+    sheet.append(['B100', 15, None])
+    sheet.append(['A200', 10, 'Team A'])
+    sheet.append(['X300', '=B3+B4', 'Team B'])
+    book.save(tmp_path / 'sales.xlsx')
+    (tmp_path / 'terms.txt').write_text('Payment is due by 25 May. Read clause 42.', encoding='utf8')
+    rows = [
+        dict(id=1, name='sales.xlsx', audits=[dict(sheet='Billing', rows=4, duplicates=1, missing={'Owner': 1})]),
+        dict(id=2, name='terms.txt', evidence=[
+            dict(page=1, quote='Payment is due by 25 May.', tags=['Deadline']),
+            dict(page=1, quote='An invented passage.', tags=['Risk']),
+        ]),
+    ]
+    (tmp_path / 'review.json').write_text(json.dumps(rows))
+    versions = {r['name']: (tmp_path / r['name']).stat().st_mtime for r in rows}
+    drive = SimpleNamespace(index={k: dict(name=k, status='ready', mtime=v) for k, v in versions.items()},
+                            path_of=lambda e: tmp_path / e['name'])
+    desk = SimpleNamespace(hub=SimpleNamespace(drive=drive), dir=lambda _: tmp_path)
+    job = dict(id='sample', versions=versions, ended=1)
+    guide.build(desk, job, {})
+    return desk, job, guide.path(desk, job)
+
+
+def test_original_locations(tmp_path):
+    desk, job, db = example(tmp_path)
+    assert guide.ready(db, job)
+    def item(**args):
+        found = guide.listing(db, args)
+        assert found['total'] == 1
+        return guide.inspect(desk, job, found['items'][0]['id'])
+    assert item(kind='Missing value')['location'] == 'Billing!C4'
+    duplicate = item(kind='Repeated row')
+    assert duplicate['prior'] == 3 and duplicate['row'] == 5
+    assert item(kind='Sheet check')['proof'] == 'Counts matched'
+    assert item(q='Billing!B6')['record'][1][2] == '=B3+B4'
+    assert item(kind='Deadline')['proof'] == 'Text matched'
+    assert 'clause 42' in item(kind='Deadline')['context']
+    assert item(kind='Risk')['proof'] == 'Mismatch'
+    assert item(q='clause 42')['location'] == 'Section 1'
+
+
+def test_review_log_and_source_changes(tmp_path):
+    desk, job, db = example(tmp_path)
+    key = guide.listing(db, {'kind': 'Deadline'})['items'][0]['id']
+    item = guide.inspect(desk, job, key)
+    change = dict(state='follow-up', note='=fake', revision=0, fingerprint=item['fingerprint'])
+    guide.decide(desk, job, key, change)
+    with pytest.raises(ApiError):
+        guide.decide(desk, job, key, change)
+    guide.build(desk, job, {})
+    assert guide.inspect(desk, job, key)['history'][0]['note'] == '=fake'
+    assert "'=fake" in guide.ledger(db).decode('utf-8-sig')
+    (tmp_path / 'terms.txt').write_text('New terms')
+    assert not guide.inspect(desk, job, key)['current']
+    with pytest.raises(ApiError):
+        guide.decide(desk, job, key, dict(change, state='reviewed', revision=1))

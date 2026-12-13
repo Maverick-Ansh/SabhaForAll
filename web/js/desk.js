@@ -732,7 +732,9 @@ export function createDesk() {
       active = on;
       if (on) {
         const m = location.hash.match(/^#\/desk\/(dj_[A-Za-z0-9]+)/);
-        if (m && m[1] !== openId) { openJob(m[1]); return; }
+        if ((m?.[1] || null) !== openId || (m && location.hash.endsWith('/guide') !== (pane === 'guide'))) {
+          openJob(m?.[1] || null); return;
+        }
         load();
       } else clearTimeout(timer);
     },

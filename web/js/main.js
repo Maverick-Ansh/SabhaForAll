@@ -76,7 +76,8 @@ function setMode(next) {
   store.setUI({ mode });
   topbar.setMode(mode);
   try { localStorage.setItem('sabha.mode', mode); } catch { /* ignore */ }
-  if (location.hash !== '#/' + mode) history.replaceState(null, '', '#/' + mode);
+  const deskLink = mode === 'desk' && /^#\/desk\/dj_[a-z0-9]+(?:\/guide)?$/i.test(location.hash);
+  if (!deskLink && location.hash !== '#/' + mode) history.replaceState(null, '', '#/' + mode);
   const inEl = views[mode].el;
   if (prev) {
     const outEl = views[prev].el;
@@ -89,7 +90,11 @@ function setMode(next) {
   views[mode].setActive(true);
 }
 const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana|ira)\b/); return m ? m[1] : null; };
-addEventListener('hashchange', () => { const m = modeFromHash(); if (m) setMode(m); });
+addEventListener('hashchange', () => {
+  const m = modeFromHash();
+  if (m === 'desk' && mode === 'desk') views.desk.setActive(true);
+  else if (m) setMode(m);
+});
 
 nav.go = setMode;
 nav.openArchive = () => archive.setOpen(true, true);

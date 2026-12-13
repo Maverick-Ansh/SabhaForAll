@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -124,14 +125,14 @@ def workbook(src, row, add):
             repeats = total = formulas = 0
             for num, line in enumerate(chain(head[first + 1:], rows), first + 2):
                 values = [line[i].value if i < len(line) else None for i in cols]
-                if all(v is None for v in values):
+                if all(c.value is None for c in line):
                     continue
                 total += 1
                 record = [[letter(i+1), key, str(v)[:500] if v is not None else None]
                           for (i, key), v in zip(cols.items(), values)]
                 detail = " · ".join(f"{k}={v}" for _, k, v in record if v is not None)
                 location = f"{title}!{letter(min(cols)+1)}{num}:{letter(max(cols)+1)}{num}"
-                key = hashlib.sha256(repr(values).encode()).digest()
+                key = hashlib.sha256(repr([c.value for c in line]).encode()).digest()
                 prior = seen.setdefault(key, num)
                 if prior != num:
                     repeats += 1
@@ -251,8 +252,18 @@ def listing(db, params):
         offset = max(0, min(10000000, int(params.get("offset", "0"))))
     except ValueError:
         raise ApiError(400, "Invalid offset")
-    clauses, args = ["priority < 9" if not q else "1"], []
-    if q:
+    clauses, args = ["(priority < 9 OR d.state IS NOT NULL)" if not q else "1"], []
+    cell = re.fullmatch(r"(?:(.+)!)?([a-z]{1,3})([1-9][0-9]*)", q)
+    if cell and not kind:
+        sheet, column, number = cell.groups()
+        clauses.append("kind IN ('Row','Repeated row') AND location LIKE ? AND instr(payload,?)")
+        args.extend(["%:%" + number, '["' + column.upper() + '",'])
+        clauses.append("json_extract(payload,'$.row')=?")
+        args.append(int(number) if len(number) <= 7 else -1)
+        if sheet:
+            clauses.append("lower(json_extract(payload,'$.sheet'))=?")
+            args.append(sheet)
+    elif q:
         clauses.append("(instr(lower(name),?) OR instr(lower(location),?) OR instr(lower(detail),?))")
         args.extend([q]*3)
     if kind:
@@ -268,7 +279,7 @@ def listing(db, params):
     with closing(connect(db)) as con:
         groups = con.execute("SELECT kind,count(*) n FROM items WHERE priority<9 GROUP BY kind").fetchall()
         counts = con.execute("SELECT coalesce(d.state,'open') s,count(*) n" + JOIN +
-                             "WHERE priority<9 GROUP BY s").fetchall()
+                             "WHERE priority<9 OR d.state IS NOT NULL GROUP BY s").fetchall()
         total = con.execute("SELECT count(*)" + JOIN + where, args).fetchone()[0]
         rows = con.execute("SELECT " + FIELDS + JOIN + where +
                            " ORDER BY priority, i.id LIMIT 30 OFFSET ?", [*args, offset])

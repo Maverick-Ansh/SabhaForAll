@@ -35,13 +35,14 @@ const count = n => n.toLocaleString();
 
 function evidence(item, query) {
   if (item.record) {
+    const target = /(?:^|!)([a-z]{1,3})[1-9][0-9]*$/i.exec(query)?.[1]?.toUpperCase();
     const rows = item.prior ? [item.prior, item.row] : [item.row];
     return h('div.dg-table', { tabindex: 0 }, h('table', null,
       h('thead', null, h('tr', null, h('th', null, 'Row'),
         item.record.map(([col, field]) => h('th', null, col + ' · ' + field)))),
       h('tbody', null, rows.map(n => h('tr', null, h('th', { scope: 'row' }, n),
         item.record.map(([col, , value]) => h('td', {
-          class: col === item.col || n === item.row && item.prior ? 'dg-mark' : '',
+          class: (target ? target === col : col === item.col || n === item.row && item.prior) ? 'dg-mark' : '',
           title: item.sheet + '!' + col + n,
         }, value ?? 'Blank')))))));
   }
@@ -148,7 +149,7 @@ export function paintGuide(body, detail, preset = {}) {
               if (ticket === sequence && selected === id) await load(false, key === 'reviewed' ? +next?.dataset.key || id : id);
             } catch (e) {
               setText(feedback, e.message);
-              for (const b of actions.children) b.disabled = false;
+              for (const b of actions.children) b.disabled = !r.current && b.classList.contains('brand');
             }
           },
         }, r.state === key ? 'Save note' : label));
