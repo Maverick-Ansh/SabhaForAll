@@ -98,6 +98,7 @@ def test_synthesis_rejects_fabricated_sources(tmp_path):
             evidence = json.loads(prompt)["excerpts"]
             calls.append(list(evidence))
             return json.dumps({"points": [{"text": "invented", "sources": [999]},
+                                          {"text": "invented 999999", "sources": [1]},
                                           {"text": "Audit due", "sources": [int(next(iter(evidence)))]}]})
 
         desk._ask = ask
@@ -105,6 +106,35 @@ def test_synthesis_rejects_fabricated_sources(tmp_path):
         await desk.loops[jid]
         assert [len(c) for c in calls] == [10, 1, 2]
         report = desk.detail(jid)["report"]
-        assert "invented" not in report and "Audit due" in report
+        assert "invented" not in report and report.count("Audit due") == 1
+
+    asyncio.run(scenario())
+
+
+def test_mixed_workbook_export(tmp_path):
+    import duckdb
+    import openpyxl
+    import os
+
+    parquet = tmp_path / "sales.parquet"
+    con = duckdb.connect()
+    con.execute("CREATE TABLE data AS SELECT * FROM (VALUES (1, 'A'), (1, 'A'), (2, NULL)) AS t(id, owner)")
+    con.table("data").write_parquet(os.fspath(parquet))
+    con.close()
+    table = dict(name="sales", sheet="=unsafe", parquet=str(parquet))
+    entry = dict(name="sales.xlsx", kind="table", status="ready", mtime=1, tables=[table])
+
+    async def scenario():
+        desk = make_desk(tmp_path, [entry, source(tmp_path, "policy.txt", ["Owners must approve sales."])])
+        jid = desk.create(dict(mode="review", files=["sales.xlsx", "policy.txt"]))["id"]
+        await desk.loops[jid]
+        detail = desk.detail(jid)
+        assert detail["job"]["stats"]["sheets"] == 1
+        audit = detail["sources"][0]["audits"][0]
+        assert audit["duplicates"] == 1 and audit["missing"] == {"owner": 1}
+        book = openpyxl.load_workbook(desk.dir(jid) / "work" / "out" / "review.xlsx")
+        assert book["Sheet checks"]["B2"].data_type == "s"
+        assert book["Evidence"].max_row == 3
+        book.close()
 
     asyncio.run(scenario())

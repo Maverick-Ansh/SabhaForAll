@@ -71,4 +71,3 @@ def create_app(pool):
 
 if __name__ == "__main__":
     web.run_app(create_app(load()), host="127.0.0.1", port=8791)
-

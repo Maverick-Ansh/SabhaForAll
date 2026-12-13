@@ -148,7 +148,7 @@ def safe(value):
 def export(folder, rows, total, insights, goal):
     unique = classify(rows)
     terms = Counter(w for r in unique for w in r["terms"])
-    lines = ["# Document brief", "", f"{len(rows)} of {total} processed · {len(unique)} distinct readable documents",
+    lines = ["# Document brief", "", f"{len(rows)} of {total} processed · {len(unique)} distinct readable files",
              "", "Page numbers refer to extracted pages, slides or text sections. Check excerpts in context."]
     audits = [a for r in rows for a in r.get("audits", [])]
     if audits:
@@ -167,7 +167,9 @@ def export(folder, rows, total, insights, goal):
     if insights:
         lines += ["", "## Agent observations", "", "Check these interpretations against the numbered sources."]
         for point in insights[:8]:
-            lines.append("- " + point["text"] + " " + " ".join(f"[{i}]" for i in point["sources"]))
+            ids = point["sources"]
+            extra = f" (+{len(ids)-5} more in export)" if len(ids) > 5 else ""
+            lines.append("- " + point["text"] + " " + " ".join(f"[{i}]" for i in ids[:5]) + extra)
         observations.write_text(json.dumps(insights, ensure_ascii=False), "utf-8")
     shared = [f"{w} ({n})" for w, n in terms.most_common(12) if n > 1]
     if shared:
@@ -216,6 +218,20 @@ Use only supported facts. Return JSON with a "points" array. Each point has "tex
 with up to three observations. Copy integer IDs only from the current excerpts. Never invent dates or numbers."""
 
 
+def merge_points(points):
+    """Combine repeated observations while preserving all supporting IDs for export."""
+    grouped = {}
+    for point in points:
+        key = point["text"].casefold().strip(" .")
+        item = grouped.setdefault(key, {"text": point["text"], "sources": []})
+        item["sources"] = list(dict.fromkeys(item["sources"] + point["sources"]))
+    return list(grouped.values())
+
+
+def numbers(text):
+    return set(re.findall(r"(?<!\w)[+-]?\d+(?:\.\d+)?%?", text.replace(",", "")))
+
+
 async def synthesize(desk, job, rows, stop):
     """Reduce small batches, then compare their strongest points across the collection."""
     from .desk import parse_json
@@ -237,7 +253,9 @@ async def synthesize(desk, job, rows, stop):
                 ids, text = point.get("sources"), point.get("text")
                 if (isinstance(ids, list) and ids and all(type(i) is int and i in evidence for i in ids)
                         and isinstance(text, str) and text.strip()):
-                    valid.append({"text": " ".join(text.split())[:600], "sources": list(dict.fromkeys(ids))})
+                    cited = " ".join(quote for i in ids for quote in evidence[i])
+                    if len(text) <= 600 and numbers(text) <= numbers(cited):
+                        valid.append({"text": " ".join(text.split()), "sources": list(dict.fromkeys(ids))})
             return valid
         except Exception:
             # Optional inference must never prevent access to the extracted evidence.
@@ -253,19 +271,27 @@ async def synthesize(desk, job, rows, stop):
         if stop.is_set() or time.time() >= job["ends_at"]:
             break
         batch = rows[start:start + 10]
-        evidence = {r["id"]: [e["quote"] for e in r["evidence"][:2]] for r in batch}
-        job.update(phase="synthesizing", next=f"Comparing documents {start + 1} to {start + len(batch)} of {len(rows)}")
+        evidence = {}
+        for r in batch:
+            quotes = []
+            remaining = 1100
+            for e in r["evidence"][:5]:
+                if len(e["quote"]) <= remaining:
+                    quotes.append(e["quote"])
+                    remaining -= len(e["quote"])
+            evidence[r["id"]] = quotes
+        job.update(phase="synthesizing", next=f"Comparing files {start + 1} to {start + len(batch)} of {len(rows)}")
         desk.save(job)
         result = await compare(evidence, "review-batch" if len(rows) > 10 else "review")
         if result:
             points.extend(result)
             first = result[0]["sources"][0]
-            representatives[first] = evidence[first][:1]
+            representatives[first] = evidence[first][:2]
     if len(representatives) > 1 and not stop.is_set() and time.time() < job["ends_at"]:
         job.update(next="Comparing key passages across batches")
         desk.save(job)
         points = await compare(representatives, "review") + points
-    return points
+    return merge_points(points)
 
 
 async def run(desk, job, stop):
