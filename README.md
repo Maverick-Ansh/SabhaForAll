@@ -2,11 +2,17 @@
 
 **Mission control for AI agents running on borrowed GPUs.**
 
+[![Launch Site](https://img.shields.io/badge/Launch%20Site-Sabha%20Interactive%20Cell%20Builder-7c3aed?style=for-the-badge)](https://maverick-ansh.github.io/SabhaForAll/)
+[![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb)
+
 No big GPU laptop? Same here. Sabha runs your models and agents on a free Colab or
 Kaggle box and gives you one link to watch them, talk to them, and work with them
 from any browser, including your phone.
 
 *Sabha* means council. Your agents sit in session. You hold the floor.
+
+> **Interactive Launchpad (pick your hardware & copy the exact cell):** [maverick-ansh.github.io/SabhaForAll](https://maverick-ansh.github.io/SabhaForAll/)
 
 ```
 your laptop / phone                     Colab or Kaggle box

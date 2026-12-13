@@ -1,0 +1,1481 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sabha — Your Own AI Council on Free Borrowed GPUs</title>
+  <meta name="description" content="Run Dual Qwen3.5-9B, multi-agent Research, Code Codex, Desk spreadsheet audits, Paper Council, Multi-Colab GPU pooling, and Ira (your voice AI Chief of Staff) on free Kaggle or Colab GPUs. One link. $0 API cost.">
+  <meta property="og:title" content="Sabha — Mission Control for AI Agents on Borrowed GPUs">
+  <meta property="og:description" content="Your agents sit in session. You hold the floor. Dual 9B models, 8 studios, Multi-Colab GPU pooling, and Ira voice companion — all on free Kaggle/Colab GPUs.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://maverick-ansh.github.io/SabhaForAll/">
+  <meta property="og:image" content="https://maverick-ansh.github.io/SabhaForAll/assets/ira/ira/idle.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#090a10">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #08090f;
+      --bg-2: #0f111c;
+      --card: rgba(20, 23, 36, 0.78);
+      --card-solid: #131624;
+      --soft: rgba(255, 255, 255, 0.045);
+      --line: rgba(255, 255, 255, 0.09);
+      --line-strong: rgba(255, 255, 255, 0.17);
+      --ink: #f4f5fa;
+      --ink-2: #a5acc4;
+      --ink-3: #6c7491;
+      --lilac: #a78bfa;
+      --lilac-deep: #7c3aed;
+      --lilac-soft: rgba(167, 139, 250, 0.14);
+      --mint: #34d399;
+      --mint-soft: rgba(52, 211, 153, 0.14);
+      --sky: #38bdf8;
+      --sky-soft: rgba(56, 189, 248, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --code-bg: #07080e;
+      --radius: 18px;
+      --shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+    }
+    [data-theme="light"] {
+      --bg: #f7f7fb;
+      --bg-2: #ffffff;
+      --card: rgba(255, 255, 255, 0.9);
+      --card-solid: #ffffff;
+      --soft: rgba(15, 23, 42, 0.04);
+      --line: rgba(15, 23, 42, 0.1);
+      --line-strong: rgba(15, 23, 42, 0.18);
+      --ink: #0f1322;
+      --ink-2: #4a5168;
+      --ink-3: #7c849e;
+      --lilac: #7c3aed;
+      --lilac-deep: #6d28d9;
+      --lilac-soft: rgba(124, 58, 237, 0.1);
+      --mint: #059669;
+      --mint-soft: rgba(5, 150, 105, 0.1);
+      --sky: #0284c7;
+      --sky-soft: rgba(2, 132, 199, 0.1);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.1);
+      --code-bg: #0f1220;
+      --shadow: 0 20px 60px rgba(15, 23, 42, 0.08);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.55;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    .aura {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: -1;
+      background:
+        radial-gradient(62% 48% at 18% 8%, rgba(124, 58, 237, 0.22), transparent 65%),
+        radial-gradient(50% 42% at 84% 12%, rgba(56, 189, 248, 0.14), transparent 65%),
+        radial-gradient(45% 45% at 50% 90%, rgba(52, 211, 153, 0.10), transparent 70%);
+    }
+    [data-theme="light"] .aura {
+      background:
+        radial-gradient(62% 48% at 18% 8%, rgba(124, 58, 237, 0.10), transparent 65%),
+        radial-gradient(50% 42% at 84% 12%, rgba(56, 189, 248, 0.09), transparent 65%);
+    }
+    a { color: inherit; text-decoration: none; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 0 22px; }
+
+    /* Top Nav */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      height: 66px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      font-weight: 800;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+    }
+    .brand .pill-beta {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--mint-soft);
+      color: var(--mint);
+      border: 1px solid color-mix(in srgb, var(--mint) 35%, transparent);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 14px;
+      color: var(--ink-2);
+      font-weight: 500;
+    }
+    .nav-links a:hover { color: var(--ink); }
+    .nav-actions { display: flex; align-items: center; gap: 10px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid var(--line-strong);
+      background: var(--soft);
+      color: var(--ink);
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+      white-space: nowrap;
+    }
+    .btn:hover { transform: translateY(-1px); border-color: var(--lilac); }
+    .btn-primary {
+      background: linear-gradient(135deg, #8b5cf6, #6366f1 55%, #06b6d4);
+      border: none;
+      color: #fff;
+      box-shadow: 0 10px 30px rgba(124, 58, 237, 0.35);
+    }
+    .btn-primary:hover { box-shadow: 0 14px 36px rgba(124, 58, 237, 0.5); }
+    .btn-sm { padding: 7px 13px; font-size: 12.5px; }
+    .icon-btn {
+      width: 38px; height: 38px; padding: 0; border-radius: 50%;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 42px;
+      text-align: center;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--lilac-soft);
+      border: 1px solid color-mix(in srgb, var(--lilac) 35%, transparent);
+      color: var(--lilac);
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 22px;
+    }
+    .dot-live {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--mint);
+      box-shadow: 0 0 0 4px var(--mint-soft);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.65; transform: scale(1.2); }
+    }
+    h1 {
+      margin: 0 auto 18px;
+      max-width: 900px;
+      font-size: clamp(40px, 6.2vw, 72px);
+      line-height: 1.04;
+      letter-spacing: -0.035em;
+      font-weight: 800;
+    }
+    h1 em {
+      font-family: "Instrument Serif", Georgia, serif;
+      font-style: italic;
+      font-weight: 400;
+      background: linear-gradient(120deg, #c4b5fd, #67e8f9 55%, #6ee7b7);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      padding-right: 4px;
+    }
+    [data-theme="light"] h1 em {
+      background: linear-gradient(120deg, #7c3aed, #0284c7 55%, #059669);
+      -webkit-background-clip: text;
+      background-clip: text;
+    }
+    .sub {
+      margin: 0 auto 30px;
+      max-width: 700px;
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--ink-2);
+    }
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 34px;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      max-width: 900px;
+      margin: 0 auto;
+    }
+    .metric {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px 16px;
+      text-align: left;
+    }
+    .metric strong {
+      display: block;
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+    .metric span { font-size: 12px; color: var(--ink-2); }
+
+    /* Section headings */
+    section { padding: 54px 0; }
+    .sec-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .sec-kicker {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--lilac);
+      margin-bottom: 6px;
+    }
+    h2 {
+      margin: 0;
+      font-size: clamp(26px, 3.6vw, 40px);
+      letter-spacing: -0.03em;
+      line-height: 1.12;
+    }
+    .sec-desc { margin: 8px 0 0; color: var(--ink-2); max-width: 660px; font-size: 15px; }
+
+    /* Interactive Cell Launcher */
+    .launcher {
+      background: var(--card);
+      border: 1px solid var(--line-strong);
+      border-radius: 24px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .launcher-top {
+      padding: 20px 24px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .plat-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .plat-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--soft);
+      color: var(--ink-2);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .plat-tab:hover { color: var(--ink); border-color: var(--line-strong); }
+    .plat-tab.active {
+      background: var(--lilac-soft);
+      border-color: var(--lilac);
+      color: var(--ink);
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lilac) 35%, transparent);
+    }
+    .badge-rec {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--mint-soft);
+      color: var(--mint);
+    }
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      justify-content: space-between;
+    }
+    .preset-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      align-items: center;
+    }
+    .preset-pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .preset-pill:hover { color: var(--ink); border-color: var(--line-strong); }
+    .preset-pill.active {
+      background: var(--sky-soft);
+      border-color: var(--sky);
+      color: var(--ink);
+    }
+    .toggles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .toggles label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggles input { accent-color: var(--lilac); }
+    .worker-inputs {
+      display: none;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding-top: 4px;
+    }
+    .worker-inputs.show { display: flex; }
+    .worker-inputs input, .worker-inputs select {
+      background: var(--soft);
+      border: 1px solid var(--line-strong);
+      color: var(--ink);
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .worker-inputs input { min-width: 260px; flex: 1; }
+
+    .launcher-body {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+    }
+    .code-pane {
+      padding: 20px 24px;
+      border-right: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+    .cell-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .cell-switch {
+      display: inline-flex;
+      background: var(--soft);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .cell-switch button {
+      border: none;
+      background: transparent;
+      color: var(--ink-2);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .cell-switch button.active {
+      background: var(--card-solid);
+      color: var(--ink);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+    }
+    .code-box {
+      position: relative;
+      background: var(--code-bg);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11.5px;
+      color: #8b94b2;
+    }
+    pre {
+      margin: 0;
+      padding: 16px;
+      overflow-x: auto;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12.2px;
+      line-height: 1.62;
+      color: #e6ebff;
+      max-height: 360px;
+    }
+    .copy-btn {
+      background: rgba(167, 139, 250, 0.18);
+      color: #e9d5ff;
+      border: 1px solid rgba(167, 139, 250, 0.4);
+      border-radius: 8px;
+      padding: 5px 11px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .copy-btn:hover { background: rgba(167, 139, 250, 0.32); }
+    .copy-btn.ok { background: rgba(52, 211, 153, 0.22); border-color: #34d399; color: #a7f3d0; }
+
+    .guide-pane {
+      padding: 22px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      justify-content: space-between;
+    }
+    .plan-box {
+      background: var(--soft);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .plan-box h3 { margin: 0 0 6px; font-size: 15px; }
+    .plan-box p { margin: 0; font-size: 13px; color: var(--ink-2); }
+    .plan-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .tag {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--lilac-soft);
+      color: var(--lilac);
+    }
+    .steps-ol {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .steps-ol li {
+      display: grid;
+      grid-template-columns: 26px 1fr;
+      gap: 10px;
+      font-size: 13.5px;
+      color: var(--ink-2);
+    }
+    .steps-ol li strong { color: var(--ink); }
+    .step-num {
+      width: 24px; height: 24px; border-radius: 50%;
+      background: var(--lilac-soft);
+      color: var(--lilac);
+      font-size: 12px; font-weight: 700;
+      display: inline-flex; align-items: center; justify-content: center;
+      margin-top: 1px;
+    }
+    .direct-btns {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .direct-btns .btn { width: 100%; border-radius: 12px; }
+
+    /* Companions Strip (Ira) */
+    .ira-grid {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 24px;
+      align-items: stretch;
+    }
+    .stage-card {
+      background: radial-gradient(circle at 50% 40%, rgba(124, 58, 237, 0.24), var(--card-solid) 72%);
+      border: 1px solid var(--line-strong);
+      border-radius: 22px;
+      padding: 24px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+    }
+    .avatar-ring {
+      width: 230px;
+      height: 230px;
+      border-radius: 50%;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle, rgba(167, 139, 250, 0.16), rgba(8, 9, 15, 0.88) 70%);
+      border: 1.5px solid rgba(167, 139, 250, 0.4);
+      box-shadow: 0 0 60px rgba(124, 58, 237, 0.26);
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    .avatar-ring img {
+      width: 215px;
+      height: 215px;
+      object-fit: contain;
+      filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.45));
+      transition: transform 0.25s ease;
+    }
+    .cast-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .cast-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 8px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .cast-btn img {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      object-fit: cover;
+      border: 2px solid transparent;
+      background: #141724;
+    }
+    .cast-btn.active { background: var(--soft); border-color: var(--lilac); color: var(--ink); }
+    .cast-btn.active img { border-color: var(--lilac); }
+    .quote-box {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--ink-2);
+      background: var(--soft);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 10px 12px;
+      width: 100%;
+    }
+    .ira-features {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .feat-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .feat-card:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+    .feat-tag {
+      display: inline-flex;
+      width: fit-content;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--lilac-soft);
+      color: var(--lilac);
+    }
+    .feat-card h3 { margin: 2px 0 0; font-size: 17px; letter-spacing: -0.015em; }
+    .feat-card p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
+
+    /* 8 Studios Grid */
+    .studios-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .studio-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .studio-card .s-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .studio-card h3 { margin: 0; font-size: 16px; }
+    .studio-card p { margin: 0; font-size: 13px; color: var(--ink-2); }
+    .s-pill {
+      font-size: 10.5px;
+      font-family: "JetBrains Mono", monospace;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--soft);
+      color: var(--ink-2);
+    }
+
+    /* Hardware Matrix */
+    .table-wrap {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      min-width: 720px;
+    }
+    th, td {
+      text-align: left;
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    th {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-3);
+      font-weight: 700;
+    }
+    tbody tr { cursor: pointer; transition: background 0.12s ease; }
+    tbody tr:hover { background: var(--soft); }
+    tbody tr:last-child td { border-bottom: none; }
+    .eng-vllm { color: var(--mint); font-weight: 700; font-family: "JetBrains Mono", monospace; font-size: 12px; }
+    .eng-ollama { color: var(--amber); font-weight: 700; font-family: "JetBrains Mono", monospace; font-size: 12px; }
+
+    /* Architecture Flow */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .arch-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 20px;
+    }
+    .arch-card h3 { margin: 0 0 8px; font-size: 16px; }
+    .arch-card p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
+    .arch-card code {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--soft);
+      color: var(--lilac);
+    }
+
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 36px 0 48px;
+      margin-top: 28px;
+      font-size: 13.5px;
+      color: var(--ink-2);
+    }
+    .foot-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+    .foot-links { display: flex; flex-wrap: wrap; gap: 18px; }
+    .foot-links a:hover { color: var(--ink); }
+
+    @media (max-width: 980px) {
+      .launcher-body { grid-template-columns: 1fr; }
+      .code-pane { border-right: none; border-bottom: 1px solid var(--line); }
+      .ira-grid { grid-template-columns: 1fr; }
+      .studios-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .arch-grid { grid-template-columns: 1fr; }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 560px) {
+      .studios-grid, .ira-features { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="aura" aria-hidden="true"></div>
+
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#">
+        <svg width="28" height="28" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <circle cx="18" cy="18" r="16" stroke="url(#lg1)" stroke-width="1.5" opacity=".55"/>
+          <path d="M18 6C21.5 11.5 23 15.8 18 22C13 15.8 14.5 11.5 18 6Z" fill="url(#lg1)"/>
+          <path d="M9 15C14.5 15.5 17.5 18.2 18 24.5C12.2 22.8 9.8 19.6 9 15Z" fill="url(#lg2)" opacity=".88"/>
+          <path d="M27 15C21.5 15.5 18.5 18.2 18 24.5C23.8 22.8 26.2 19.6 27 15Z" fill="url(#lg2)" opacity=".88"/>
+          <circle cx="18" cy="25.5" r="2.2" fill="#34d399"/>
+          <defs>
+            <linearGradient id="lg1" x1="6" y1="6" x2="30" y2="30">
+              <stop stop-color="#c4b5fd"/><stop offset="1" stop-color="#38bdf8"/>
+            </linearGradient>
+            <linearGradient id="lg2" x1="9" y1="15" x2="27" y2="25">
+              <stop stop-color="#a78bfa"/><stop offset="1" stop-color="#34d399"/>
+            </linearGradient>
+          </defs>
+        </svg>
+        <span>Sabha</span>
+        <span class="pill-beta">Open Launch</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#launch">Launch Cell</a>
+        <a href="#ira">Ira Voice AI</a>
+        <a href="#studios">8 Studios</a>
+        <a href="#hardware">Hardware Matrix</a>
+        <a href="#durability">Memory &amp; Sync</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="btn icon-btn" id="themeBtn" title="Toggle light / dark theme" aria-label="Toggle theme">☀</button>
+        <a class="btn btn-sm" href="https://github.com/Maverick-Ansh/SabhaForAll" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="#launch">Get Launch Cell</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="wrap">
+        <div class="eyebrow">
+          <span class="dot-live"></span>
+          <span>1 Cell · Free Single T4 (Colab) or Dual T4 (Kaggle) · $0 API Cost</span>
+        </div>
+        <h1>Your own AI council on <em>borrowed GPUs</em>.</h1>
+        <p class="sub">
+          <em>Sabha</em> means council. Your agents sit in session; you hold the floor.
+          Start on a <strong>single free Colab T4</strong> (Qwen3.5-9B 4-bit, 32k context) or <strong>Kaggle 2× T4</strong> (Dual 9B / 27B) —
+          with 12-hour Research waves, Code Codex, verified Desk audits, Paper Council, Multi-Colab GPU pooling, and <strong>Ira</strong> (your voice Chief of Staff) from one private link.
+        </p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#launch">Select Runtime &amp; Copy Cell →</a>
+          <a class="btn" href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb" target="_blank" rel="noopener">Open in Google Colab (1× T4)</a>
+          <a class="btn" href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb" target="_blank" rel="noopener">Open in Kaggle (2× T4)</a>
+        </div>
+
+        <div class="metrics">
+          <div class="metric">
+            <strong>~60 sec</strong>
+            <span>to a private laptop &amp; mobile Sabha link</span>
+          </div>
+          <div class="metric">
+            <strong>1× T4 → 4× T4+</strong>
+            <span>9B 32k on one free T4; pool extra Colab accounts in 10s</span>
+          </div>
+          <div class="metric">
+            <strong>8 Studios</strong>
+            <span>Ira · Research · Codex · Desk · Council · Nirmana · Talk · Watch</span>
+          </div>
+          <div class="metric">
+            <strong>$0 / month</strong>
+            <span>no API bills; free Cloudflare tunnel, voice &amp; ntfy ring</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE CELL LAUNCHER -->
+    <section id="launch">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-kicker">Step 1 — Pick Your Box, Copy the Exact Cell</div>
+            <h2>Which cell do I paste &amp; push?</h2>
+            <p class="sec-desc">Choose your runtime and model layout below. Copy <strong>Cell 1</strong> into a fresh Kaggle or Colab notebook, hit Run, and open your private Sabha link in ~1 minute.</p>
+          </div>
+        </div>
+
+        <div class="launcher">
+          <div class="launcher-top">
+            <div class="plat-tabs" id="platTabs" role="tablist">
+              <button class="plat-tab active" data-plat="colab">Google Colab (1× T4 / L4 / A100) <span class="badge-rec">1-Click Free</span></button>
+              <button class="plat-tab" data-plat="kaggle">Kaggle 2× T4 <span class="badge-rec">Dual GPU</span></button>
+              <button class="plat-tab" data-plat="fleet">Multi-Colab Fleet (2–4+ GPUs)</button>
+              <button class="plat-tab" data-plat="ollama">P100 / TPU / CPU (Ollama)</button>
+              <button class="plat-tab" data-plat="local">Laptop Demo (No GPU)</button>
+            </div>
+
+            <div class="controls-row">
+              <div class="preset-pills" id="presetPills"></div>
+              <div class="toggles" id="optToggles">
+                <label><input type="checkbox" id="optVoice" checked> Studio Voice (Silero VAD + faster-whisper)</label>
+                <label><input type="checkbox" id="optTavily"> Tavily search</label>
+                <label><input type="checkbox" id="optNtfy"> ntfy phone ring</label>
+              </div>
+            </div>
+
+            <div class="worker-inputs" id="workerInputs">
+              <input id="wJoin" type="text" placeholder="Paste Hub SABHA_JOIN link (https://....trycloudflare.com/#join=sjw_...)">
+              <select id="wRole" aria-label="Worker role">
+                <option value="reader">Role: reader (Account #2)</option>
+                <option value="deep">Role: deep (Account #3)</option>
+                <option value="m3">Role: m3 (Extra Pool)</option>
+                <option value="m4">Role: m4 (Extra Pool)</option>
+              </select>
+              <input id="wLabel" type="text" value="Colab-T4-2" style="min-width:140px;flex:0" aria-label="Node label">
+            </div>
+          </div>
+
+          <div class="launcher-body">
+            <div class="code-pane">
+              <div class="cell-tabs">
+                <div class="cell-switch" id="cellSwitch">
+                  <button class="active" data-cell="1" id="btnCell1">Cell 1 — Boot Sabha</button>
+                  <button data-cell="2" id="btnCell2">Cell 2 — Live Status &amp; Keepalive</button>
+                </div>
+                <span style="font-size:12px;color:var(--ink-3)" id="cellHint">Returns your private link in ~1 min</span>
+              </div>
+
+              <div class="code-box">
+                <div class="code-bar">
+                  <span id="codeLabel">python · kaggle/sabha_kaggle.ipynb (Cell 1)</span>
+                  <button class="copy-btn" id="copyBtn">Copy Cell</button>
+                </div>
+                <pre><code id="codeOut"></code></pre>
+              </div>
+            </div>
+
+            <div class="guide-pane">
+              <div>
+                <div class="plan-box" id="planBox"></div>
+                <ol class="steps-ol" id="stepsList" style="margin-top:16px"></ol>
+              </div>
+              <div class="direct-btns" id="directBtns"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- IRA PERSONAL CHIEF OF STAFF -->
+    <section id="ira">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-kicker">Living Voice Companion</div>
+            <h2>Meet Ira — your executive AI with 5 companions.</h2>
+            <p class="sec-desc">Speak a messy brain-dump of coding tasks, papers, web errands, and calendar events. Ira splits, schedules, and dispatches them across Sabha while remembering your preferences across sessions.</p>
+          </div>
+        </div>
+
+        <div class="ira-grid">
+          <div class="stage-card">
+            <div class="avatar-ring">
+              <img id="avImg" src="assets/ira/ira/idle.webp" alt="Ira companion">
+            </div>
+            <strong id="avName" style="font-size:22px;letter-spacing:-0.02em">Ira</strong>
+            <span id="avRole" style="font-size:13px;color:var(--lilac);font-weight:600">Chief of Staff</span>
+            <div class="quote-box" id="avQuote">"Hey! I am Ira. Ready to organize your day, run your agents, and keep them all in line!"</div>
+            <div class="cast-row" id="castRow"></div>
+          </div>
+
+          <div class="ira-features">
+            <div class="feat-card">
+              <span class="feat-tag">SOTA Noise-Filtered Voice</span>
+              <h3>Hands-Free Studio Calls</h3>
+              <p>WebRTC AEC + 85 Hz–3.8 kHz Voice DSP + adaptive noise-floor gate + server-side FFmpeg <code>afftdn</code> + Silero VAD + <code>faster-whisper</code> (0 MiB GPU VRAM). Zero echo loops or fan-noise false triggers.</p>
+            </div>
+            <div class="feat-card">
+              <span class="feat-tag">Anthropic-Style Memory</span>
+              <h3>/memories/*.md + Dreaming</h3>
+              <p>Persistent Markdown memory files (<code>profile</code>, <code>preferences</code>, <code>people</code>, <code>projects</code>, <code>habits</code>) with automatic idle Dreaming consolidation, contradiction pruning, and cloud restore via HF <code>sabha-drive</code>.</p>
+            </div>
+            <div class="feat-card">
+              <span class="feat-tag">$0 Phone Reach</span>
+              <h3>Urgent Ring &amp; Live Calendar</h3>
+              <p>Priority-5 <code>ntfy</code> Urgent Phone Ring deep-linking straight into Voice Call mode, live Google Calendar iCal sync + <code>.ics</code> invites, Telegram 2-way control, and free CallMeBot voice calls.</p>
+            </div>
+            <div class="feat-card">
+              <span class="feat-tag">Autonomous Orchestrator</span>
+              <h3>Spins Up Squads &amp; GPUs</h3>
+              <p>Tell Ira to spin up a CUDA kernel team, audit a repo, study an arXiv paper, or mint a 3-line Multi-Colab worker cell — she configures agents, builds Nirmana plays, and dispatches live.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ALL 8 STUDIOS -->
+    <section id="studios">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-kicker">One Link, Eight Integrated Studios</div>
+            <h2>Built for hours-long autonomous work.</h2>
+            <p class="sec-desc">Every studio shares the same pooled GPU fleet, cross-agent BM25 memory recall, and zero-build plain ES module UI that works seamlessly on desktop and mobile.</p>
+          </div>
+        </div>
+
+        <div class="studios-grid">
+          <div class="studio-card">
+            <div class="s-head"><h3>Research</h3><span class="s-pill">12h Waves</span></div>
+            <p>Continuous multi-wave literature synthesis. Compacts state into a &lt;900-word <code>knowledge.md</code> after every wave so 12-hour runs stay fixed-context, with verified paper cards and downloadable reports.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Code (Codex)</h3><span class="s-pill">LOC + Map</span></div>
+            <p>Drop any GitHub repo, <code>.ipynb</code>, or source file. Dual agents produce line-by-line explanations, interactive code-proven system architecture maps, and <em>Ask the Map</em> Q&amp;A.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Desk</h3><span class="s-pill">1–500 Files</span></div>
+            <p>Drop spreadsheets, CSVs, and PDFs. Cryptographically verified SQLite + Python audits catch duplicate invoices, formula errors, and mismatched totals with cell-level guided previews.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Council &amp; Study</h3><span class="s-pill">4 Guides</span></div>
+            <p>Drop an arXiv ID or PDF: agents split sections, write parallel briefs, debate in rounds, and deliver a Chair verdict — plus 4 interactive guides (<em>Atlas, Vernier, Lantern, Horizon</em>) with KaTeX math.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Nirmana</h3><span class="s-pill">GPU Fleet</span></div>
+            <p>Live GPU vessel telemetry, Hugging Face model search &amp; live swap, reusable Model Combinations, visual <code>MakeYourWorkFlow</code> multi-agent graphs, and 1-click Multi-Colab fleet presets.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Talk</h3><span class="s-pill">BM25 Recall</span></div>
+            <p>Chat with one or multiple agents with full box memory recall (research, councils, missions, and Ira's <code>/memories/*.md</code>). Flip the composer to <em>Mission</em> to launch DeepSeek Harness (<code>dsh</code>) coding runs.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Watch</h3><span class="s-pill">Zero Black Box</span></div>
+            <p>Live lotus orbit of every active agent, full event transcript of every thought and tool call, a scrubbable 12-hour session timeline, and raw event JSON inspection.</p>
+          </div>
+          <div class="studio-card">
+            <div class="s-head"><h3>Ira</h3><span class="s-pill">Voice + Ring</span></div>
+            <p>Your personal Chief of Staff with 5 animated Pixar-3D companions, noise-filtered voice calls, Brain-Dump task scheduling, Google Calendar sync, and $0 urgent phone ringing.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- HARDWARE MATRIX -->
+    <section id="hardware">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-kicker">Automatic Hardware Detection</div>
+            <h2>Runs on every Colab &amp; Kaggle runtime.</h2>
+            <p class="sec-desc">Cell 1 detects your GPU, VRAM, compute capability, and RAM automatically. Click any row below to load its exact launch cell above.</p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Runtime</th>
+                <th>Engine</th>
+                <th>Default Layout</th>
+                <th>Other Layouts That Fit</th>
+              </tr>
+            </thead>
+            <tbody id="hwBody">
+              <tr data-plat="kaggle" data-preset="dual9b">
+                <td><strong>Kaggle 2× Tesla T4</strong> (30 GB)</td>
+                <td><span class="eng-vllm">vLLM</span></td>
+                <td>Dual Qwen3.5 9B (4-bit, one per GPU, 32k)</td>
+                <td>27B (TP=2), Dual 14B Architect+Coder, 9B+4B, 4× 2B Swarm</td>
+              </tr>
+              <tr data-plat="colab" data-preset="auto">
+                <td><strong>Colab Free 1× T4</strong> (15 GB)</td>
+                <td><span class="eng-vllm">vLLM</span></td>
+                <td>Qwen3.5 9B (4-bit, 32k context)</td>
+                <td>Architect 14B (8k), Coder 14B (8k), Fast 4B, Pair 2B + 2B</td>
+              </tr>
+              <tr data-plat="colab" data-preset="auto">
+                <td><strong>Colab L4</strong> (24 GB)</td>
+                <td><span class="eng-vllm">vLLM</span></td>
+                <td>Qwen3.5 9B (4-bit, 32k)</td>
+                <td>gpt-oss 20B, 9B + 2B Reader, Full 9B, 14B (32k), 35B-A3B MoE</td>
+              </tr>
+              <tr data-plat="colab" data-preset="auto">
+                <td><strong>Colab A100 40 GB</strong></td>
+                <td><span class="eng-vllm">vLLM</span></td>
+                <td>Qwen3.5 27B (4-bit)</td>
+                <td>27B + 9B Reader, 35B-A3B MoE, gpt-oss 20B</td>
+              </tr>
+              <tr data-plat="colab" data-preset="auto">
+                <td><strong>Colab A100 80 GB / H100 / RTX PRO 6000</strong></td>
+                <td><span class="eng-vllm">vLLM</span></td>
+                <td>Qwen3.5 27B (Full Precision)</td>
+                <td>27B + 9B Reader, 35B-A3B MoE, gpt-oss 120B, Llama 3.3 70B</td>
+              </tr>
+              <tr data-plat="fleet" data-preset="worker">
+                <td><strong>Multi-Colab Fleet</strong> (2–4+ T4s, 30–60 GB)</td>
+                <td><span class="eng-vllm">vLLM Pool</span></td>
+                <td>Dual / Triple / 4× Balanced 9B Pool</td>
+                <td>Specialist Council (14B + Coder 14B + 9B + 4B), 8× 2B Mega Swarm</td>
+              </tr>
+              <tr data-plat="ollama" data-preset="auto">
+                <td><strong>Kaggle P100</strong> (16 GB, sm60)</td>
+                <td><span class="eng-ollama">Ollama GPU</span></td>
+                <td>Qwen3.5 9B (4-bit GGUF, 32k)</td>
+                <td>Architect 14B, Coder 14B, Fast 4B</td>
+              </tr>
+              <tr data-plat="ollama" data-preset="auto">
+                <td><strong>Colab / Kaggle TPU or CPU</strong></td>
+                <td><span class="eng-ollama">Ollama CPU</span></td>
+                <td>Qwen3.5 2B / 4B / 35B-A3B (RAM-sized)</td>
+                <td>0.8B, 2B, 4B, 9B — zero GPU required</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- MEMORY & DURABILITY -->
+    <section id="durability">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <div class="sec-kicker">Durable Across 12-Hour Box Resets</div>
+            <h2>Plain files, zero lock-in, automatic cloud restore.</h2>
+            <p class="sec-desc">Free GPU boxes end after 12 hours. Sabha keeps your work safe with atomic disk writes and automatic background sync to your private Hugging Face dataset.</p>
+          </div>
+        </div>
+
+        <div class="arch-grid">
+          <div class="arch-card">
+            <h3>1. Unified Cross-Agent Memory</h3>
+            <p>Ira's <code>/memories/*.md</code>, Research <code>longmem</code>, paper cards, Councils, and Work missions are all plain Markdown &amp; JSONL files indexed by BM25 in <code>recall.py</code> — shared across Ira, Talk, Research, and <code>dsh</code> Work missions.</p>
+          </div>
+          <div class="arch-card">
+            <h3>2. Auto-Sync to HF sabha-drive</h3>
+            <p>Add your free <code>HF_TOKEN</code> secret once. Desk audits, Codex maps, Ira's memories/dreams/tasks, and Research long-term lessons automatically mirror to your private <code>&lt;user&gt;/sabha-drive</code> dataset and restore on every new box.</p>
+          </div>
+          <div class="arch-card">
+            <h3>3. Headless &amp; Fleet Resilient</h3>
+            <p>Scoped worker join tokens (<code>#join=sjw_...</code>) let teammates or extra Colab accounts contribute GPUs without seeing your admin token. Or run a headless CPU coordinator so your hub URL never dies at 12 hours.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-row">
+      <div>
+        <strong>Sabha</strong> — Mission control for AI agents on borrowed GPUs. Built by <a href="https://github.com/Maverick-Ansh" target="_blank" rel="noopener" style="text-decoration:underline">Maverick-Ansh</a>.
+      </div>
+      <div class="foot-links">
+        <a href="https://github.com/Maverick-Ansh/SabhaForAll" target="_blank" rel="noopener">GitHub Repo</a>
+        <a href="https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb" target="_blank" rel="noopener">Kaggle Notebook</a>
+        <a href="https://github.com/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb" target="_blank" rel="noopener">Colab Notebook</a>
+        <a href="https://github.com/Maverick-Ansh/SabhaForAll/blob/main/docs/PROTOCOL.md" target="_blank" rel="noopener">PROTOCOL.md</a>
+        <a href="https://github.com/Maverick-Ansh/SabhaForAll/blob/main/docs/DESK_REVIEW.md" target="_blank" rel="noopener">DESK_REVIEW.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const REPO = 'https://github.com/Maverick-Ansh/SabhaForAll.git';
+    const CELL2_CODE = `# CELL 2 — Phone-Friendly Live Status, Link & Keepalive Heartbeat (safe to re-run anytime)
+import os, subprocess, sys, time
+
+BASE = ("/kaggle/working" if any(k.startswith("KAGGLE_") for k in os.environ) else "/content" if any(k.startswith("COLAB_") for k in os.environ)
+        else next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~")))
+APP = os.path.join(BASE, "sabha")
+if APP not in sys.path:
+    sys.path.insert(0, APP)
+import sabha.box as box
+
+def show_status():
+    print(f"=== Sabha [{time.strftime('%H:%M:%S UTC', time.gmtime())}] ===", flush=True)
+    print(subprocess.getoutput("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader"), flush=True)
+    print("Status:", box.status_line(), flush=True)
+    link = box.hub_link()
+    print("Open Sabha:", link or "(starting — run Cell 1 first)", flush=True)
+
+show_status()
+
+# Keep session alive (prints a status line every 4 min; stopping this cell does NOT stop Sabha)
+if os.environ.get("SABHA_KEEPALIVE", "1") != "0":
+    until = box.session_start() + box.SESSION_S
+    print(f"\\nKeepalive running every {box.BEAT_S // 60} min.", flush=True)
+    try:
+        while time.time() < until:
+            time.sleep(box.BEAT_S)
+            show_status()
+    except KeyboardInterrupt:
+        print("Keepalive paused. Sabha and your agents keep running in the background.")`;
+
+    const PLATFORMS = {
+      kaggle: {
+        label: 'python · kaggle/sabha_kaggle.ipynb',
+        title: 'Kaggle 2× Tesla T4 (30 GB VRAM · Recommended)',
+        desc: 'Runs two dedicated Qwen3.5-9B (4-bit) vLLM servers in parallel (one per T4) with a single shared weight download — or span Qwen3.5-27B across both GPUs.',
+        tags: ['2× Tesla T4', 'vLLM 0.33', '30 GPU hrs/wk free', 'Cloudflare Tunnel'],
+        presets: [
+          { id: 'dual9b', label: 'Dual 9B (Default)', note: 'Qwen3.5-9B-AWQ on GPU 0 + GPU 1 (32k ctx)' },
+          { id: 'strong-27b', label: 'Qwen3.5 27B (TP=2)', note: 'Single 27B reasoning model sharded across both T4s' },
+          { id: 'dual-14b-coder-architect', label: 'Dual 14B (Architect + Coder)', note: 'Qwen3-14B + Qwen2.5-Coder-14B' },
+          { id: 'balanced-9b-4b', label: 'Balanced 9B + 4B', note: '9B deep + fast 4B paper reader' },
+          { id: '4-small-swarm-2b', label: '4× 2B Swarm', note: 'Four parallel 2B servers (2 per T4)' },
+        ],
+        steps: [
+          'Open Kaggle → Right sidebar → <strong>Session options</strong>: Accelerator <strong>GPU T4 x2</strong>, Internet <strong>ON</strong>.',
+          'Paste <strong>Cell 1</strong> and press <strong>Run</strong>. Your private Sabha link prints in <strong>~1 minute</strong>.',
+          'Open the link on your laptop or phone, then run <strong>Cell 2</strong> to watch Dual 9B load (~12–15 min) and keep the session alive.',
+        ],
+        buttons: [
+          { text: 'Open Ready Kaggle Notebook ↗', href: 'https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb', primary: true },
+        ],
+      },
+      colab: {
+        label: 'python · colab/sabha_colab.ipynb',
+        title: 'Google Colab (1× T4 / L4 / A100 / H100)',
+        desc: 'Automatically detects your Colab GPU and picks the best-fitting vLLM model (Qwen3.5-9B 32k on free T4/L4, Qwen3.5-27B on A100/H100).',
+        tags: ['Auto GPU Detect', 'T4 / L4 / A100 / H100', 'vLLM', 'Zero Config'],
+        presets: [
+          { id: 'auto', label: 'Auto Best-Fit (Default)', note: '9B on T4/L4 · 27B on A100/H100' },
+          { id: 'architect-14b', label: 'Architect 14B', note: 'Qwen3-14B-AWQ (8k on T4, 32k on L4)' },
+          { id: 'coder-14b', label: 'Coder 14B', note: 'Qwen2.5-Coder-14B-AWQ' },
+          { id: 'fast-4b', label: 'Fast 4B', note: 'Qwen3.5-4B (~2× faster on T4)' },
+          { id: 'pair-2b-2b', label: 'Pair 2B + 2B', note: 'Two parallel 2B servers on one T4' },
+        ],
+        steps: [
+          'In Colab, click <strong>Runtime → Change runtime type → T4 / L4 / A100 GPU</strong>.',
+          'Paste <strong>Cell 1</strong> and run it. Your private Sabha link prints in <strong>~1 minute</strong>.',
+          'Run <strong>Cell 2</strong> to monitor model readiness (~10–14 min first start) and prevent idle disconnect.',
+        ],
+        buttons: [
+          { text: 'Open Ready Colab Notebook ↗', href: 'https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb', primary: true },
+        ],
+      },
+      fleet: {
+        label: 'python · colab/sabha_colab_worker.ipynb',
+        title: 'Multi-Colab GPU Fleet (Pool 2, 3, or 4+ Accounts)',
+        desc: 'Combine free Colab T4 accounts into ONE unified Sabha with load balancing, automatic failover, and fleet-wide Nirmana presets (30–60 GB pooled VRAM).',
+        tags: ['Scoped Join Token', 'Zero Secret Popups', '2–4+ Pooled GPUs', 'Auto Failover'],
+        presets: [
+          { id: 'worker', label: 'Worker Cell (Accounts #2, #3, #4+)', note: '3-line scoped join snippet for extra Colab/Kaggle GPUs' },
+          { id: 'hub', label: 'Primary Hub Cell (Account #1)', note: 'Starts the main Sabha Hub + first GPU' },
+        ],
+        steps: [
+          'Boot your Primary Hub on <strong>Account #1</strong> (using the Colab or Kaggle tab).',
+          'In Sabha, open <strong>Nirmana → + Add Colab T4</strong> (or ask <strong>Ira</strong>) and copy your scoped <code>#join=sjw_...</code> link.',
+          'Paste it into the box above, copy the <strong>Worker Cell</strong>, and run it on <strong>Account #2 / #3 / #4</strong> (T4 GPU ON).',
+        ],
+        buttons: [
+          { text: 'Open Colab Worker Notebook ↗', href: 'https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab_worker.ipynb', primary: true },
+          { text: 'Open Primary Colab Hub ↗', href: 'https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb', primary: false },
+        ],
+      },
+      ollama: {
+        label: 'python · Ollama Auto-Fallback Cell',
+        title: 'Kaggle P100 · Colab/Kaggle TPU · CPU Only',
+        desc: 'No sm75+ GPU? Sabha automatically installs Ollama into its working folder and picks a 4-bit GGUF model sized to your VRAM or RAM (9B on P100, 4B/35B-A3B on TPU, 2B/4B on CPU).',
+        tags: ['Ollama 4-bit GGUF', 'P100 GPU', 'TPU VM CPU', 'CPU-Only'],
+        presets: [
+          { id: 'auto', label: 'Auto Hardware Pick', note: 'P100→9B · TPU→4B/35B-A3B · CPU→2B/4B' },
+          { id: 'ollama-force', label: 'Force Ollama Engine', note: 'Sets SABHA_ENGINE=ollama explicitly' },
+        ],
+        steps: [
+          'Open any Kaggle (<strong>P100 / TPU / CPU</strong>) or Colab (<strong>TPU / CPU</strong>) notebook with Internet ON.',
+          'Paste <strong>Cell 1</strong> and run — Sabha auto-detects the runtime and prints the exact Ollama plan.',
+          'Open your Sabha link in ~1 minute while Ollama downloads your 4-bit GGUF model in the background.',
+        ],
+        buttons: [
+          { text: 'Open Colab Notebook ↗', href: 'https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb', primary: true },
+        ],
+      },
+      local: {
+        label: 'bash · Local Laptop Demo / Headless Coordinator',
+        title: 'Try on Your Laptop (No GPU · 20 Seconds)',
+        desc: 'Explore the entire 8-studio UI with mocked agents, or run a persistent Headless Coordinator on your laptop and attach free Colab/Kaggle GPU workers.',
+        tags: ['No GPU Needed', 'Python 3.10+', '20-Second Start', 'Headless Coordinator'],
+        presets: [
+          { id: 'demo', label: '20-Second UI Demo', note: 'Scripted mock agents & models on http://127.0.0.1:8787' },
+          { id: 'coord', label: 'Headless Coordinator', note: 'Hub stays alive on your laptop; rotate GPU workers freely' },
+        ],
+        steps: [
+          'Clone <strong>SabhaForAll</strong> locally and install <code>aiohttp</code>.',
+          'Run the command in Cell 1 to start Sabha on <code>http://127.0.0.1:8787</code> (or with a Cloudflare tunnel for Coordinator mode).',
+          'For Coordinator mode, open <strong>Nirmana → + Add Colab T4</strong> to attach free cloud GPUs to your laptop hub.',
+        ],
+        buttons: [
+          { text: 'View README on GitHub ↗', href: 'https://github.com/Maverick-Ansh/SabhaForAll#readme', primary: true },
+        ],
+      },
+    };
+
+    const COMPANIONS = [
+      { id: 'ira', name: 'Ira', role: 'Chief of Staff', quote: '"Hey! I am Ira. Ready to organize your day, run your agents, and keep them all in line!"' },
+      { id: 'aria', name: 'Aria', role: 'Warm Confidante', quote: '"Hey there, I am Aria! Tell me what is on your mind, and let us turn it into a plan!"' },
+      { id: 'diya', name: 'Diya', role: 'Desi Executive', quote: '"Namaste! I am Diya. Drop your whole list of tasks and watch how fast we get it done!"' },
+      { id: 'chloe', name: 'Chloe', role: 'Sharp Strategist', quote: '"Hello, Chloe here. Give me a repo, a paper, or a big goal, and I will map it out cleanly."' },
+      { id: 'sora', name: 'Sora', role: 'Tech Wingwoman', quote: '"Yo! Sora reporting in! Let us tear through some code, scout the web, and ship fast!"' },
+    ];
+
+    let curPlat = 'colab', curPreset = 'auto', curCell = 1;
+
+    function buildCell1() {
+      const voiceOn = document.getElementById('optVoice').checked;
+      const tavilyOn = document.getElementById('optTavily').checked;
+      const ntfyOn = document.getElementById('optNtfy').checked;
+
+      if (curPlat === 'local') {
+        if (curPreset === 'coord') {
+          return `# Run a persistent Headless Sabha Coordinator on your laptop (never expires at 12h!)
+git clone --depth 1 ${REPO}
+cd SabhaForAll
+pip install aiohttp edge-tts
+python -m sabha --coordinator --tunnel cloudflared`;
+        }
+        return `# Try the full Sabha UI on your laptop in 20 seconds (no GPU needed)
+git clone --depth 1 ${REPO}
+cd SabhaForAll
+pip install aiohttp
+python -m sabha --demo --no-auth
+# Open http://127.0.0.1:8787`;
+      }
+
+      if (curPlat === 'fleet' && curPreset === 'worker') {
+        const join = (document.getElementById('wJoin').value || '').trim() || 'https://YOUR-HUB-LINK.trycloudflare.com/#join=sjw_...';
+        const role = document.getElementById('wRole').value || 'reader';
+        const label = (document.getElementById('wLabel').value || 'Colab-T4-2').trim();
+        return `# WORKER CELL — Pool Extra Colab / Kaggle GPU into Your Main Sabha Hub
+import os, urllib.request
+
+os.environ.update(
+    SABHA_MODE="worker",
+    SABHA_JOIN="${join}",
+    SABHA_ROLE="${role}",
+    SABHA_LABEL="${label}",
+    SABHA_COLAB_SECRETS="0",
+    SABHA_KEEPALIVE="0",
+)
+exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py").read())`;
+      }
+
+      const lines = [
+        `# CELL 1 — Boot Sabha + Load Best-Fit Models (${curPlat === 'kaggle' ? 'Kaggle 2x T4' : curPlat === 'ollama' ? 'Ollama P100/TPU/CPU' : 'Colab / Multi-Colab Hub'})`,
+        `import importlib, os, subprocess, sys`,
+        ``,
+      ];
+      if (voiceOn) {
+        lines.push(`# Studio Neural Voice STT (Silero VAD + faster-whisper on CPU int8, 0 MiB GPU VRAM)`);
+        lines.push(`subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper"], check=False)`);
+        lines.push(``);
+      }
+      if (curPreset && curPreset !== 'auto' && curPreset !== 'hub' && curPreset !== 'ollama-force') {
+        lines.push(`os.environ["SABHA_PRESET"] = "${curPreset}"`);
+      }
+      if (curPreset === 'ollama-force') {
+        lines.push(`os.environ["SABHA_ENGINE"] = "ollama"`);
+      }
+      lines.push(`os.environ["SABHA_KEEPALIVE"] = "0"  # returns immediately once your private link prints`);
+      if (tavilyOn) lines.push(`os.environ["TAVILY_API_KEY"] = "tvly-YOUR-FREE-KEY"  # optional: sharper web search`);
+      if (ntfyOn) lines.push(`os.environ["NTFY_TOPIC"] = "sabha-your-private-topic"  # optional: $0 urgent phone ring`);
+      lines.push(
+        ``,
+        `BRANCH = os.environ.get("SABHA_BRANCH") or "main"`,
+        `BASE = ("/kaggle/working" if any(k.startswith("KAGGLE_") for k in os.environ) else "/content" if any(k.startswith("COLAB_") for k in os.environ)`,
+        `        else next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~")))`,
+        `APP = os.path.join(BASE, "sabha")`,
+        `if os.path.isdir(os.path.join(APP, ".git")):`,
+        `    subprocess.run(["git", "-C", APP, "fetch", "-q", "--depth", "1", "origin", BRANCH], check=False)`,
+        `    subprocess.run(["git", "-C", APP, "checkout", "-q", "-B", BRANCH, "FETCH_HEAD"], check=False)`,
+        `else:`,
+        `    r = subprocess.run(["git", "clone", "-q", "--depth", "1", "-b", BRANCH, "${REPO}", APP], capture_output=True, text=True)`,
+        `    if r.returncode != 0:`,
+        `        raise SystemExit("Turn Internet ON in runtime settings and re-run Cell 1. " + r.stderr[-200:])`,
+        `if APP not in sys.path:`,
+        `    sys.path.insert(0, APP)`,
+        `importlib.invalidate_caches()`,
+        `import sabha.box as box`,
+        `box = importlib.reload(box)`,
+        `link = box.up()`,
+        `if link:`,
+        `    print("\\nOpen Sabha on laptop or phone above, then run Cell 2 for live status & keepalive.")`,
+      );
+      return lines.join('\n');
+    }
+
+    function renderLauncher() {
+      const p = PLATFORMS[curPlat];
+      document.querySelectorAll('.plat-tab').forEach(b => b.classList.toggle('active', b.dataset.plat === curPlat));
+
+      const pills = document.getElementById('presetPills');
+      pills.innerHTML = '';
+      p.presets.forEach(pr => {
+        const b = document.createElement('button');
+        b.className = 'preset-pill' + (pr.id === curPreset ? ' active' : '');
+        b.textContent = pr.label;
+        b.title = pr.note;
+        b.onclick = () => { curPreset = pr.id; renderLauncher(); };
+        pills.appendChild(b);
+      });
+
+      const isWorker = curPlat === 'fleet' && curPreset === 'worker';
+      const isLocal = curPlat === 'local';
+      document.getElementById('workerInputs').classList.toggle('show', isWorker);
+      document.getElementById('optToggles').style.display = (isLocal || isWorker) ? 'none' : 'flex';
+      document.getElementById('btnCell2').style.display = isLocal ? 'none' : '';
+      if (isLocal) curCell = 1;
+
+      document.getElementById('btnCell1').textContent = isLocal ? 'Terminal Command' : isWorker ? 'Worker Cell (Paste on #2–#4)' : 'Cell 1 — Boot Sabha';
+      document.querySelectorAll('#cellSwitch button').forEach(b => b.classList.toggle('active', Number(b.dataset.cell) === curCell));
+
+      document.getElementById('codeLabel').textContent = curCell === 1 ? `${p.label} (Cell 1)` : `${p.label} (Cell 2 — Keepalive)`;
+      document.getElementById('cellHint').textContent = isLocal
+        ? 'Runs locally in ~20 seconds'
+        : curCell === 1
+          ? (isWorker ? 'Joins your Sabha Hub automatically' : 'Prints your private Sabha link in ~1 min')
+          : 'Safe to stop or re-run anytime without restarting models';
+      document.getElementById('codeOut').textContent = curCell === 1 ? buildCell1() : CELL2_CODE;
+
+      const activePreset = p.presets.find(x => x.id === curPreset) || p.presets[0];
+      document.getElementById('planBox').innerHTML = `
+        <h3>${p.title}</h3>
+        <p>${p.desc}</p>
+        <p style="margin-top:8px;color:var(--ink);font-weight:600">Selected: ${activePreset.label} — <span style="font-weight:400;color:var(--ink-2)">${activePreset.note}</span></p>
+        <div class="plan-tags">${p.tags.map(t => `<span class="tag">${t}</span>`).join('')}</div>
+      `;
+      document.getElementById('stepsList').innerHTML = p.steps.map((s, i) => `
+        <li><span class="step-num">${i + 1}</span><span>${s}</span></li>
+      `).join('');
+      document.getElementById('directBtns').innerHTML = p.buttons.map(b => `
+        <a class="btn ${b.primary ? 'btn-primary' : ''}" href="${b.href}" target="_blank" rel="noopener">${b.text}</a>
+      `).join('');
+    }
+
+    document.getElementById('platTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.plat-tab');
+      if (!btn) return;
+      curPlat = btn.dataset.plat;
+      curPreset = PLATFORMS[curPlat].presets[0].id;
+      curCell = 1;
+      renderLauncher();
+    });
+    document.getElementById('cellSwitch').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      curCell = Number(btn.dataset.cell);
+      renderLauncher();
+    });
+    ['optVoice', 'optTavily', 'optNtfy', 'wJoin', 'wRole', 'wLabel'].forEach(id => {
+      document.getElementById(id).addEventListener('input', renderLauncher);
+      document.getElementById(id).addEventListener('change', renderLauncher);
+    });
+    document.getElementById('copyBtn').addEventListener('click', async () => {
+      const txt = document.getElementById('codeOut').textContent;
+      try {
+        await navigator.clipboard.writeText(txt);
+        const btn = document.getElementById('copyBtn');
+        btn.textContent = 'Copied ✓';
+        btn.classList.add('ok');
+        setTimeout(() => { btn.textContent = 'Copy Cell'; btn.classList.remove('ok'); }, 1800);
+      } catch {
+        alert('Copy failed — select the code block manually.');
+      }
+    });
+
+    // Click any hardware row to jump to its exact launch cell
+    document.getElementById('hwBody').addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-plat]');
+      if (!tr) return;
+      curPlat = tr.dataset.plat;
+      curPreset = tr.dataset.preset || PLATFORMS[curPlat].presets[0].id;
+      curCell = 1;
+      renderLauncher();
+      document.getElementById('launch').scrollIntoView({ behavior: 'smooth' });
+    });
+
+    // Companion cast switcher
+    function setCompanion(id) {
+      const c = COMPANIONS.find(x => x.id === id) || COMPANIONS[0];
+      document.getElementById('avImg').src = `assets/ira/${c.id}/idle.webp`;
+      document.getElementById('avImg').alt = `${c.name} — ${c.role}`;
+      document.getElementById('avName').textContent = c.name;
+      document.getElementById('avRole').textContent = c.role;
+      document.getElementById('avQuote').textContent = c.quote;
+      document.querySelectorAll('.cast-btn').forEach(b => b.classList.toggle('active', b.dataset.id === c.id));
+    }
+    const castRow = document.getElementById('castRow');
+    COMPANIONS.forEach(c => {
+      const b = document.createElement('button');
+      b.className = 'cast-btn' + (c.id === 'ira' ? ' active' : '');
+      b.dataset.id = c.id;
+      b.innerHTML = `<img src="assets/ira/${c.id}/badge.webp" alt="${c.name}"><span>${c.name}</span>`;
+      b.onclick = () => setCompanion(c.id);
+      castRow.appendChild(b);
+    });
+
+    // Theme toggle
+    const themeBtn = document.getElementById('themeBtn');
+    const savedTheme = localStorage.getItem('sabha.site.theme');
+    if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+    const syncThemeIcon = () => { themeBtn.textContent = document.documentElement.dataset.theme === 'dark' ? '☀' : '☾'; };
+    syncThemeIcon();
+    themeBtn.onclick = () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem('sabha.site.theme', next);
+      syncThemeIcon();
+    };
+
+    renderLauncher();
+  </script>
+</body>
+</html>
