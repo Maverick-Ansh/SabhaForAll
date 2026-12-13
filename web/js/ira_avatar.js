@@ -561,14 +561,17 @@ function blinkMaskData(px, r) {
     const bx0 = Math.max(0, Math.round(e[2] - 8 * s)),
       bx1 = Math.min(N - 1, Math.round(e[2] + 8 * s));
     let floor = e[3];
+    // The band must start near the resting brow and stops within a few pixels of it, so a pale brow
+    // that never reads as dark can never let the scan run on into the lashes.
+    const stop = Math.min(e[1] - 4 * s, e[3] + 6.5 * s);
     for (let f = 0; f < 6; f++) {
       let seen = false;
-      for (let y = Math.max(0, Math.round(e[3] - 9 * s)); y < e[1] - 4 * s; y++) {
+      for (let y = Math.max(0, Math.round(e[3] - 9 * s)); y < stop; y++) {
         const dark = row(f, y, bx0, bx1) < 0.62 * skin;
         if (dark) {
           seen = true;
           floor = Math.max(floor, y);
-        } else if (seen) break;
+        } else if (seen || y > e[3] + 3 * s) break;
       }
     }
     const rx = 32 * s,
