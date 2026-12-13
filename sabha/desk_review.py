@@ -359,7 +359,7 @@ async def synthesize(desk, job, rows, stop):
             await asyncio.gather(request, stopping, return_exceptions=True)
 
     points, representatives = [], {}
-    batches = accepted = 0
+    batches = accepted = overrides = 0
     for start in range(0, len(rows), 10):
         if stop.is_set() or time.time() >= job["ends_at"]:
             break
@@ -382,12 +382,21 @@ async def synthesize(desk, job, rows, stop):
         batches += 1
         if result:
             accepted += 1
+            if len(rows) > 200:
+                # A short numeric ID can be miscopied. Prefer the original passages
+                # with substantially more distinct goal terms, and label the change.
+                hits = {r["id"]: max(e["hits"] for e in r["evidence"]) for r in batch}
+                top = max(hits.values())
+                if top >= 3 and top >= hits[result[0]["sources"][0]] + 2:
+                    overrides += 1
+                    result = [dict(text=evidence[k][0], sources=[k], method="goal match")
+                              for k, score in hits.items() if score == top]
             points.extend(result)
             first = result[0]["sources"][0]
             # Bound the lead prompt as the corpus grows. Keep a representative
             # passage from every successful group, prioritizing the goal.
             representatives[first] = evidence[first][:1] if len(rows) > 200 else evidence[first][:2]
-    job["model_batches"] = dict(attempted=batches, accepted=accepted)
+    job["model_batches"] = dict(attempted=batches, accepted=accepted, goal_overrides=overrides)
     if len(representatives) > 1 and not stop.is_set() and time.time() < job["ends_at"]:
         job.update(next="Comparing key passages across batches")
         desk.save(job)
