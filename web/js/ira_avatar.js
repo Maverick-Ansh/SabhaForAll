@@ -345,9 +345,11 @@ vec2 lidWipe(vec2 q, vec4 e, float lid) {
   float yl = mix(-15., 22., l) + 5. * (1. - l) * u * u;
   float on = smoothstep(0., 0.06, lid);
   float cover = win * on * smoothstep(yl + 1.3, yl - 1.3, d.y);
-  // The lid's edge: a soft shadow it casts on the eye below it, gone once the painted lashes arrive.
+  // The lid's edge carries its lashes down: a dark line with a soft shadow on the eye below, only inside
+  // the eye, and gone once the closed frame's own lash line takes over.
   float below = d.y - yl;
-  float lash = win * on * exp(-below * below / 5.) * step(-1.5, below) * (1. - smoothstep(0.6, 0.9, lid));
+  float edge = 0.5 * exp(-below * below / 1.3) + 0.22 * exp(-below * below / 7.) * step(0., below);
+  float lash = smoothstep(0.85, 1., win) * on * edge * (1. - smoothstep(0.62, 0.9, lid));
   return vec2(cover, lash);
 }
 
@@ -431,7 +433,7 @@ void main() {
   float b = max(wl.x, wr.x);
   if (b > 0.002) c = mix(c, layer(uv, 5.), b);
   float lash = max(wl.y, wr.y);
-  if (lash > 0.002) c.rgb *= 1. - 0.32 * lash;
+  if (lash > 0.002) c.rgb *= 1. - lash;
 
   if (fx.x > 0.002) {
     float bw = bell((q - eyeL.xy - vec2(-3., 21.) * s) / (vec2(13., 8.) * s))
@@ -554,8 +556,12 @@ function blinkMaskData(px, r) {
     for (let y = 0; y < H; y++)
       for (let x = 0; x < W; x++) {
         const j = ((y + y0) * N + x + x0) * 4;
+        const dy = y + y0 - e[1];
+        // Idle differs from the closed frame only at the eye; a mood also moves brows and cheeks,
+        // so its frames count only close round the eye, where they can only differ by eye.
+        const near = Math.hypot((x + x0 - e[0]) / (25 * s), dy / ((dy < 0 ? 14 : 13) * s)) < 1;
         let m = 0;
-        for (let f = 0; f < 5; f++)
+        for (let f = 0; f < (near ? 5 : 1); f++)
           for (let c = 0; c < 3; c++) m = Math.max(m, Math.abs(px[f][j + c] - shut[j + c]));
         diff[y * W + x] = m;
       }
