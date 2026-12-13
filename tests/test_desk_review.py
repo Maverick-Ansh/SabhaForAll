@@ -152,3 +152,34 @@ def test_model_output_formats():
     assert desk_review.parse_points(json.dumps(points)) == points
     assert desk_review.parse_points("No usable JSON") == []
     assert desk_review.parse_points(json.dumps(points)[:-6]) == points[:1]
+
+
+def test_large_reader_only_selects_real_sources():
+    evidence = {12: ["Amount 452."]}
+    for invalid in ("0", "13", "12 or 13", "452", "12.0"):
+        assert desk_review.select_point(invalid, evidence) == []
+    assert desk_review.select_point("12", evidence)[0]["text"] == "Amount 452."
+
+
+def test_large_review_goal_correction_and_lead_limits(tmp_path):
+    async def scenario():
+        entries = [source(tmp_path, f"{i}.txt", [
+            ("Confirm signed delivery receipts." if i % 10 == 1 else "Other details.") + f" Reference {i}."
+        ]) for i in range(201)]
+        desk = make_desk(tmp_path, entries)
+        async def ask(job, system, prompt, limit, step):
+            data = json.loads(prompt)
+            if step == "review-batch":
+                return next(iter(data["excerpts"]))
+            assert len(prompt.encode()) < 12500
+            return '{"points":[]}'
+        desk._ask = ask
+        jid = desk.create(dict(mode="review", files=list(desk.hub.drive.index),
+                               goal="signed delivery receipts", synthesis=True))["id"]
+        await desk.loops[jid]
+        stats = desk.job(jid)["stats"]["model_batches"]
+        assert stats["attempted"] == stats["accepted"] == 21
+        assert stats["goal_overrides"] == 20
+        points = json.loads((desk.dir(jid) / "work/out/observations.json").read_text("utf-8"))
+        assert points[0]["method"] == "goal match" and points[0]["sources"][0] == 2
+    asyncio.run(scenario())

@@ -165,11 +165,13 @@ def export(folder, rows, total, insights, goal):
     if not insights:
         observations.unlink(missing_ok=True)
     if insights:
-        lines += ["", "## Agent observations", "", "Check these interpretations against the numbered sources."]
+        title = "Review highlights" if any(p.get("method") for p in insights) else "Agent observations"
+        lines += ["", "## " + title, "", "Check these interpretations against the numbered sources."]
         for point in insights[:8]:
             ids = point["sources"]
             extra = f" (+{len(ids)-5} more in export)" if len(ids) > 5 else ""
-            lines.append("- " + point["text"] + " " + " ".join(f"[{i}]" for i in ids[:5]) + extra)
+            prefix = (point["method"].capitalize() + " · ") if point.get("method") else ""
+            lines.append("- " + prefix + point["text"] + " " + " ".join(f"[{i}]" for i in ids[:5]) + extra)
         observations.write_text(json.dumps(insights, ensure_ascii=False), "utf-8")
     shared = [f"{w} ({n})" for w, n in terms.most_common(12) if n > 1]
     if shared:
@@ -225,7 +227,7 @@ def merge_points(points):
     grouped = {}
     for point in points:
         key = point["text"].casefold().strip(" .")
-        item = grouped.setdefault(key, {"text": point["text"], "sources": []})
+        item = grouped.setdefault(key, {**point, "sources": []})
         item["sources"] = list(dict.fromkeys(item["sources"] + point["sources"]))
     return list(grouped.values())
 

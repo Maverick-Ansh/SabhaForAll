@@ -383,6 +383,10 @@ export function createDesk() {
           stat(s.verified || 0, 'verified', 'mint'), stat(s.partial || 0, 'partly', 'sun'), stat(s.unverified || 0, 'not verified', 'coral'),
           stat(`${s.done || 0}/${s.tasks || 0}`, 'tasks done'), stat(s.artifacts || 0, 'files built'),
           mean != null ? stat(`${mean}%`, 'proof score', null, 'Mean task reward: how much of what the agents claimed the hub could reproduce') : null),
+        review && !live && s.model_batches?.attempted ? h('p.dk-hint', null,
+          `${s.model_batches.accepted} of ${s.model_batches.attempted} groups returned usable evidence. `,
+          s.readable > 200 ? 'Large reviews show selected passages from each group. Search the guide for other matches. ' : '',
+          s.model_batches.lead_observations === 0 ? 'No lead summary passed the source checks.' : '') : null,
         j.next ? h('div.dk-next', null, h('b', null, 'Now: '), j.next) : null,
         j.error ? h('div.dk-cloud-err', null, j.error) : null,
         review ? (!live && j.synthesis && !s.observations ? h('p.dk-hint', null, 'No model observations available. Showing source excerpts.') : null) : note),
@@ -566,7 +570,7 @@ export function createDesk() {
           const title = line.slice(3);
           skip = title === 'Spreadsheet checks';
           if (skip) continue;
-          const expanded = title === 'Agent observations' || !section;
+          const expanded = title === 'Agent observations' || title === 'Review highlights' || !section;
           section = h('details.dk-section', { open: expanded }, h('summary', null, title));
           md.append(section);
         } else if (line && section && !skip) {

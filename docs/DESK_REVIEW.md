@@ -1,6 +1,6 @@
 # Desk document review
 
-Open Desk, drop files, then choose **Review files**. Select up to 200 ready files. Search filters the selection controls. Clear shown and Select shown apply to the filtered list. If a filename already exists, rename the incoming file before retrying. Inspect the loading and failed counts before starting.
+Open Desk, drop files, then choose **Review files**. Select up to 500 ready files in Review files. Analyze & build accepts up to 200. Search filters the selection controls. Clear shown and Select shown apply to the filtered list. If a filename already exists, rename the incoming file before retrying. Inspect the loading and failed counts before starting.
 
 Enter a few focus terms or leave the goal empty for general highlights. The default review runs on the Sabha hub without a model or an API key. Existing Drive cloud backup settings still apply. PDF extraction requires pypdf. Word documents containing tables may also require the existing Desk table dependencies. Use **Analyze & build** for spreadsheet analysis.
 
@@ -34,7 +34,7 @@ Review files includes an exact count of extra duplicate rows and SQL nulls in ea
 
 ## Optional agent comparison
 
-Enabling model comparison sends the goal and up to five excerpts (1,100 characters total) per distinct document to the configured Desk model in groups of ten. A final comparison uses representative passages from successful groups. Up to 21 model requests can run per 200-document review. Model costs and data handling depend on the configured provider. Use a local model to avoid metered API calls. If the model is unavailable, the extractive brief remains usable.
+For up to 200 distinct readable files, model comparison sends up to five excerpts per file (1,100 characters total per file) in groups of ten. Above 200, the reader selects a source ID from each group using one goal-ranked passage per file. The original text is copied directly. If another passage matches at least three distinct goal terms and beats the selection by two or more, Desk uses the strongest goal matches instead. This is a heuristic and can miss other relevant items. The lead compares representative passages in bounded groups. A failed model check leaves source evidence available. Model costs and data handling depend on the configured provider. Use a local model to avoid metered API calls. If the model is unavailable, the extractive brief remains usable.
 
 Only source IDs in the prompt are accepted. Each citation is checked for the numbers and common day-month formats in the claim. The model's interpretation still needs human review. The brief displays up to eight observations. The JSON export includes all accepted observations. Demo mode uses mock models and only shows extracted evidence.
 
@@ -67,3 +67,14 @@ Use this loopback setup only for the temporary test drive. Leave HF_TOKEN unset 
 The verifier checks the downloaded workbook and cited text, compares invoices against payments and exception lists and writes /content/reconciliation.xlsx. The fixture has 10,000 distinct unpaid invoices totaling 3,495,000 with 100 missing owners. These values describe generated data. The sheet-level missing cell count includes all three sheets per branch.
 
 The live runtime and its proxy expire. Download the job ZIP before disconnecting. The benchmark uses temporary storage, so repeating it after a reset requires a fresh checkout and input files.
+
+
+## Scale and accuracy benchmark
+
+Run a second, isolated loopback hub on port 8788 with data directory /content/desk-scale, no external sync, and the local reader and deep models on port 8791. Use the same three PDF inputs described above. Install reportlab and python-docx in addition to the benchmark dependencies. From the repository root run these commands in sequence.
+
+    python -m colab.desk_scale upload
+    python -m colab.desk_scale run
+    python -m colab.desk_scale challenge
+
+The workload nests 300, 400 and 500 documents. It places one active payment hold in each ten-file group and includes superseded amounts, cleared cases and late-page evidence. The 497 generated records are synthetic. The three public reports are background documents. The scorer checks the case ID, amount, date and source in exported observations, plus passage matches and ZIP integrity. The separate lead challenge uses zero to three holds per group and evaluates exact ID sets with noisy versus focused input. Do not treat this as a general accuracy estimate.
