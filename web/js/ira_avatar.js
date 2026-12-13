@@ -322,36 +322,29 @@ vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
   float pivot = e.y + 3.5 * s;
   // Squint and widen shape the open eye; closing it is lidWipe's job (a squashed open eye under a
   // fading closed one showed both at once).
-  float squash = 0.3 * eyeFx.y - 0.17 * eyeFx.x;
+  float squash = 0.18 * eyeFx.y - 0.10 * eyeFx.x;
   q.y = pivot + (q.y - pivot) * (1. + squash * w);
-  q.x = e.x + (q.x - e.x) * (1. - 0.08 * eyeFx.x * w);
-  q -= eyeFx.zw * 2.8 * s * bell(d / vec2(6.5, 5.5));
+  q.x = e.x + (q.x - e.x) * (1. - 0.05 * eyeFx.x * w);
+  q -= eyeFx.zw * 2.2 * s * bell(d / vec2(6.5, 5.5));
   return q;
 }
 
 // An eyelid sliding down: above its edge the painted closed-eye frame, below it the open eye, so
-// every pixel shows one frame and a half-closed eye never shows two. The edge bends from the open
-// eye's arch into the closed eye's smile and carries a lash line until the painted one takes over.
-// Returns (closed-frame coverage, lash line).
+// every pixel shows one frame and a half-closed eye never shows two. Tightened to visible eye height
+// so blinks and winks snap crisply with zero sluggish mid-lid lag.
 vec2 lidWipe(vec2 q, vec4 e, float lid) {
   if (lid < 0.004) return vec2(0.);
   float s = motion.w;
   vec2 d = (q - e.xy) / s;
-  // Only the eye itself changes: the window is measured from the art (every pixel where some expression
-  // shows eye that the closed frame covers), so a blink in any mood leaves the skin round it alone.
   float win = texture(mouthMask, q / 512.).g * smoothstep(1., 0.85, length(d / vec2(34., 26.)));
   float l = lid * lid * (3. - 2. * lid);
   float u = d.x / 20.;
-  // The edge starts as the open eye's arch (lower at the corners) and bends into the closed eye's smile
-  // (lower in the middle), so it meets the painted closed lash line along its whole length, never across it.
-  float yl = mix(-15., 28., l) + mix(5., -9., smoothstep(0.1, 0.5, l)) * u * u;
-  float on = smoothstep(0., 0.06, lid);
-  float cover = win * on * smoothstep(yl + 1.3, yl - 1.3, d.y);
-  // The lid's edge carries its lashes down: a dark line with a soft shadow on the eye below, only across
-  // the eye itself, fading out as it reaches the closed frame's own lash line.
+  float yl = mix(-10., 16., l) + mix(4., -6., smoothstep(0.1, 0.5, l)) * u * u;
+  float on = smoothstep(0., 0.08, lid);
+  float cover = win * on * smoothstep(yl + 1.1, yl - 1.1, d.y);
   float below = d.y - yl;
-  float edge = 0.38 * exp(-below * below / 1.) + 0.18 * exp(-below * below / 6.) * step(0., below);
-  float lash = smoothstep(0.85, 1., win) * (1. - smoothstep(0.72, 0.95, abs(u))) * on * edge * (1. - smoothstep(0.32, 0.5, lid));
+  float edge = 0.34 * exp(-below * below / 1.) + 0.14 * exp(-below * below / 5.) * step(0., below);
+  float lash = smoothstep(0.85, 1., win) * (1. - smoothstep(0.72, 0.95, abs(u))) * on * edge * (1. - smoothstep(0.35, 0.55, lid));
   return vec2(cover, lash);
 }
 
@@ -360,15 +353,14 @@ void main() {
   float s = motion.w;
   vec2 mouth = seam.xy;
 
-  // Head and body pose: the head turns and nods about a pivot under the chin, the body breathes.
+  // Head and body pose: subtle breathing and gentle nod/tilt only (no radial face expansion or neck shear).
   vec2 p = o;
   vec2 d = p - mouth;
   float head = 1. - smoothstep(26. * s, 129. * s, d.y);
   vec2 pivot = d - vec2(0., 65. * s);
-  vec2 shift = pose.xy * vec2(6., 4.) + vec2(0., motion.x);
-  shift += pose.z * vec2(-pivot.y, pivot.x) + pivot * motion.y * 0.027;
-  shift.x += pose.x * bell(d / (vec2(78., 120.) * s)) * 3.;
-  p -= mix(vec2(-pose.x * 2., -pose.w * 3.), shift, head);
+  vec2 shift = pose.xy * vec2(0., 3.) + vec2(0., clamp(motion.x, -2.5, 2.5));
+  shift += pose.z * vec2(-pivot.y, pivot.x);
+  p -= mix(vec2(0., -pose.w * 2.2), shift, head);
 
   // Mouth corners lift for a smile (one side more for a smirk) and drop for a frown.
   vec2 q = p;
@@ -443,22 +435,22 @@ void main() {
     c.rgb = mix(c.rgb, c.rgb * vec3(1., 0.72, 0.75) + vec3(0.07, 0., 0.02) * c.a, fx.x * 0.75 * bw);
   }
 
-  // Inside the mouth: warm dark cavity, tongue, softly shaded teeth. Nothing is pure white.
-  if (gap > 0.04) {
-    c.rgb *= 1. - 0.15 * exp(-pow(max(-edge, 0.) / (1.2 * s), 2.)) * min(gap / 3., 1.);
-    if (edge > -1.5 * px) {
+  // Inside the mouth: warm dark cavity, low recessed tongue, softly shaded upper teeth (only when painted mouth is handed off).
+  float rigOpen = (1. - own);
+  if (gap > 0.08 && rigOpen > 0.05) {
+    c.rgb *= 1. - 0.12 * exp(-pow(max(-edge, 0.) / (1.2 * s), 2.)) * min(gap / 3., 1.) * rigOpen;
+    if (edge > -1.2 * px) {
       float kk = clamp((v + gUp) / gap, 0., 1.);
       float at = abs(tt);
-      float open = smoothstep(0.8, 3.2, gap / s);
-      vec3 cav = mix(vec3(0.42, 0.14, 0.15), vec3(0.2, 0.05, 0.07), (1. - at * at) * open) * (0.68 + 0.32 * kk);
-      vec2 tq = vec2(dx / (hp * 0.6), (v - gDn + gap * 0.05) / (gap * 0.45 + 0.01));
-      cav = mix(cav, vec3(0.72, 0.33, 0.36) * (0.8 + 0.2 * kk), smoothstep(0.3, 0.65, shape.x) * smoothstep(1., 0.65, length(tq)) * 0.85);
-      float th = min(gap * 0.4, 2.6 * s) * shape.w * (1. - smoothstep(0.3, 0.62, at));
-      vec3 enamel = vec3(0.86, 0.82, 0.78) * (0.7 + 0.3 * (1. - at * at)) * mix(0.78, 1., smoothstep(0., th * 0.7 + 0.01, v + gUp));
-      cav = mix(cav, enamel, smoothstep(-0.6 * px, 0.6 * px, th - (v + gUp)) * step(0.06, th) * smoothstep(1., 2.6, gap / s));
-      float lt = min(gap * 0.16, 1.4 * s) * smoothstep(0.62, 0.95, shape.x) * (1. - smoothstep(0.2, 0.4, at));
-      cav = mix(cav, vec3(0.72, 0.68, 0.64) * (0.75 + 0.2 * (1. - at * at)), smoothstep(-0.6 * px, 0.6 * px, lt - (gDn - v)) * step(0.06, lt));
-      c.rgb = mix(c.rgb, cav * c.a, smoothstep(-0.7 * px, 0.7 * px, edge));
+      float open = smoothstep(0.9, 3.4, gap / s);
+      vec3 cav = mix(vec3(0.38, 0.13, 0.14), vec3(0.18, 0.05, 0.07), (1. - at * at) * open) * (0.68 + 0.32 * kk);
+      // Keep tongue low inside the bottom half of the cavity so it never pops into the upper teeth
+      vec2 tq = vec2(dx / (hp * 0.52), (v - gDn * 1.15) / (gap * 0.32 + 0.01));
+      cav = mix(cav, vec3(0.66, 0.30, 0.33) * (0.8 + 0.2 * kk), smoothstep(0.45, 0.78, shape.x) * smoothstep(1., 0.65, length(tq)) * 0.75 * smoothstep(0.45, 0.75, kk));
+      float th = min(gap * 0.36, 2.3 * s) * shape.w * (1. - smoothstep(0.32, 0.62, at));
+      vec3 enamel = vec3(0.88, 0.85, 0.81) * (0.76 + 0.24 * (1. - at * at)) * mix(0.82, 1., smoothstep(0., th * 0.7 + 0.01, v + gUp));
+      cav = mix(cav, enamel, smoothstep(-0.7 * px, 0.7 * px, th - (v + gUp)) * step(0.12, th) * smoothstep(1.3, 3.0, gap / s));
+      c.rgb = mix(c.rgb, cav * c.a, smoothstep(-0.7 * px, 0.7 * px, edge) * rigOpen);
     }
   }
 
@@ -1337,43 +1329,42 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     const laugh = now < laughUntil ? smooth(0, 300, laughUntil - now) : 0;
     follow(S.nod, -2.2 * p.chin + (still ? 0 : 0.5 * talk * Math.sin(t * 1.7)), 9, dt);
 
-    // Eyelids: natural blinks (sometimes doubled), the playful wink, closed while dreaming.
+    // Eyelids: crisp lifelike blinks (~150ms) and snappy winks (~350ms), zero sluggish lag.
     let lid = 0;
     const age = now - blinkAt;
     if (age >= 0) {
-      lid = age < 70 ? ease(age / 70) : age < 100 ? 1 : 1 - ease((age - 100) / 110);
-      if (age > 210) {
-        blinkDouble = !blinkDouble && Math.random() < 0.15;
-        blinkAt = now + (blinkDouble ? 140 : 2200 + Math.random() * 3600);
+      lid = age < 55 ? ease(age / 55) : age < 75 ? 1 : 1 - ease((age - 75) / 75);
+      if (age > 150) {
+        blinkDouble = !blinkDouble && Math.random() < 0.14;
+        blinkAt = now + (blinkDouble ? 130 : 2400 + Math.random() * 3400);
       }
     }
     const wa = wink ? now - wink.at : -1;
     const lids = wa >= 0 ? [0, 0] : [lid, lid];
     if (wa >= 0) {
-      lids[wink.side] = wa < 90 ? ease(wa / 90) : wa < 420 ? 1 : 1 - ease((wa - 420) / 150);
-      if (wa > 570) wink = null;
+      lids[wink.side] = wa < 65 ? ease(wa / 65) : wa < 255 ? 1 : 1 - ease((wa - 255) / 95);
+      if (wa > 350) wink = null;
     }
     if (state === 'dreaming') lids[0] = lids[1] = 1;
     if (hold?.lids) [lids[0], lids[1]] = hold.lids;
 
-    // Pack the frame (no horizontal neck shear; keep subtle breathing & natural speech nod).
+    // Pack the frame (no horizontal neck shear or radial face expansion; subtle breathing & speech nod only).
     const breath = still ? 0 : Math.sin(t * 1.47);
     const f = frameOut;
     f.pose[0] = 0;
-    f.pose[1] = still ? 0 : -0.22 * breath;
-    f.pose[2] = still ? 0 : S.roll.x * 0.03;
+    f.pose[1] = still ? 0 : -0.20 * breath;
+    f.pose[2] = still ? 0 : S.roll.x * 0.022;
     f.pose[3] = breath;
-    f.nod = still ? 0 : S.nod.x + laugh * 1.3 * Math.sin(t * 27);
-    f.lean = still ? 0 : S.lean.x;
+    f.nod = still ? 0 : clamp(S.nod.x + laugh * 1.0 * Math.sin(t * 24), -2.5, 2.5);
+    f.lean = 0;
     glow += (S.level.x + bands[2] * 0.4 - glow) * (1 - Math.exp(-dt / 0.08));
     f.glow = glow;
     f.emo[0] = fw.warm * fk;
     f.emo[1] = fw.focused * fk;
     f.emo[2] = fw.think * fk;
     f.emo[3] = fw.excited * fk;
-    // The painted mouth of an expression frame hands over to the rigged one fast when speech starts,
-    // and comes back only once the rigged mouth has nearly closed, so two mouths never overlap.
-    f.own = (1 - smooth(0.08, 0.3, talk)) * (1 - clamp(restW * 2.5));
+    // Hand off the painted expression mouth BEFORE the procedural mouth opens, so painted teeth never collide with rigged teeth.
+    f.own = (1 - smooth(0.01, 0.06, Math.max(talk, S.open.x * 2))) * (1 - clamp(restW * 2.5));
     f.lids[0] = lids[0];
     f.lids[1] = lids[1];
     f.shape[0] = clamp(S.open.x, 0, 1.1);
