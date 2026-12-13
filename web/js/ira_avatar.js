@@ -1156,26 +1156,13 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     return { env, emo: hit ? normEmotion(hit.emo) : null, voiced: env > 0.05 };
   }
 
-  // ---- parallax
+  // ---- parallax (disabled: cursor-driven head/neck shear felt unnatural across companions)
   let tx = 0,
     ty = 0;
   const look = { x: spring(), y: spring() };
-  function attachParallax(host) {
-    function move(e) {
-      if (e.pointerType === 'touch') return;
-      const r = frame.getBoundingClientRect();
-      tx = clamp((e.clientX - r.left) / r.width) * 2 - 1;
-      ty = clamp((e.clientY - r.top) / r.height) * 2 - 1;
-    }
-    function reset() {
-      tx = ty = 0;
-    }
-    host.addEventListener('pointermove', move);
-    host.addEventListener('pointerleave', reset);
-    return () => {
-      host.removeEventListener('pointermove', move);
-      host.removeEventListener('pointerleave', reset);
-    };
+  function attachParallax() {
+    tx = ty = 0;
+    return () => {};
   }
 
   // ---- animation state
@@ -1343,8 +1330,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       sacX = (Math.random() * 2 - 1) * r;
       sacY = (Math.random() * 2 - 1) * r * 0.6;
     }
-    follow(S.gazeX, clamp(p.gx + sacX + look.x.x * 0.55, -1, 1), 46, dt);
-    follow(S.gazeY, clamp(p.gy + sacY + look.y.x * 0.45, -1, 1), 46, dt);
+    follow(S.gazeX, clamp(p.gx + sacX, -1, 1), 46, dt);
+    follow(S.gazeY, clamp(p.gy + sacY, -1, 1), 46, dt);
     follow(S.roll, p.roll + (still ? 0 : 0.25 * Math.sin(t * 0.77) + 0.35 * talk * Math.sin(t * 1.13)), MOODS[mood].slow ? 2.4 : 4, dt);
     follow(S.lean, p.lean + (state === 'listening' ? 0.7 + mic : 0), 6, dt);
     const laugh = now < laughUntil ? smooth(0, 300, laughUntil - now) : 0;
@@ -1369,12 +1356,12 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     if (state === 'dreaming') lids[0] = lids[1] = 1;
     if (hold?.lids) [lids[0], lids[1]] = hold.lids;
 
-    // Pack the frame.
+    // Pack the frame (no horizontal neck shear; keep subtle breathing & natural speech nod).
     const breath = still ? 0 : Math.sin(t * 1.47);
     const f = frameOut;
-    f.pose[0] = still ? 0 : look.x.x + 0.13 * Math.sin(t * 0.8);
-    f.pose[1] = still ? 0 : look.y.x - 0.25 * breath;
-    f.pose[2] = still ? 0 : S.roll.x * 0.045 + 0.009 * Math.sin(t * 0.77);
+    f.pose[0] = 0;
+    f.pose[1] = still ? 0 : -0.22 * breath;
+    f.pose[2] = still ? 0 : S.roll.x * 0.03;
     f.pose[3] = breath;
     f.nod = still ? 0 : S.nod.x + laugh * 1.3 * Math.sin(t * 27);
     f.lean = still ? 0 : S.lean.x;

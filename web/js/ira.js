@@ -1671,6 +1671,7 @@ export function createIra() {
       stage.setActive(on);
       clearInterval(timer);
       if (on) {
+        if (data && tab !== 0) open(0);
         lastFeed = 0;
         refresh();
         timer = setInterval(refresh, 5000);
@@ -1682,9 +1683,9 @@ export function createIra() {
       }
     },
     toTop() {
+      if (tab !== 0) open(0);
       el.scrollTop = 0;
-      if (tab === 0) thread.scrollTop = 0;
-      else body.firstChild.scrollTop = 0;
+      thread.scrollTop = 0;
     },
   };
 }
