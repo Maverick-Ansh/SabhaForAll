@@ -320,11 +320,31 @@ vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
   vec2 d = (q - e.xy) / s;
   float w = bell(d / vec2(12., 9.));
   float pivot = e.y + 3.5 * s;
-  float squash = 0.3 * eyeFx.y - 0.17 * eyeFx.x + 0.85 * smoothstep(0., 0.9, lid);
+  // Squint and widen shape the open eye; closing it is lidWipe's job (a squashed open eye under a
+  // fading closed one showed both at once).
+  float squash = 0.3 * eyeFx.y - 0.17 * eyeFx.x;
   q.y = pivot + (q.y - pivot) * (1. + squash * w);
   q.x = e.x + (q.x - e.x) * (1. - 0.08 * eyeFx.x * w);
   q -= eyeFx.zw * 2.8 * s * bell(d / vec2(6.5, 5.5));
   return q;
+}
+
+// An eyelid sliding down: above its edge the painted closed-eye frame, below it the open eye, so
+// every pixel shows one frame and a half-closed eye never shows two. The edge is an arc (lower at the
+// corners) that flattens as it closes, with a dark lash line on it until the painted lashes take over.
+// Returns (closed-frame coverage, lash line).
+vec2 lidWipe(vec2 q, vec4 e, float lid) {
+  if (lid < 0.004) return vec2(0.);
+  float s = motion.w;
+  vec2 d = (q - e.xy) / s;
+  float win = smoothstep(1., 0.72, length(d / vec2(21., 16.)));
+  float l = lid * lid * (3. - 2. * lid);
+  float u = d.x / 19.;
+  float yl = mix(-13., 17., l) + 4.5 * (1. - l) * u * u;
+  float on = smoothstep(0., 0.06, lid);
+  float cover = win * on * smoothstep(yl + 1.1, yl - 1.1, d.y);
+  float lash = win * exp(-pow((d.y - yl) / 1.15, 2.)) * smoothstep(0.03, 0.15, lid) * (1. - smoothstep(0.7, 0.93, lid));
+  return vec2(cover, lash);
 }
 
 void main() {
@@ -403,10 +423,11 @@ void main() {
   if (w.y > 0.002) c += layer(uv, 2.) * w.y;
   if (w.z > 0.002) c += layer(uv, 3.) * w.z;
   if (w.w > 0.002) c += layer(uv, 4.) * w.w;
-  float bl = smoothstep(0.45, 0.95, lids.x) * smoothstep(1., 0.6, length((q - eyeL.xy) / (vec2(19., 14.) * s)));
-  float br = smoothstep(0.45, 0.95, lids.y) * smoothstep(1., 0.6, length((q - eyeR.xy) / (vec2(19., 14.) * s)));
-  float b = max(bl, br);
+  vec2 wl = lidWipe(q, eyeL, lids.x), wr = lidWipe(q, eyeR, lids.y);
+  float b = max(wl.x, wr.x);
   if (b > 0.002) c = mix(c, layer(uv, 5.), b);
+  float lash = max(wl.y, wr.y);
+  if (lash > 0.002) c.rgb *= 1. - 0.5 * lash;
 
   if (fx.x > 0.002) {
     float bw = bell((q - eyeL.xy - vec2(-3., 21.) * s) / (vec2(13., 8.) * s))
@@ -439,8 +460,11 @@ void main() {
   float a0 = textureLod(frames, vec3(uv, 0.), 1.6).a;
   float rimA = max(0., a0 - textureLod(frames, vec3(uv + vec2(off, 0.), 0.), 1.6).a) * c.a;
   float rimB = max(0., a0 - textureLod(frames, vec3(uv + vec2(-off * 0.8, -0.006), 0.), 1.6).a) * c.a;
-  c.rgb += rimA * rim * (0.34 + motion.z * 0.9 + abs(pose.x) * 0.32);
-  c.rgb += rimB * mix(rim, vec3(0.86, 0.9, 1.), 0.35) * (0.3 + motion.z * 0.4);
+  // A cool light with a hint of the companion's colour, kept soft: a saturated, strong rim drew a
+  // magenta line round black hair and a dark jacket that read as a cutout fringe.
+  vec3 rc = mix(rim, vec3(0.85, 0.9, 1.), 0.45);
+  c.rgb += rimA * rc * (0.2 + motion.z * 0.32 + abs(pose.x) * 0.2);
+  c.rgb += rimB * mix(rc, vec3(0.9, 0.93, 1.), 0.4) * (0.16 + motion.z * 0.18);
   color = c * (1. - smoothstep(425., 512., o.y));
 }`;
 
@@ -1103,7 +1127,13 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       S.flash.v += 30;
     } else if (once === 'nod') S.nod.v += 40;
     else if (once === 'laugh') laughUntil = now + 2300;
-    else if (once === 'wink') wink = { side: 1, at: now };
+    else if (once === 'wink') {
+      // One eye only: a blink already under way finishes first, and no blink shows during the wink
+      // (both eyes shut reads as a blink, or as asleep).
+      const inBlink = now >= blinkAt && now - blinkAt < 210;
+      wink = { side: 1, at: inBlink ? blinkAt + 215 : now };
+      return;
+    }
     if (Math.random() < 0.45 && blinkAt - now > 400) blinkAt = now + 60;
   }
 
@@ -1241,11 +1271,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         blinkAt = now + (blinkDouble ? 140 : 2200 + Math.random() * 3600);
       }
     }
-    const lids = [lid, lid];
-    if (wink) {
-      const wa = now - wink.at;
-      const wl = wa < 90 ? ease(wa / 90) : wa < 420 ? 1 : 1 - ease((wa - 420) / 150);
-      lids[wink.side] = Math.max(lids[wink.side], wl);
+    const wa = wink ? now - wink.at : -1;
+    const lids = wa >= 0 ? [0, 0] : [lid, lid];
+    if (wa >= 0) {
+      lids[wink.side] = wa < 90 ? ease(wa / 90) : wa < 420 ? 1 : 1 - ease((wa - 420) / 150);
       if (wa > 570) wink = null;
     }
     if (state === 'dreaming') lids[0] = lids[1] = 1;
