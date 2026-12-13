@@ -330,8 +330,8 @@ vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
 }
 
 // An eyelid sliding down: above its edge the painted closed-eye frame, below it the open eye, so
-// every pixel shows one frame and a half-closed eye never shows two. The edge is an arc (lower at the
-// corners) that flattens as it closes, with a dark lash line on it until the painted lashes take over.
+// every pixel shows one frame and a half-closed eye never shows two. The edge bends from the open
+// eye's arch into the closed eye's smile and carries a lash line until the painted one takes over.
 // Returns (closed-frame coverage, lash line).
 vec2 lidWipe(vec2 q, vec4 e, float lid) {
   if (lid < 0.004) return vec2(0.);
@@ -572,7 +572,9 @@ function blinkMaskData(px, r) {
     for (let y = 0; y < H; y++)
       for (let x = 0; x < W; x++) {
         const k = (y + y0) * N + x + x0;
-        const v = Math.round(255 * Math.min(1, soft[y * W + x] * 1.5) * smooth(1, 0.85, Math.hypot((x + x0 - e[0]) / rx, (y + y0 - e[1]) / ry)));
+        // Never up to the brow: the closed frame holds the resting brow, and a raised one would ghost.
+        const v = Math.round(255 * Math.min(1, soft[y * W + x] * 1.5) * smooth(1, 0.85, Math.hypot((x + x0 - e[0]) / rx, (y + y0 - e[1]) / ry))
+          * smooth(e[3] + 3 * s, e[3] + 7 * s, y + y0));
         out[k] = Math.max(out[k], v);
       }
   }
