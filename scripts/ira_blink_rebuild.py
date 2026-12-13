@@ -81,12 +81,16 @@ def eye_mask(idle, old, e, s, brow):
     pale = (c < 0.45 * sc) & (l > sl - 25)
     odd = (c > 10) & (hue < 0.3)
     cand = (dark | pale | odd) & (d < 1.0)
-    seed = (np.abs(idle[..., :3] - old[..., :3]).max(axis=2) > 30) & (d < 0.8) & cand
-    mask = ndi.binary_propagation(seed, mask=cand)
+    # The old patch marks the eye the artist meant to cover; the eye itself is what is not skin within
+    # a few pixels of it (Diya's patch stopped short of her iris).
+    patch = ndi.binary_fill_holes(ndi.binary_closing((np.abs(idle[..., :3] - old[..., :3]).max(axis=2) > 20) & (d < 1.0), iterations=2))
+    patch = ndi.binary_opening(patch, iterations=1)
+    reach = ndi.binary_dilation(patch, iterations=5)
+    mask = ndi.binary_propagation(patch & cand, mask=cand & reach) | (patch & cand)
     mask = ndi.binary_fill_holes(ndi.binary_closing(mask, iterations=2))
     # Then every faint lash tip and liner edge touching it, and two pixels of margin.
     near = (l < sl - 18) | pale | odd
-    mask = ndi.binary_propagation(mask, mask=(near & (d < 1.0)) | mask)
+    mask = mask | (ndi.binary_dilation(mask, iterations=3) & near)
     mask = ndi.binary_dilation(mask, iterations=2) & (d < 1.0)
     skin = ~(near | ndi.binary_dilation(dark, iterations=1))
     return mask, skin
@@ -107,11 +111,14 @@ def lid_fill(img, mask, skin):
         take = (wb > 0.2) & ~have
         est[take] = e[take]
         have |= take
+    zone = ndi.binary_dilation(mask, iterations=8)
+    dirty = ~skin & ~mask & zone & have
     clean = img.copy()
-    dirty = ~skin & ~mask
     clean[dirty, :3] = est[dirty]
     region = mask | (ndi.binary_dilation(mask, iterations=4) & dirty)
-    return harmonic_fill(clean, region)
+    out = img.copy()
+    out[region] = harmonic_fill(clean, region)[region]
+    return out
 
 
 def smooth_fill(img, mask):
