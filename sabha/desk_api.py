@@ -9,7 +9,17 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import desk_guide
 from .util import ApiError, inside
+
+
+def attachment(name: str) -> str:
+    """A download header for any file name: an ASCII fallback plus the exact UTF-8 name (RFC 6266), so a
+    Hindi or accented file name arrives intact instead of as mojibake."""
+    from urllib.parse import quote
+
+    plain = name.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_")
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
 
 
 def add_routes(router, hub_of, body_of) -> None:
@@ -29,7 +39,8 @@ def add_routes(router, hub_of, body_of) -> None:
         if not name:
             raise ApiError(400, "name is required")
         data = await request.read()
-        out = await asyncio.to_thread(hub_of(request).drive.put_chunk, name, offset, total, data)
+        out = await asyncio.to_thread(hub_of(request).drive.put_chunk, name, offset, total, data,
+                                      create_only="upload" in q, upload_id=q.get("upload", ""))
         return web.json_response(out)
 
     async def drive_delete(request):
@@ -42,7 +53,7 @@ def add_routes(router, hub_of, body_of) -> None:
         p = drive.path_of(e)
         if not p.exists():
             raise ApiError(404, "the file is not on this box (cloud only): sync first")
-        return web.FileResponse(p, headers={"Content-Disposition": f'attachment; filename="{e["name"]}"'})
+        return web.FileResponse(p, headers={"Content-Disposition": attachment(e["name"])})
 
     async def drive_table(request):
         """First rows of one table (the app's preview)."""
@@ -89,6 +100,36 @@ def add_routes(router, hub_of, body_of) -> None:
     async def desk_get(request):
         return web.json_response(hub_of(request).desk.detail(request.match_info["id"]))
 
+    async def desk_page(request):
+        hub = hub_of(request)
+        job = hub.desk.job(request.match_info["id"])
+        name = request.query.get("name", "")
+        if job.get("mode") != "review" or name not in job["files"]:
+            raise ApiError(404, "Source is not in this review")
+        try:
+            page = int(request.query.get("page", ""))
+        except ValueError:
+            raise ApiError(400, "Page must be a number")
+        e = hub.drive.get(name)
+        if not e.get("text_path"):
+            raise ApiError(400, "Use table preview for spreadsheets")
+        if e.get("status") != "ready" or e.get("mtime") != job["versions"][name]:
+            raise ApiError(409, "Source has changed since review")
+
+        def read():
+            path = Path(e["text_path"])
+            if path.stat().st_size > 64 * 1024**2:
+                raise ApiError(413, "Document is too large for preview")
+            pages = _json.loads(path.read_text("utf-8"))
+            if page < 1 or page > len(pages):
+                raise ApiError(404, "Page not found")
+            return " ".join(pages[page - 1]["text"].split())
+
+        text = await asyncio.to_thread(read)
+        if e is not hub.drive.index.get(name) or e.get("mtime") != job["versions"][name]:
+            raise ApiError(409, "Source has changed since review")
+        return web.json_response({"text": text})
+
     async def desk_stop(request):
         b = await body_of(request)
         return web.json_response(hub_of(request).desk.stop(request.match_info["id"], str(b.get("how") or "finish")))
@@ -112,7 +153,7 @@ def add_routes(router, hub_of, body_of) -> None:
         target = (root / request.query.get("path", "")).resolve()
         if not inside(root.resolve(), target) or not target.is_file():
             raise ApiError(404, "no such file")
-        return web.FileResponse(target, headers={"Content-Disposition": f'attachment; filename="{target.name}"'})
+        return web.FileResponse(target, headers={"Content-Disposition": attachment(target.name)})
 
     async def desk_export(request):
         """report.md, findings, checks, rewards, tasks and every built file, as one zip."""
@@ -126,7 +167,12 @@ def add_routes(router, hub_of, body_of) -> None:
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                 for name in ("report.md", "findings.jsonl", "checks.json", "rewards.jsonl", "tasks.json", "job.json"):
                     if (d / name).exists():
-                        z.write(d / name, name)
+                        if name == "job.json":
+                            z.writestr(name, _json.dumps({k: v for k, v in desk.job(jid).items() if k != "key"}))
+                        else:
+                            z.write(d / name, name)
+                if desk_guide.ready(d / "guide.sqlite", desk.job(jid)):
+                    z.writestr("review-log.csv", desk_guide.ledger(d / "guide.sqlite"))
                 out = d / "work" / "out"
                 for p in out.rglob("*") if out.is_dir() else []:
                     if p.is_file() and p.stat().st_size < 200 * 2**20:
@@ -156,6 +202,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/drive/file/{name}/ingest", drive_reingest)
     router.add_delete("/api/drive/file/{name}", drive_delete)
     router.add_get("/api/drive/table/{table}", drive_table)
+    desk_guide.routes(router, hub_of, body_of)
     router.add_get("/api/desk", desk_list)
     router.add_post("/api/desk/jobs", desk_create)
     router.add_get("/api/desk/rewards", desk_rewards)
@@ -215,6 +262,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_get("/api/desk/exams", exam_list)
     router.add_get("/api/desk/exams/{id}", exam_get)
     router.add_get("/api/desk/jobs/{id}", desk_get)
+    router.add_get("/api/desk/jobs/{id}/page", desk_page)
     router.add_post("/api/desk/jobs/{id}/stop", desk_stop)
     router.add_post("/api/desk/jobs/{id}/resume", desk_resume)
     router.add_post("/api/desk/jobs/{id}/note", desk_note)
