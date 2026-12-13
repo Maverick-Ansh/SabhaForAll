@@ -27,18 +27,18 @@ from scipy import ndimage as ndi
 
 # The face rig's landmarks (web/js/ira_avatar.js FACE): iris centres and the lip seam.
 FACE = {
-    "aria": dict(eyes=[[229.2, 184.5], [276.2, 175.4]], seam=[235, 281]),
-    "diya": dict(eyes=[[228.2, 181], [291.2, 181]], seam=[230.5, 288]),
-    "chloe": dict(eyes=[[222.2, 127.6], [279.2, 122.6]], seam=[228, 275]),
-    "sora": dict(eyes=[[230.2, 145.2], [283.2, 139.2]], seam=[235, 282]),
+    "aria": dict(eyes=[[229.2, 184.5], [276.2, 175.4]], brows=[166.4, 155.5], seam=[235, 281]),
+    "diya": dict(eyes=[[228.2, 181], [291.2, 181]], brows=[150, 150], seam=[230.5, 288]),
+    "chloe": dict(eyes=[[222.2, 127.6], [279.2, 122.6]], brows=[103.6, 95.5], seam=[228, 275]),
+    "sora": dict(eyes=[[230.2, 145.2], [283.2, 139.2]], brows=[121.8, 113.5], seam=[235, 282]),
 }
 # How each closed eye is drawn: where the shut line sits in the opening (0 top, 1 bottom), how far it
 # sags, and whether the open eye's liner ends in a wing.
 STYLE = {
-    "aria": dict(line=0.62, sag=0.28, wing=0.6, lashes=5),
-    "diya": dict(line=0.6, sag=0.3, wing=1.0, lashes=6),
-    "chloe": dict(line=0.62, sag=0.3, wing=0.8, lashes=6),
-    "sora": dict(line=0.6, sag=0.28, wing=0.9, lashes=5),
+    "aria": dict(line=0.64, sag=0.26, wing=0.5, lashes=3),
+    "diya": dict(line=0.62, sag=0.28, wing=1.0, lashes=4),
+    "chloe": dict(line=0.64, sag=0.28, wing=0.7, lashes=4),
+    "sora": dict(line=0.62, sag=0.26, wing=0.8, lashes=3),
 }
 DAMAGED = tuple(FACE)
 
@@ -59,22 +59,43 @@ def scale_of(face):
     return 0.5 * (np.hypot(rx - lx, ry - ly) / 56 + hw / 23.5)
 
 
-def eye_mask(idle, old, e, s):
-    """Sclera, iris, lashes and liner of one eye: the non-skin pixels around it, grown from the old patch."""
+def eye_mask(idle, old, e, s, brow):
+    """Sclera, iris, lashes and liner of one eye: the pixels near it that are not skin, never the brow.
+
+    Not skin means dark (iris, pupil, lashes, liner), pale and grey (sclera) or far off the skin's hue
+    (a blue iris). A shadowed eye socket is darker skin of the same hue, so it stays and keeps its shading."""
     h, w = idle.shape[:2]
     yy, xx = np.mgrid[0:h, 0:w]
     dy = yy - e[1]
-    d = np.hypot((xx - e[0]) / (27 * s), dy / np.where(dy < 0, 18 * s, 20 * s))
+    up = min(14 * s, e[1] - brow - 5 * s)  # stop short of the brow, or the fill drags its dark down
+    d = np.hypot((xx - e[0]) / (26 * s), dy / np.where(dy < 0, up, 19 * s))
     lab = to_lab(idle[..., :3])
-    ring = (d > 1.0) & (d < 1.4)
+    ring = (d > 1.0) & (d < 1.4) & (dy > -up)
     dist = np.linalg.norm(lab[ring] - np.median(lab[ring], axis=0), axis=1)
-    skin = np.median(lab[ring][dist < np.percentile(dist, 55)], axis=0)
-    off = np.linalg.norm(lab - skin, axis=2)
-    seed = (np.abs(idle[..., :3] - old[..., :3]).max(axis=2) > 30) & (d < 1.0)
-    cand = (off > 20) & (d < 1.0)
-    mask = ndi.binary_propagation(seed & cand, mask=cand) | seed
+    sl, sa, sb = np.median(lab[ring][dist < np.percentile(dist, 55)], axis=0)
+    l, a, b = lab[..., 0], lab[..., 1] - 128, lab[..., 2] - 128
+    sa, sb = sa - 128, sb - 128
+    c, sc = np.hypot(a, b), np.hypot(sa, sb)
+    hue = (a * sa + b * sb) / np.maximum(c * sc, 1e-3)
+    dark = l < sl - 38
+    pale = (c < 0.5 * sc) & (l > sl - 70)
+    odd = (c > 10) & (hue < 0.3)
+    cand = (dark | pale | odd) & (d < 1.0)
+    seed = (np.abs(idle[..., :3] - old[..., :3]).max(axis=2) > 30) & (d < 0.8) & cand
+    mask = ndi.binary_propagation(seed, mask=cand)
     mask = ndi.binary_fill_holes(ndi.binary_closing(mask, iterations=2))
-    return ndi.binary_dilation(mask, iterations=2) & (d < 1.08), skin
+    return ndi.binary_dilation(mask, iterations=3) & (d < 1.0)
+
+
+def smooth_fill(img, mask):
+    """Biharmonic fill: matches the surrounding skin's colour and its slope, so no edge shows."""
+    from skimage.restoration import inpaint_biharmonic
+
+    out = img.copy()
+    ys, xs = np.nonzero(mask)
+    y0, y1, x0, x1 = ys.min() - 8, ys.max() + 9, xs.min() - 8, xs.max() + 9
+    out[y0:y1, x0:x1, :3] = inpaint_biharmonic(img[y0:y1, x0:x1, :3] / 255.0, mask[y0:y1, x0:x1], channel_axis=-1) * 255.0
+    return out
 
 
 def harmonic_fill(img, mask):
@@ -132,9 +153,11 @@ def close_eye(img, mask, e, s, style, side):
     outer_x = xs[row].min() + 2 if side < 0 else xs[row].max() - 2
     top, bottom = np.percentile(ys, 4) + 2, np.percentile(ys, 97) - 2
     y_line = top + style["line"] * (bottom - top)
-    lash = np.percentile(img[ys, xs, :3], 3, axis=0)  # the liner's colour, its darkest few percent
+    span = outer_x - inner_x
+    inner_x, outer_x = inner_x + 0.1 * span, outer_x - 0.03 * span
+    lash = np.percentile(img[ys, xs, :3], 8, axis=0)  # the liner's colour
 
-    out = harmonic_fill(img, mask)
+    out = smooth_fill(img, mask)
     # Lid shading: a soft shadow along the lash line and a faint highlight on the lid's crown.
     yy, xx = np.mgrid[0:img.shape[0], 0:img.shape[1]].astype(np.float32)
     t = np.clip((xx - inner_x) / (outer_x - inner_x), 0, 1)
@@ -151,22 +174,23 @@ def close_eye(img, mask, e, s, style, side):
     tt = np.linspace(0, 1, n)
     px = inner_x + (outer_x - inner_x) * tt
     py = y_line + sag * (4 * tt * (1 - tt) - 0.5)
-    width = s * (0.7 + 1.7 * np.sin(np.pi * np.clip(tt * 0.92 + 0.04, 0, 1)) ** 0.8)
+    width = s * (0.8 + 1.9 * np.sin(np.pi * np.clip(tt * 0.85 + 0.1, 0, 1)) ** 0.7)
     cover = stroke(img.shape[:2], np.column_stack([px, py]), width)
     # Short lashes on the outer half, angled down and outward.
     dirx = np.sign(outer_x - inner_x)
     for k in range(style["lashes"]):
-        u = 0.45 + 0.5 * k / max(style["lashes"] - 1, 1)
+        u = 0.55 + 0.4 * k / max(style["lashes"] - 1, 1)
         i = int(u * (n - 1))
-        ln = s * (2.6 + 1.6 * u)
-        ang = np.deg2rad(55 - 30 * u)
+        ln = s * (2.0 + 1.4 * u)
+        ang = np.deg2rad(60 - 35 * u)
         bx, by = px[i] + dirx * np.cos(ang) * ln, py[i] + np.sin(ang) * ln
-        cover = np.maximum(cover, 0.85 * stroke(img.shape[:2], [[px[i], py[i]], [bx, by]], [1.1 * s, 0.25 * s]))
+        cover = np.maximum(cover, 0.6 * stroke(img.shape[:2], [[px[i], py[i]], [bx, by]], [1.2 * s, 0.3 * s]))
     if style["wing"] > 0:
-        ln = 5.5 * s * style["wing"]
+        ln = 4.5 * s * style["wing"]
         wx, wy = px[-1] + dirx * ln * 0.85, py[-1] - ln * 0.55
         mx, my = px[-1] + dirx * ln * 0.45, py[-1] - ln * 0.12
         cover = np.maximum(cover, stroke(img.shape[:2], [[px[-1], py[-1]], [mx, my], [wx, wy]], [1.6 * s, 1.1 * s, 0.3 * s]))
+    cover = ndi.gaussian_filter(cover, 0.45)  # the render's own softness, not vector ink
     out[..., :3] = out[..., :3] * (1 - cover[..., None]) + lash * cover[..., None]
     return out
 
@@ -177,8 +201,8 @@ def rebuild(root, avatar):
     face, style = FACE[avatar], STYLE[avatar]
     s = scale_of(face)
     out = idle.copy()
-    for side, e in zip((-1, 1), face["eyes"]):
-        mask, _ = eye_mask(idle, old, e, s)
+    for side, e, brow in zip((-1, 1), face["eyes"], face["brows"]):
+        mask = eye_mask(idle, old, e, s, brow)
         out = close_eye(out, mask, e, s, style, side)
     out[..., 3] = idle[..., 3]
     return idle, old, out
