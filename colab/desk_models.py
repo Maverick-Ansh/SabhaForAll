@@ -1,6 +1,7 @@
 """Loopback-only model endpoint for Desk on a Colab T4 or L4. Run on the same VM as Sabha."""
 import asyncio
 import json
+import os
 import time
 
 import torch
@@ -11,12 +12,22 @@ LARGE = torch.cuda.get_device_properties(0).total_memory >= 21 * 2**30
 REPOS = {"reader": "Qwen/Qwen2.5-1.5B-Instruct", "deep": "Qwen/Qwen2.5-7B-Instruct" if LARGE else "Qwen/Qwen2.5-3B-Instruct"}
 
 
+if os.getenv("DESK_GUIDE_8B") == "1":
+    REPOS["deep"] = "Qwen/Qwen3-8B"
+
+
 def load():
     pool = {}
     for name, repo in REPOS.items():
         tok = AutoTokenizer.from_pretrained(repo)
-        model = AutoModelForCausalLM.from_pretrained(repo, dtype=torch.float16, device_map={"": 0},
-                                                    use_safetensors=True).eval()
+        options = {}
+        if repo == "Qwen/Qwen3-8B":
+            from transformers import BitsAndBytesConfig
+            options["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.float16)
+        model = AutoModelForCausalLM.from_pretrained(
+            repo, dtype=torch.float16, device_map={"": 0}, use_safetensors=True, **options).eval()
         pool[name] = (tok, model)
         print(name, repo, "allocated MiB", torch.cuda.memory_allocated() // 2**20, flush=True)
     return pool
@@ -25,7 +36,7 @@ def load():
 @torch.inference_mode()
 def respond(pool, body):
     tokenizer, model = pool[body["model"]]
-    prompt = tokenizer.apply_chat_template(body["messages"], tokenize=False, add_generation_prompt=True)
+    prompt = tokenizer.apply_chat_template(body["messages"], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
     n = inputs.input_ids.shape[1]
     if n > 8192:
@@ -70,4 +81,4 @@ def create_app(pool):
 
 
 if __name__ == "__main__":
-    web.run_app(create_app(load()), host="127.0.0.1", port=8791)
+    web.run_app(create_app(load()), host="127.0.0.1", port=int(os.getenv("DESK_MODEL_PORT", "8791")))
