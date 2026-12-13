@@ -4,6 +4,21 @@ Open Desk, drop files, then choose **Review files**. Select up to 200 ready file
 
 Enter a few focus terms or leave the goal empty for general highlights. The default review runs on the Sabha hub without a model or an API key. Existing Drive cloud backup settings still apply. PDF extraction requires pypdf. Word documents containing tables may also require the existing Desk table dependencies. Use **Analyze & build** for spreadsheet analysis.
 
+## Following a finding back to its source
+
+Choose **Review guide** on a finished review. Desk starts a background check on new reviews. Opening the guide also indexes older completed reviews. The first pass can take a while because Desk rereads the originals and builds a searchable SQLite index on the hub.
+
+1. Start with **Coverage** and **Sheet check**. Resolve missing or changed files and count differences before relying on a summary.
+2. Select **Repeated row** or **Missing value**, or click an issue count in Sheets. Compare both row numbers and the highlighted cells with the supporting record. Equal values alone cannot establish duplicate payment.
+3. For documents, filter by deadline, action, risk or decision. Read the highlighted passage with the surrounding text. Check the original for exceptions, tables and amendments. Search reaches extracted text beyond the brief.
+4. Search by a sheet address such as Invoices!D101, a filename, invoice ID or phrase. Unqualified addresses also search text. Select **Copy location** for a reference to share.
+5. Use **Ask agent** for a plain-language explanation. The configured model receives the selected evidence and question. It cannot mark a result reviewed. Treat interpretations as suggestions to verify.
+6. Add a note and choose **Follow up** or **Mark reviewed**. Reopen a decision to revisit it. The UI shows ten recent changes per item. **Review log** downloads current decisions and unresolved checks as CSV. The job ZIP includes this log once indexing completes.
+
+A match establishes that text or values were found in this source version. It does not establish that the document itself is correct. Originals are hashed at indexing and checked again on opening an item. Changed or unavailable files block review completion for that item. Review notes are job-local, with no individual reviewer identity or formal electronic signature.
+
+Physical row lookup supports XLSX and XLSM worksheets up to 250,000 rows and 1,024 columns. The guide infers headers, ignores fully blank rows and shows named columns. Cell previews and indexed cell values are limited to 500 characters each. Use the original workbook for full values and formulas. Other table formats retain the imported sheet checks. Search covers extracted text, not scanned images. Indexes and notes live with the job on the hub. Download the log before ending a temporary runtime.
+
 ## Spreadsheets
 
 Review files includes an exact count of extra duplicate rows and SQL nulls in each loaded table. It uses cached values, skips empty columns dropped at ingestion and does not recalculate workbook formulas. Open Sources and filter by Data quality. With openpyxl installed, review.xlsx contains sheet checks, missing values by column and cited evidence. The agent command `data TABLE --audit` returns the same checks as JSON. Use `sql "SELECT ..." --out out/result.xlsx` for custom joins and totals.
@@ -33,7 +48,7 @@ The run took 99.5 seconds including local HTTP upload, ingestion, stop and resum
 
 ## Running the GPU benchmark in Colab
 
-Use an isolated GPU runtime and the astra-desk checkout. The model launcher selects Qwen2.5 Instruct 1.5B for reading, plus 3B for a T4 or 7B on a GPU with at least 21 GiB. It keeps both models on one GPU and processes requests sequentially to limit memory use. The endpoint returns each completion in one event. This launcher is scoped to the benchmark, with no public tunnel or external provider. Colab availability, limits and billing depend on the account.
+Use an isolated GPU runtime and the astra-desk checkout. The model launcher selects Qwen2.5 Instruct 1.5B for reading, plus 3B for a T4 or 7B on a GPU with at least 21 GiB. Set DESK_GUIDE_8B=1 and install bitsandbytes to use a 4-bit Qwen3 8B lead instead. It keeps both models on one GPU and processes requests sequentially to limit memory use. The endpoint returns each completion in one event. This launcher is scoped to the benchmark, with no public tunnel or external provider. Colab availability, limits and billing depend on the account.
 
 Install aiohttp, torch, transformers, accelerate, safetensors, requests, pypdf, fonttools, fastexcel, polars, duckdb, openpyxl and xlsxwriter in the notebook runtime. Run these processes from the checkout in separate background processes.
 

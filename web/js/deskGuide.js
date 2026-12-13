@@ -33,9 +33,16 @@ const labels = { open: 'Open', 'follow-up': 'Follow-up', reviewed: 'Reviewed' };
 const option = (v, title, current) => h('option', { value: v, selected: current === v }, title);
 const count = n => n.toLocaleString();
 
+function targetCell(item, query) {
+  const match = /^(?:(.+)!)?([a-z]{1,3})([1-9][0-9]*)$/i.exec(query);
+  if (!match || !item.record || +match[3] !== item.row) return '';
+  const col = match[2].toUpperCase();
+  return item.record.some(cell => cell[0] === col) ? col : '';
+}
+
 function evidence(item, query) {
   if (item.record) {
-    const target = /(?:^|!)([a-z]{1,3})[1-9][0-9]*$/i.exec(query)?.[1]?.toUpperCase();
+    const target = targetCell(item, query);
     const rows = item.prior ? [item.prior, item.row] : [item.row];
     return h('div.dg-table', { tabindex: 0 }, h('table', null,
       h('thead', null, h('tr', null, h('th', null, 'Row'),
@@ -62,7 +69,7 @@ export function paintGuide(body, detail, preset = {}) {
   const rows = h('div.dg-list');
   const panel = h('div.card.dg-detail');
   const footer = h('div.dg-pager');
-  let page = 0, sequence = 0, selected = 0, debounce, choices, source = preset.source || '';
+  let page = 0, sequence = 0, selected = 0, debounce, choices, choicesTotal = 0, source = preset.source || '';
   const drafts = new Map();
   const query = h('input.input', { type: 'search', placeholder: 'Search text, invoice IDs or cells…',
     'aria-label': 'Search original evidence', value: preset.query || '', oninput: () => {
@@ -105,6 +112,7 @@ export function paintGuide(body, detail, preset = {}) {
       }
       setText(overview, Object.entries(labels).map(([k, title]) => count(data.counts[k] || 0) + ' ' + title.toLowerCase()).join(' · '));
       const items = data.items;
+      choicesTotal = data.total;
       if (!items.length && page) { page = Math.max(0, page - 30); return load(); }
       replace(rows, items.map(r => h('button.dg-item', { dataset: { key: r.id }, onclick: () => show(r.id, true) },
         h('span.dg-line', null, h('b', null, r.kind), h('small', { class: r.state }, labels[r.state])),
@@ -129,7 +137,10 @@ export function paintGuide(body, detail, preset = {}) {
     try {
       const r = await get(base + '/' + id);
       if (id !== selected || ticket !== sequence) return;
-      const tips = CHECKS[r.kind] || fallback;
+      const col = targetCell(r, query.value.trim());
+      const address = col ? r.sheet + '!' + col + r.row : r.location;
+      const isBlank = col && r.record.find(cell => cell[0] === col)?.[2] == null;
+      const tips = CHECKS[isBlank ? 'Missing value' : r.kind] || fallback;
       const note = h('textarea.textarea', { rows: 2, maxlength: 1500, 'aria-label': 'Review note',
         value: drafts.get(id) ?? r.note, placeholder: 'What did you check? Who should follow up?',
         oninput: () => drafts.set(id, note.value) });
@@ -146,7 +157,10 @@ export function paintGuide(body, detail, preset = {}) {
               await post(base + '/' + id + '/decision', { state: key, note: note.value,
                 revision: r.revision, fingerprint: r.fingerprint });
               drafts.delete(id);
-              if (ticket === sequence && selected === id) await load(false, key === 'reviewed' ? +next?.dataset.key || id : id);
+              if (ticket === sequence && selected === id) {
+                if (key === 'reviewed' && !next && !state.value && page + 30 < choicesTotal) page += 30;
+                await load(false, key === 'reviewed' ? +next?.dataset.key || id : id);
+              }
             } catch (e) {
               setText(feedback, e.message);
               for (const b of actions.children) b.disabled = !r.current && b.classList.contains('brand');
@@ -162,7 +176,7 @@ export function paintGuide(body, detail, preset = {}) {
         if (submit.disabled) return;
         submit.disabled = true; setText(reply, 'Reading this item…');
         try {
-          const res = await post(base + '/' + id + '/explain', { question: ask.value });
+          const res = await post(base + '/' + id + '/explain', { question: (col ? "Focus on " + address + ". " : "") + ask.value });
           setText(reply, res.answer);
         } catch (err) { setText(reply, err.message); }
         submit.disabled = false;
@@ -170,21 +184,26 @@ export function paintGuide(body, detail, preset = {}) {
       replace(panel,
         h('div.dg-line', null, h('span.dk-hint', null, r.kind + ' · ' + labels[r.state]),
           h('span.dk-tag', { class: r.current && r.priority > 0 ? 'ok' : 'dk-issue' }, r.current ? r.proof : 'Source changed')),
-        h('h3', null, r.name), h('div.dg-address', null, h('code', null, r.location),
+        h('h3', null, r.name), h('div.dg-address', null, h('code', null, address),
           h('button.btn.sm', { onclick: async e => {
             const b = e.currentTarget;
-            try { await navigator.clipboard.writeText(r.name + ' · ' + r.location); setText(b, 'Copied'); }
+            try { await navigator.clipboard.writeText(r.name + ' · ' + address); setText(b, 'Copied'); }
             catch { setText(b, 'Select the address to copy'); }
           } }, 'Copy location'),
           r.current ? h('a.btn.sm', { href: '/api/drive/file/' + enc(r.name) + '?' + token }, icon('down', 13), 'Original') : null),
         !r.current ? h('p.dk-cloud-err', null, 'This is saved evidence. Check the latest source and run a new review before marking it reviewed.') : null,
         evidence(r, query.value.trim()),
+        col && r.kind === 'Row' ? h('div.dk-hint', null, 'Review decisions for this search result apply to the full row.') : null,
         h('div.dg-checks', null, h('b', null, 'How to verify'), h('p', null, tips[0]),
           h('ol', null, tips.slice(1).map(t => h('li', null, t)))),
         form, h('div.dk-hint', null, 'Sends this item to the configured model. Check its interpretation against the original.'), reply,
         note, actions, feedback,
         r.history.length ? h('details', null, h('summary', null, 'Review history'),
           r.history.map(v => h('p.dk-hint', null, new Date(v.changed * 1000).toLocaleString() + ' · ' + labels[v.state] + ' · ' + v.note))) : null);
+      const current = rows.querySelector('[aria-pressed="true"]');
+      if (current && current.offsetTop + current.offsetHeight > rows.scrollTop + rows.clientHeight) {
+        rows.scrollTop = current.offsetTop + current.offsetHeight - rows.clientHeight;
+      }
       const mark = panel.querySelector('.dg-mark');
       if (mark) mark.closest('.dg-table').scrollLeft = Math.max(0, mark.offsetLeft - 130);
     } catch (e) { if (selected === id) replace(panel, h('p.dk-cloud-err', null, e.message)); }

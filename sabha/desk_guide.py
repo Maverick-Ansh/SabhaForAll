@@ -256,13 +256,15 @@ def listing(db, params):
     cell = re.fullmatch(r"(?:(.+)!)?([a-z]{1,3})([1-9][0-9]*)", q)
     if cell and not kind:
         sheet, column, number = cell.groups()
-        clauses.append("kind IN ('Row','Repeated row') AND location LIKE ? AND instr(payload,?)")
-        args.extend(["%:%" + number, '["' + column.upper() + '",'])
-        clauses.append("json_extract(payload,'$.row')=?")
-        args.append(int(number) if len(number) <= 7 else -1)
+        match = "(kind IN ('Row','Repeated row') AND location LIKE ? AND instr(payload,?) AND json_extract(payload,'$.row')=?)"
+        args.extend(["%:%" + number, '["' + column.upper() + '",', int(number) if len(number) <= 7 else -1])
         if sheet:
-            clauses.append("lower(json_extract(payload,'$.sheet'))=?")
+            clauses.append(match + " AND lower(json_extract(payload,'$.sheet'))=?")
             args.append(sheet)
+        else:
+            # A short invoice ID can also be a cell coordinate. Search both.
+            clauses.append("(" + match + " OR instr(lower(detail),?) OR instr(lower(name),?))")
+            args.extend([q, q])
     elif q:
         clauses.append("(instr(lower(name),?) OR instr(lower(location),?) OR instr(lower(detail),?))")
         args.extend([q]*3)

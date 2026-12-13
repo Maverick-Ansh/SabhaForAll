@@ -49,6 +49,7 @@ def test_original_locations(tmp_path):
     duplicate = item(kind='Repeated row')
     assert duplicate['prior'] == 3 and duplicate['row'] == 5
     assert item(kind='Sheet check')['proof'] == 'Counts matched'
+    assert any(x['location'] == 'Billing!A4:C4' for x in guide.listing(db, {'q': 'B100'})['items'])
     assert item(q='Billing!B6')['record'][1][2] == '=B3+B4'
     assert item(kind='Deadline')['proof'] == 'Text matched'
     assert 'clause 42' in item(kind='Deadline')['context']
