@@ -351,7 +351,7 @@ vec2 lidWipe(vec2 q, vec4 e, float lid) {
   // the eye itself, fading out as it reaches the closed frame's own lash line.
   float below = d.y - yl;
   float edge = 0.38 * exp(-below * below / 1.) + 0.18 * exp(-below * below / 6.) * step(0., below);
-  float lash = smoothstep(0.85, 1., win) * (1. - smoothstep(0.72, 0.95, abs(u))) * on * edge * (1. - smoothstep(0.45, 0.62, lid));
+  float lash = smoothstep(0.85, 1., win) * (1. - smoothstep(0.72, 0.95, abs(u))) * on * edge * (1. - smoothstep(0.32, 0.5, lid));
   return vec2(cover, lash);
 }
 
@@ -544,7 +544,33 @@ function blinkMaskData(px, r) {
     shut = px[5];
   if (!shut) return out;
   const s = r.scale;
+  const lum = (f, x, y) => {
+    const j = (y * N + x) * 4;
+    return 0.3 * px[f][j] + 0.59 * px[f][j + 1] + 0.11 * px[f][j + 2];
+  };
+  const row = (f, y, x0, x1) => {
+    let v = 0;
+    for (let x = x0; x <= x1; x++) v += lum(f, x, y);
+    return v / (x1 - x0 + 1);
+  };
   for (const e of [r.eyeL, r.eyeR]) {
+    // The lowest row any frame paints brow in (a frown lowers it, surprise raises it), scanning down
+    // from above the resting brow: the window ends just under it, so no frame's brow is ever bitten or
+    // ghosted by the resting brow the closed frame carries.
+    const skin = row(5, Math.round(e[1]), Math.round(e[0] - 6 * s), Math.round(e[0] + 6 * s));
+    const bx0 = Math.max(0, Math.round(e[2] - 8 * s)),
+      bx1 = Math.min(N - 1, Math.round(e[2] + 8 * s));
+    let floor = e[3];
+    for (let f = 0; f < 6; f++) {
+      let seen = false;
+      for (let y = Math.max(0, Math.round(e[3] - 9 * s)); y < e[1] - 4 * s; y++) {
+        const dark = row(f, y, bx0, bx1) < 0.62 * skin;
+        if (dark) {
+          seen = true;
+          floor = Math.max(floor, y);
+        } else if (seen) break;
+      }
+    }
     const rx = 32 * s,
       ry = 24 * s;
     const x0 = Math.max(0, Math.floor(e[0] - rx)),
@@ -572,9 +598,8 @@ function blinkMaskData(px, r) {
     for (let y = 0; y < H; y++)
       for (let x = 0; x < W; x++) {
         const k = (y + y0) * N + x + x0;
-        // Never up to the brow: the closed frame holds the resting brow, and a raised one would ghost.
         const v = Math.round(255 * Math.min(1, soft[y * W + x] * 1.5) * smooth(1, 0.85, Math.hypot((x + x0 - e[0]) / rx, (y + y0 - e[1]) / ry))
-          * smooth(e[3] + 3 * s, e[3] + 7 * s, y + y0));
+          * smooth(floor + 1.5 * s, floor + 4.5 * s, y + y0));
         out[k] = Math.max(out[k], v);
       }
   }
