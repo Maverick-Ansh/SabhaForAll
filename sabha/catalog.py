@@ -313,6 +313,13 @@ def plan_for(m: dict, gpus: list[dict], share: float = 1.0, ctx_want: int = 3276
     return best[1]
 
 
+def engine_for(gpus: list[dict]) -> str:
+    """vllm on GPUs of compute 7.5+, ollama on older GPUs (Kaggle P100), no GPU, or SABHA_ENGINE=ollama."""
+    if not gpus or min(gpu_sm(g["name"]) for g in gpus) < 75 or os.environ.get("SABHA_ENGINE", "").strip().lower() == "ollama":
+        return "ollama"
+    return "vllm"
+
+
 def presets(gpus: list[dict], host: dict | None = None) -> list[dict]:
     """Ready layouts for this hardware, best first. Each is a list of servers (role, model, plan).
 
@@ -320,11 +327,9 @@ def presets(gpus: list[dict], host: dict | None = None) -> list[dict]:
     6000 go to vLLM; Kaggle 2x T4 to vLLM (one model per GPU); Kaggle P100 to Ollama on the GPU; Colab and
     Kaggle TPU or CPU runtimes to Ollama on the CPU, sized by RAM and cores."""
     host = host or host_info(gpus)
-    if not gpus:
-        return [p for p in _ollama_presets([], host) if _worst(p) != "no"]
-    sm = min(gpu_sm(g["name"]) for g in gpus)
-    if sm < 75 or os.environ.get("SABHA_ENGINE", "").strip().lower() == "ollama":
+    if engine_for(gpus) == "ollama":
         return [p for p in _ollama_presets(gpus, host) if _worst(p) != "no"]
+    sm = min(gpu_sm(g["name"]) for g in gpus)
     mem = min(g["mem_mb"] for g in gpus) / 1024
     n = len(gpus)
     out = []
