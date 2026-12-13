@@ -97,7 +97,7 @@ async def test_multi_colab_and_ira_e2e() -> None:
         })
         hub.models.create({
             "name": "Qwen3.5 9B (4-bit) (deep)", "kind": "chat",
-            "base_url": "http://127.0.0.1:8001/v1", "served_name": "deep",
+            "base_url": "http://127.0.0.1:18999/v1", "served_name": "deep",
         })
         r_hub, port_hub = await start_site(create_app(hub))
         hub.cfg.port = port_hub

@@ -137,9 +137,11 @@ ERRAND_SYSTEM = (
 SPINUP_SYSTEM = (
     "You are Ira, the autonomous Sabha Architect & Executive Agent. "
     "Design a sharp, practical multi-agent configuration (2 to 4 distinct specialist agents) tailored to the owner's goal "
-    "and their currently pooled GPU fleet. Assign agents across 'deep' and 'reader' roles so pooled GPUs work in parallel. "
+    "and their currently pooled GPU fleet. Assign agents across 'deep' and 'reader' model_role so pooled GPUs work in parallel. "
     "Return STRICT JSON ONLY with keys: summary, recommended_preset_id, agents (list of {name, role, persona, hue, avatar, "
     "model_role, category, tagline}), and workflow ({name, blurb, edges: [{from_idx, to_idx, comm, note, max_rounds}]}). "
+    "IMPORTANT: 'role' must be a human specialist title (e.g. 'RTL Verification Engineer', NOT 'deep' or 'reader'); "
+    "'model_role' must be 'deep' or 'reader'. "
     "Allowed hues: lilac, sky, mint, sun, coral, rose. Allowed avatars: crown, owl, wizard, compass, shield, tiara, spark, flame. "
     "Allowed comm: full, prompt_plus, summary, critique, json, feedback."
 )
@@ -1160,7 +1162,10 @@ class IraManager:
         favorites_saved: list[dict] = []
         for idx, spec in enumerate(agent_specs):
             name = short(str(spec.get("name") or f"Agent {idx + 1}").strip(), 40)
-            role = short(str(spec.get("role") or "Specialist").strip(), 60)
+            raw_role = str(spec.get("role") or "").strip()
+            if not raw_role or raw_role.lower() in ("deep", "reader", "m3", "m4", "s1", "auto"):
+                raw_role = str(spec.get("tagline") or spec.get("category") or "Specialist").strip()
+            role = short(raw_role, 60)
             persona = str(spec.get("persona") or f"You are {name} ({role}).").strip()[:3000]
             hue = str(spec.get("hue") or _AGENT_HUES[idx % len(_AGENT_HUES)]).strip().lower()
             if hue not in _AGENT_HUES:
