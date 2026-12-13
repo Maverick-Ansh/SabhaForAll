@@ -135,6 +135,7 @@ footer .row{flex-wrap:wrap}
 }
 @media(prefers-reduced-motion:reduce){:root{scroll-behavior:auto}*{transition:none!important}}
 </style>
+<link rel="stylesheet" href="launch.css">
 </head>
 <body id="top">
 <header><div class="wrap">
@@ -148,7 +149,7 @@ footer .row{flex-wrap:wrap}
 <div class="eyebrow">Sabha · Open release</div>
 <h1>No GPU?<br><em>Same here.</em></h1>
 <p class="intro">Your agents sit in session. You hold the floor. Run an eight-studio AI council on free Kaggle or Colab GPUs from one private link.</p>
-<div class="row actions"><a class="btn solid" href="#launch">Launch in 1 cell <span>↓</span></a><a class="btn" href="https://github.com/Maverick-Ansh/SabhaForAll">Read on GitHub <span>↗</span></a></div>
+<div class="row actions"><a class="btn solid" href="#launch">Launch in 2 cells <span>↓</span></a><a class="btn" href="https://github.com/Maverick-Ansh/SabhaForAll">Read on GitHub <span>↗</span></a></div>
 </div>
 <figure aria-label="Council sphere">
 <div id="sphere"><canvas aria-hidden="true"></canvas><div id="sphereControls"></div></div>
@@ -176,18 +177,18 @@ footer .row{flex-wrap:wrap}
 </div></section>
 <section id="launch" class="wrap">
 <div class="eyebrow">03 / Launch</div>
-<h2>One cell. One link. <em>Free GPUs.</em></h2>
+<h2>Two cells. One link. <em>Free GPUs.</em></h2>
 <div class="rail" id="platform" role="group" aria-label="Hardware"></div>
 <div class="launch">
-<div><ol id="steps"></ol>
+<div><a id="open" target="_blank" rel="noopener"></a><ol id="steps"></ol>
 <div id="extras"><small>Optional setup · Cell 1</small>
 <label><input type="checkbox" value="HF_TOKEN">Cloud sync · HF_TOKEN</label>
 <label><input type="checkbox" value="TAVILY_API_KEY">Tavily search</label>
 <label><input type="checkbox" value="NTFY_TOPIC">ntfy alerts</label>
 </div></div>
-<div class="panel"><div class="bar"><div class="row" id="cells"></div><button id="copy" aria-live="polite">Copy cell</button></div><pre><code id="source"></code></pre></div>
+<div class="panel"><div class="bar"><div class="row" id="cells"></div><div class="copies"><button id="copy" aria-live="polite">Copy Cell 1</button><button id="other">Copy Cell 2</button></div></div><pre><code id="source"></code></pre></div>
 </div>
-<div class="row links"><a href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a><a href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a></div>
+<div class="row links"><a id="kaggle" href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a><a id="colab" href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a></div>
 </section>
 <section id="hardware"><div class="wrap">
 <div class="eyebrow">04 / Hardware</div>
@@ -204,7 +205,8 @@ footer .row{flex-wrap:wrap}
 <p>Free GPU availability varies. Kaggle sessions end after 12 hours. Add a write-enabled <code>HF_TOKEN</code> for cloud backup or download your work before the runtime ends. Keep the launch link private. Anyone with it can control the box.</p>
 </div></section>
 </main>
-<footer><div class="wrap"><a class="logo" href="#top"><img src="icon.svg" alt="">Sabha</a><div class="row"><a href="https://github.com/Maverick-Ansh/SabhaForAll">View source ↗</a><a href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a><a href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a></div></div></footer>
+<footer><div class="wrap"><a class="logo" href="#top"><img src="icon.svg" alt="">Sabha</a><div class="row"><a href="https://github.com/Maverick-Ansh/SabhaForAll">View source ↗</a><a href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a><a id="colab" href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a></div></div></footer>
+<script src="notebook.js"></script>
 <script>
 const $ = selector => document.querySelector(selector);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
@@ -413,31 +415,24 @@ if(!reduced.matches){
 }
 
 const instructions=[
-  ['Select a T4 in Colab’s runtime settings.','Run Cell 1 in a fresh notebook.','Open the private link while the model loads.'],
-  ['Verify your Kaggle account. Enable Internet and GPU T4 ×2.','Run Cell 1 in a fresh notebook.','Keep the private link safe while both models load.'],
-  ['On the hub, open Nirmana → Other boxes → Start a new box.','Run Cell 1 on another Colab or Kaggle GPU runtime with Internet enabled.','Enter only the scoped join link when prompted. Check Nirmana for the worker.'],
-  ['Use a Linux machine with Git, Python 3 and Internet access.','Run Cell 1 in a fresh Python session. Sabha starts Ollama.','Open the printed link privately. Keep the machine running.']
+  'In Colab, choose Runtime → Change runtime type → T4 GPU.',
+  'In Kaggle, enable Internet and choose GPU T4 ×2 in Session options.',
+  'Start your hub first. In Nirmana, copy a scoped join link. Use it in Cell 1 on a second Colab T4.',
+  'Open a local Jupyter notebook on Linux with Git, Python 3 and Internet access.'
 ];
 let platform=0,cell=0,reset;
 const platforms=buttons($('#platform'),['Colab 1× T4','Kaggle 2× T4','Multi-box worker','Local Ollama'],i=>{
   platform=i;cell=0;render();
 });
 const cells=buttons($('#cells'),['Cell 1 · Boot','Cell 2 · Status'],i=>{cell=i;render()});
-const statusCell=`import time
-import sabha.box as box
-
-# Run after Cell 1 in the same Python runtime.
-until = box.session_start() + box.SESSION_S
-try:
-    while time.time() < until:
-        print(box.status_line(), flush=True)
-        time.sleep(box.BEAT_S)
-except KeyboardInterrupt:
-    print("Status checks stopped.")`;
+const statusCell=notebookStatus;
 function render(){
   activate(platforms,platform);
   activate(cells,cell);
-  $('#steps').innerHTML=instructions[platform].map(s=>'<li>'+s+'</li>').join('');
+  const open=$('#open');
+  open.textContent=['Open Colab notebook ↗','Open Kaggle notebook ↗','Open Colab worker notebook ↗','Local setup guide ↗'][platform];
+  open.href=[$('#colab').href,$('#kaggle').href,$('#colab').href.replace('_colab.ipynb','_colab_worker.ipynb'),'https://github.com/Maverick-Ansh/SabhaForAll#readme'][platform];
+  $('#steps').innerHTML=[instructions[platform],platform===3?'Paste the two snippets into separate Python cells.':'Use the included cells or replace both with the copies here for custom settings.',platform===2?'Run Cell 1 to join. Then run Cell 2 in the same notebook and check Nirmana.':'Run Cell 1 to start Sabha. When it finishes, run Cell 2 in the same notebook for live status. Keep your link private.'].map(s=>'<li>'+s+'</li>').join('');
   $('#extras').hidden=platform===2||cell===1;
   const lines=['import os, urllib.request','from getpass import getpass','','os.environ["SABHA_KEEPALIVE"] = "0"'];
   if(platform===2){
@@ -451,9 +446,14 @@ function render(){
   if(!lines.some(line=>line.includes('getpass(')))lines.splice(1,1);
   lines.push('','url = "https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py"','exec(urllib.request.urlopen(url).read())');
   $('#source').textContent=cell?statusCell:lines.join('\n');
-  $('#copy').textContent='Copy cell';
+  clearTimeout(reset);
+  $('#source').parentNode.scrollTop=0;
+  $('#copy').classList.toggle('second',!!cell);
+  $('#other').textContent=cell?'Copy Cell 1':'Copy Cell 2';
+  $('#copy').textContent=cell?'Copy Cell 2':'Copy Cell 1';
 }
 $('#extras').onchange=render;
+$('#other').onclick=()=>{cell=1-cell;render();$('#copy').click()};
 $('#copy').onclick=async()=>{
   const source=$('#source');
   try{
@@ -467,9 +467,10 @@ $('#copy').onclick=async()=>{
     $('#copy').textContent='Selected · copy manually';
   }
   clearTimeout(reset);
-  reset=setTimeout(()=>$('#copy').textContent='Copy cell',2500);
+  reset=setTimeout(()=>$('#copy').textContent=cell?'Copy Cell 2':'Copy Cell 1',2500);
 };
 render();
 </script>
+<script src="welcome.js"></script>
 </body>
 </html>

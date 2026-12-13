@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sabha — Your AI council, on free GPUs.</title>
+<meta name="description" content="Run open models on Colab or Kaggle. One private link for research, code, paper study, file review and a voice companion.">
+<meta property="og:title" content="Sabha — Your AI council, on free GPUs.">
+<meta property="og:description" content="Two cells. One link. Eight studios.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://maverick-ansh.github.io/SabhaForAll/noir.html">
+<meta property="og:image" content="https://maverick-ansh.github.io/SabhaForAll/assets/ira/ira/idle.webp">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&amp;family=Geist+Mono:wght@400;500&amp;display=swap">
+<script>
+try { if (localStorage.getItem('sabha.site.theme') === 'light') document.documentElement.dataset.theme = 'light' } catch {}
+</script>
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#000; --ink:#fff; --muted:#aba9b4; --line:#ffffff24; --soft:#ffffff0e;
+  --panel:#0c0c0f; --accent:#bcafff; --gradient:linear-gradient(95deg,#E58AD0,#8B7CF6 55%,#3FA9F5);
+  --mono:"Geist Mono",Consolas,monospace;
+}
+[data-theme=light] {
+  color-scheme:light;
+  --bg:#fcfbff; --ink:#15141a; --muted:#585563; --line:#20143426; --soft:#31185a0a;
+  --panel:#fff; --accent:#5940b3; --gradient:linear-gradient(95deg,#aa377e,#6345c2 55%,#126ba9);
+}
+* { box-sizing:border-box; min-width:0 }
+[hidden] { display:none!important }
+html { scroll-behavior:smooth }
+body { margin:auto; background:var(--bg); color:var(--ink); font:16px/1.55 Geist,system-ui,sans-serif; letter-spacing:-.015em }
+main,header,footer { width:min(1160px,89%); margin:auto }
+a,button { text-decoration:none; font:inherit; color:inherit; cursor:pointer; transition:background .2s,color .2s,transform .2s }
+button { border:0; padding:10px 14px; border-radius:50px; background:none }
+a:hover,button:hover { color:var(--accent) }
+:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+header,nav,footer,.row,.brand,.bar,.tabs { display:flex; align-items:center; gap:22px; flex-wrap:wrap }
+header,footer,.bar { justify-content:space-between }
+header,footer { font-size:14px; color:var(--muted); padding:24px 0 }
+.brand { gap:9px; color:var(--ink); font-size:22px; font-weight:600; letter-spacing:-.05em }
+#theme { display:grid; place-items:center; padding:11px; border:1px solid var(--line) }
+#theme:hover,button[aria-pressed=true] { color:var(--ink); background:var(--soft) }
+.pill { display:inline-flex; align-items:center; justify-content:center; gap:20px; border-radius:40px; background:var(--ink); color:var(--bg); font-weight:600; padding:14px 24px }
+.pill:hover { color:var(--bg); transform:translateY(-2px); box-shadow:0 6px 32px #8b7cf635 }
+section { padding:clamp(60px,8vw,112px) 0; border-top:1px solid var(--line) }
+h1,h2,h3 { margin:0; font-weight:600; letter-spacing:-.05em; line-height:1.06; text-wrap:balance }
+h1 { font-size:clamp(42px,6.22vw,82px); line-height:1.01 }
+h2 { font-size:clamp(36px,4.5vw,60px); margin-bottom:36px }
+h3 { font-size:clamp(30px,3.1vw,42px) }
+p { color:var(--muted); margin:18px 0; text-wrap:pretty }
+small,code,pre,.label { font:400 12px/1.65 var(--mono); letter-spacing:0 }
+.label { color:var(--accent); text-transform:uppercase; letter-spacing:.12em; margin-bottom:20px }
+em { font-style:normal; background:var(--gradient); background-clip:text; color:transparent }
+#hero { position:relative; border:0; display:grid; grid-template-columns:52% 48%; align-items:center; min-height:min(78svh,810px); padding:52px 0 86px }
+.intro { position:relative; z-index:1; animation:enter .85s ease-out }
+.intro p { font-size:clamp(17px,1.5vw,20px); max-width:440px; margin:26px 0 34px; letter-spacing:-.025em }
+.intro .row { font-size:15px; gap:26px }
+figure { margin:0; position:relative; text-align:center }
+figure:before { content:""; position:absolute; inset:-8% -8% 0; z-index:-1;
+  background:radial-gradient(ellipse at 55% 40%,#E58AD029,transparent 41%),
+    radial-gradient(ellipse at 42% 49%,#8B7CF63d,transparent 55%),radial-gradient(ellipse at 62% 57%,#3FA9F520,transparent 42%);
+  animation:drift 12s ease-in-out infinite alternate }
+#sky { width:100%; display:block; overflow:visible }
+.petal { transform-origin:16px 23px; animation:bloom 1.3s cubic-bezier(.2,.8,.2,1) backwards; animation-delay:var(--delay) }
+.water { stroke-dasharray:16; animation:water 1.2s .85s backwards }
+#rings { transform-origin:300px 230px; transform:rotate(-16deg) }
+.spin { transform-origin:center; transform-box:fill-box; animation:rotate 40s linear infinite }
+.satellite { filter:drop-shadow(0 0 6px currentColor) }
+.tabs { gap:4px; font-size:14px; color:var(--muted) }
+figure .tabs { justify-content:center; font:12px var(--mono) }
+figure button[aria-pressed=true],#studios button[aria-pressed=true] { box-shadow:inset 0 0 0 1px var(--line) }
+figure.paused::before,figure.paused .spin { animation-play-state:paused }
+#motion { padding:10px; display:inline-grid; vertical-align:middle; place-items:center }
+#motion svg { pointer-events:none }
+figcaption { color:var(--muted); font-size:13px; margin-top:12px }
+@keyframes rotate { to { transform:rotate(360deg) } }
+@keyframes drift { to { transform:translate(-3%,3%) scale(1.05) } }
+@keyframes bloom { from { opacity:0; transform:scale(.2) rotate(var(--r)) } }
+@keyframes water { from { stroke-dashoffset:16 } }
+@keyframes enter { from { opacity:0; transform:translateY(10px) } }
+#modes { justify-content:space-between; margin:0 -10px }
+#modes button { display:flex; gap:8px; align-items:center }
+.split { display:grid; grid-template-columns:2fr 3fr; gap:7%; align-items:center }
+#showcase { margin-top:30px; min-height:390px }
+#showcase p { font-size:18px }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:20px; overflow:hidden }
+.bar { border-bottom:1px solid var(--line); padding:14px 20px; font-size:14px; gap:8px }
+.bar small,small { color:var(--muted) }
+#sample { padding:clamp(20px,3vw,36px); min-height:290px; display:grid; align-content:center; gap:16px; overflow-wrap:anywhere;
+  background:radial-gradient(ellipse at top left,#8b7cf610,transparent 70%) }
+#sample p { margin:0; font-size:15px }
+#sample code,#sample b,ol a,#secrets { color:var(--accent) }
+#sample .tabs { font-size:13px }
+#sample button { padding:9px 11px }
+.event { display:grid; grid-template-columns:52px 1fr; gap:12px; align-items:baseline; border-left:1px solid var(--line); padding:8px 16px; position:relative }
+.event:before { content:""; position:absolute; top:17px; left:-4px; width:7px; height:7px; border-radius:50%; background:var(--accent) }
+.bubble,.snippet { background:var(--soft); padding:15px 18px; border-radius:16px }
+.bubble { justify-self:end; max-width:86% }
+#portrait { width:162px; height:162px; object-fit:contain; margin:auto; border-radius:50%; background:radial-gradient(#8b7cf637,transparent 72%) }
+#cast { justify-content:center }
+#cast img { display:block; margin:0 auto 4px; width:34px; border-radius:50% }
+#launch .split { align-items:start; margin-top:30px; gap:5% }
+#platforms { gap:10px }
+#platforms button { border:1px solid var(--line) }
+#platforms [aria-pressed=true] { border-color:var(--accent) }
+select,input:not([type=checkbox]) { font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:10px; width:100%; padding:11px; margin-top:6px }
+label,summary { font-size:14px; cursor:pointer }
+details { border-bottom:1px solid var(--line); padding:18px 0 }
+#options { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:16px }
+input { accent-color:#8b7cf6; vertical-align:middle }
+#worker { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:16px 0 }
+#worker label:first-child { grid-column:1/-1 }
+#guide,#options+p,#hint,ol { font-size:14px; overflow-wrap:anywhere }
+#open { display:inline-block; font-weight:500; margin:6px 0 20px }
+#copy { padding:9px 18px; font-size:14px }
+#copy:disabled { opacity:.5; cursor:default }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; padding:24px; max-height:355px; min-height:215px; overflow:auto; font-size:13px; line-height:1.8 }
+#hint { margin:14px 0 0 }
+#hardware a { display:grid; grid-template-columns:1fr 1.2fr 1.4fr auto; padding:21px 0; gap:12px; border-bottom:1px solid var(--line); align-items:baseline }
+#hardware span { color:var(--muted); font-size:15px }
+#hardware a:after { content:"↗" }
+#durability { align-items:start }
+ol { margin:0; padding-left:20px; color:var(--muted); font-size:16px }
+li { padding:0 0 18px 10px }
+li::marker,li code { color:var(--ink); font:14px var(--mono) }
+footer { border-top:1px solid var(--line); padding:32px 0 }
+@media (max-width:960px) {
+  #modes { display:grid; grid-template-columns:repeat(4,1fr); margin:0 }
+  #modes button { justify-content:center }
+  .split,#launch .split { grid-template-columns:1fr; gap:22px }
+  #showcase { min-height:0 }
+  #showcase p { margin-bottom:0; max-width:580px }
+  .intro .row { gap:16px }
+}
+@media (max-width:760px) {
+  main,header,footer { width:90% }
+  header { padding:16px 0; gap:8px }
+  header nav { display:none }
+  #hero { grid-template-columns:1fr; text-align:center; padding:54px 0 50px; gap:10px }
+  h1 { font-size:clamp(36px,11vw,68px) }
+  .intro p { margin:20px auto 25px; max-width:385px }
+  .intro .row { justify-content:center; font-size:14px }
+  .pill { padding:13px 18px; gap:10px }
+  figure { width:min(100%,420px); margin:auto }
+  figure:before { inset:0 -3% }
+  #modes button { flex-direction:column; font-size:12px; gap:5px; border-radius:12px; padding:10px 2px }
+  #hardware a { grid-template-columns:1fr auto; gap:5px }
+  #hardware span { grid-column:1 }
+  #hardware a:after { grid-column:2; grid-row:1 }
+  #platforms { gap:6px }
+  #platforms button,.bar button,#copy { font-size:13px; padding:10px }
+  .bar { padding:10px }
+  #sample { padding:16px }
+  #sample #cast button { padding:7px 4px; font-size:12px }
+  pre { padding:16px; font-size:12px }
+  select,input:not([type=checkbox]) { font-size:16px }
+}
+@media (prefers-reduced-motion:reduce) {
+  html { scroll-behavior:auto }
+  #motion { display:none }
+  *,*::before { animation:none!important; transition:none!important }
+}
+</style>
+<link rel="stylesheet" href="launch.css">
+</head>
+<body>
+<header>
+  <a href="#hero" class="brand"><img src="icon.svg" width="32" height="32" alt="">Sabha</a>
+  <nav aria-label="Primary"><a href="#studios">Studios</a><a href="#launch">Launch</a><a href="#hardware">Hardware</a><a href="#durability">Persistence</a></nav>
+  <div class="row"><a href="https://github.com/Maverick-Ansh/SabhaForAll">GitHub ↗</a>
+    <button id="theme" aria-label="Light mode"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></svg></button>
+  </div>
+</header>
+<main>
+  <section id="hero">
+    <div class="intro">
+      <h1>Your AI council,<br>on <em>free GPUs.</em></h1>
+      <p>Run open models on Colab or Kaggle. Give your agents a paper, a repo or a question, then watch them work from one private link.</p>
+      <div class="row"><a href="#launch" class="pill">Launch in 2 cells <span aria-hidden="true">→</span></a><a href="#studios">Explore studios ↓</a></div>
+    </div>
+    <figure aria-label="Council Orbit preview">
+      <svg id="sky" viewBox="0 0 600 460" aria-hidden="true">
+        <defs>
+          <linearGradient id="arc" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="#E58AD0"/><stop offset=".52" stop-color="#8B7CF6"/><stop offset="1" stop-color="#3FA9F5"/>
+          </linearGradient>
+        </defs>
+        <g id="dust"></g>
+        <g id="rings"></g>
+        <svg x="236" y="166" width="128" height="128" viewBox="0 0 32 32"><defs><linearGradient id="lg" x1=".15" y1="0" x2=".85" y2="1"><stop offset="0" stop-color="#E58AD0"/><stop offset="1" stop-color="#8B7CF6"/></linearGradient></defs>
+          <path class="petal" d="M2.6 15.4C8 14.6 13 17.6 16 23C10 24.6 5 21.6 2.6 15.4Z" fill="url(#lg)" fill-opacity="0.5" style="--r:-40deg;--delay:0s"/>
+          <path class="petal" d="M29.4 15.4C24 14.6 19 17.6 16 23C22 24.6 27 21.6 29.4 15.4Z" fill="url(#lg)" fill-opacity="0.5" style="--r:40deg;--delay:0.12s"/>
+          <path class="petal" d="M8.2 8.6C12.6 10.4 15.4 15.2 16 23C10.2 21 7.4 15.4 8.2 8.6Z" fill="url(#lg)" fill-opacity="0.72" style="--r:-20deg;--delay:0.24s"/>
+          <path class="petal" d="M23.8 8.6C19.4 10.4 16.6 15.2 16 23C21.8 21 24.6 15.4 23.8 8.6Z" fill="url(#lg)" fill-opacity="0.72" style="--r:20deg;--delay:0.36s"/>
+          <path class="petal" d="M16 4C20 9 21.5 15 16 23C10.5 15 12 9 16 4Z" fill="url(#lg)" fill-opacity="1" style="--r:0deg;--delay:0.48s"/>
+          <path class="water" d="M9.5 26.6Q16 28.8 22.5 26.6" fill="none" stroke="url(#lg)" stroke-width="1.3" stroke-linecap="round" stroke-opacity=".55"/>
+        </svg>
+      </svg>
+      <div class="tabs" id="scale" role="group" aria-label="Preview GPU layout">
+        <button>1× T4</button><button>2× T4</button><button>3× T4</button><button>4× T4</button>
+      </div>
+      <figcaption aria-live="polite"><span id="layout"></span><button id="motion" aria-label="Pause orbit"><svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg></button></figcaption>
+    </figure>
+  </section>
+  <section id="studios">
+    <div class="label">The workspace</div>
+    <h2>Eight studios. One link.</h2>
+    <div id="modes" class="tabs" role="group" aria-label="Studio previews"></div>
+    <div id="showcase" class="split">
+      <div aria-live="polite"><h3 id="title"></h3><p id="description"></p></div>
+      <div class="panel">
+        <div class="bar"><strong id="studio"></strong><small>Studio preview</small></div>
+        <div id="sample"></div>
+      </div>
+    </div>
+  </section>
+  <section id="launch">
+    <div class="label">Launchpad</div>
+    <h2>Two cells. One link. <em>Free GPUs.</em></h2>
+    <div class="tabs" id="platforms" role="group" aria-label="Runtime"></div>
+    <div class="split">
+      <div>
+        <label>First-boot configuration<select id="preset"></select></label>
+        <div id="worker" hidden>
+          <label>Scoped join link (optional)<input type="url" autocomplete="off" spellcheck="false" id="join" placeholder="https://…/#join=sjw_…" aria-describedby="hint"></label>
+          <label>Worker role<select id="role"><option>reader</option><option>deep</option><option>m3</option><option>m4</option></select></label>
+          <label>Node name<input id="node" value="Colab-T4-2" maxlength="60"></label>
+        </div>
+        <details id="extras">
+          <summary>Optional services</summary>
+          <div id="options">
+            <label><input type="checkbox" value="HF_TOKEN"> Cloud save</label>
+            <label><input type="checkbox" id="voice"> Ira voice input</label>
+            <label><input type="checkbox" value="TAVILY_API_KEY"> Tavily search</label>
+            <label><input type="checkbox" value="NTFY_TOPIC"> ntfy alerts</label>
+          </div>
+          <p>Voice installs faster-whisper. Save selected keys in notebook Secrets before running. <a id="secrets" href="#durability">Setup guide ↓</a></p>
+        </details>
+        <p id="guide"></p>
+        <a id="open" target="_blank" rel="noopener"></a>
+      </div>
+      <div>
+        <div class="panel">
+          <div class="bar">
+            <div class="tabs" id="cells" role="group" aria-label="Notebook cell"><button id="first">Cell 1 · Boot</button><button id="second">Cell 2 · Status</button></div>
+            <div class="copies"><button class="pill" id="copy" aria-live="polite">Copy Cell 1</button><button id="other">Copy Cell 2</button></div>
+          </div>
+          <pre tabindex="0" aria-label="Launch code" id="code"></pre>
+        </div>
+        <p id="hint" aria-live="polite"></p>
+      </div>
+    </div>
+  </section>
+  <section id="hardware">
+    <div class="label">Hardware</div>
+    <h2>No GPU? <em>Same here.</em></h2>
+    <p>Choose a runtime to load both launch cells. Free GPU availability and session limits vary.</p>
+    <a href="#launch" data-platform="colab">Colab · T4<span>Qwen3.5 9B · 4-bit</span><span>One model, 32k context</span></a>
+    <a href="#launch" data-platform="kaggle">Kaggle · 2× T4<span>Dual Qwen3.5 9B · 4-bit</span><span>One per GPU, or split 27B over both</span></a>
+    <a href="#launch" data-platform="colab">Colab · L4<span>Qwen3.5 9B · 4-bit</span><span>Room for a 2B reader</span></a>
+    <a href="#launch" data-platform="colab">A100 · 40 GB<span>Qwen3.5 27B · 4-bit</span><span>Optional 9B reader</span></a>
+    <a href="#launch" data-platform="colab">A100 · 80 GB / H100<span>Qwen3.5 27B</span><span>Full precision</span></a>
+    <a href="#launch" data-platform="fleet">Multi-Colab fleet<span>2, 3, 4+ T4s</span><span>Parallel servers with separate memory</span></a>
+    <a href="#launch" data-platform="ollama">P100 · TPU VM · CPU<span>Ollama · 4-bit</span><span>P100 GPU or RAM-sized CPU model</span></a>
+  </section>
+  <section id="durability" class="split">
+    <div><div class="label">Persistence</div><h2>Keep the work.<br>Swap the box.</h2>
+      <p>No API tokens required to start. When a 12-hour session ends, local files can disappear. Cloud save lets a fresh box restore Ira’s memories, tasks and research notes.</p>
+    </div>
+    <ol>
+      <li>Create a <a href="https://huggingface.co/settings/tokens/new?tokenType=write" target="_blank" rel="noopener">Hugging Face Write token ↗</a>. Save it as <code>HF_TOKEN</code> in Colab’s Secrets sidebar or Kaggle’s Add-ons → Secrets. Enable access for the notebook.</li>
+      <li>Select Cloud save under Optional services and run Cell 1. Sabha creates a private <code>sabha-drive</code> dataset. Use the same token on the next box to recover synced work.</li>
+      <li>For web search or alerts, add <code>TAVILY_API_KEY</code> or <code>NTFY_TOPIC</code> the same way. Subscribe to your chosen topic in ntfy.</li>
+    </ol>
+  </section>
+</main>
+<footer>
+  <a class="brand" href="#hero"><img src="icon.svg" width="26" height="26" alt="">Sabha</a>
+  <nav aria-label="Resources">
+    <a href="https://github.com/Maverick-Ansh">Maverick-Ansh ↗</a>
+    <a id="colab" href="https://colab.research.google.com/github/Maverick-Ansh/SabhaForAll/blob/main/colab/sabha_colab.ipynb">Open in Colab ↗</a>
+    <a id="kaggle" href="https://kaggle.com/kernels/welcome?src=https://github.com/Maverick-Ansh/SabhaForAll/blob/main/kaggle/sabha_kaggle.ipynb">Open in Kaggle ↗</a>
+    <a href="https://github.com/Maverick-Ansh/SabhaForAll/blob/main/docs/PROTOCOL.md">Protocol</a>
+    <a href="https://github.com/Maverick-Ansh/SabhaForAll/blob/main/docs/DESK_REVIEW.md">Desk review</a>
+  </nav>
+</footer>
+<script src="notebook.js"></script>
+<script>
+const $ = id => document.getElementById(id)
+const root = document.documentElement
+function syncTheme() {
+  $('theme').setAttribute('aria-pressed', root.dataset.theme === 'light')
+}
+syncTheme()
+$('theme').onclick = () => {
+  root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light'
+  syncTheme()
+  try { localStorage.setItem('sabha.site.theme', root.dataset.theme) } catch {}
+}
+
+function switcher(id, action) {
+  const buttons = Array.from($(id).querySelectorAll('button'))
+  function choose(index) {
+    buttons.forEach((button,i) => button.setAttribute('aria-pressed', i === index))
+    action(index)
+  }
+  buttons.forEach((button,i) => button.onclick = () => choose(i))
+  choose(0)
+  return choose
+}
+
+// The paths stay still. Only the points travel around the tilted ellipses.
+$('motion').onclick = () => {
+  const paused = $('motion').closest('figure').classList.toggle('paused')
+  $('motion').setAttribute('aria-label', paused ? 'Play orbit' : 'Pause orbit')
+  $('motion').querySelector('path').setAttribute('d', paused ? 'M2 1v10l9-5z' : 'M2 1h3v10H2zM7 1h3v10H7z')
+}
+const hues = ['#E58AD0','#b6aaff','#3FA9F5','#8B7CF6']
+$('dust').innerHTML = Array.from({length:270}, (_,i) => {
+  const a = i * 2.39996
+  const r = 72 + (i * 71 % 2131) / 10
+  return `<circle cx="${300+r*Math.cos(a)}" cy="${230+.72*r*Math.sin(a)}" r="${i%6 === 0 ? 1.3 : .7}" fill="${hues[i%4]}" opacity="${.12+(i%9)*.057}"/>`
+}).join('')
+const layouts = ['Colab · One Qwen3.5 9B','Kaggle · Dual Qwen3.5 9B','Colab fleet · Hub + two workers','Colab fleet · Hub + three workers']
+switcher('scale', index => {
+  $('layout').textContent = layouts[index]
+  $('rings').innerHTML = [126,170,220,274].map((r,i) => {
+    const active = i <= index
+    const color = hues[i]
+    return `<g transform="translate(300 230) scale(1 .62)">
+      <circle r="${r}" fill="none" stroke="url(#arc)" stroke-opacity="${active ? .82 : .32}" stroke-width="1.35"/>
+      <g transform="rotate(${i*101+210})">
+        <g class="spin" style="animation-duration:${32+i*11}s">
+          <circle r="${r}" fill="none" stroke="${color}" stroke-opacity=".55" stroke-dasharray="1 11"/>
+          <g transform="translate(${r} 0) scale(1 1.61)" color="${color}">
+            <circle r="${active?15:7}" fill="currentColor" opacity=".17"/>
+            <circle class="satellite" r="${active?6:2.5}" fill="currentColor"/>
+            <circle r="${active?3:1}" fill="white"/>
+          </g>
+        </g>
+      </g>
+    </g>`
+  }).join('')
+})
+
+const studios = [
+  ['Watch','Watch every agent think, live.','Follow the orbit, open a tool call or scrub back through the session timeline to see where a result came from.','M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0'],
+  ['Code','Open a repo. Understand every line.','In Codex, Vyakhya explains the lines you pick. Rachana maps the systems they form. Open SeeEverything and ask the map how the pieces connect.','M7 6l-6 6 6 6M17 6l6 6-6 6M14 3l-4 18'],
+  ['Study','Read a paper with four guides.','Give Council an arXiv paper. The crew reads it in parts, debates the evidence and hands back a verdict. Pick a guide to look closer.','M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14'],
+  ['Research','Research for hours. In waves.','Set a time budget. Each wave writes a chapter, condenses what it learned and plans the next round of searches.','M8 3h8M10 3v7L3 21h18l-7-11V3M7 15h10'],
+  ['Talk','Ask about yesterday’s work.','Talk searches runs, reports and chats across the box. Bring another agent into the thread or run a saved workflow.','M3 4h18v13H9l-6 4zM8 9h8M8 13h5'],
+  ['Desk','Trace a number to its source.','Desk checks sheets for repeated rows, missing cells and broken totals. An HMAC-SHA256 signature binds a finding to its claim and evidence query.','M3 4h18v16H3zM3 10h18M3 15h18M10 4v16'],
+  ['Nirmana','One big model, or a swarm.','Shape your GPUs, swap models and save layouts. In MakeYourWorkFlow, wire a drafter to a critic and a judge, then run it from Talk.','M3 3h7v7H3zM14 14h7v7h-7zM10 6h8v8M6 10v8h8'],
+  ['Ira','Meet your chief of staff.','Talk through your day. Ira turns a brain dump into tasks, sends agents on errands and remembers your preferences. Choose from five companions.','M12 2Q13 11 22 12 13 13 12 22 11 13 2 12 11 11 12 2Z']
+]
+$('modes').innerHTML = studios.map(([name,,,path]) => `<button><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>${name}</button>`).join('')
+
+function example(heading, labels, views) {
+  $('sample').innerHTML = `<strong>${heading}</strong><div class="tabs" id="choices">${labels.map(x=>`<button>${x}</button>`).join('')}</div><div class="snippet" id="result" aria-live="polite"></div>`
+  switcher('choices', i => $('result').innerHTML = views[i])
+}
+function companions() {
+  const cast = ['Ira','Aria','Diya','Chloe','Sora']
+  $('sample').innerHTML = `<img id="portrait" alt=""><div class="tabs" id="cast">${cast.map(name=>`<button><img src="assets/ira/${name.toLowerCase()}/badge.webp" alt="">${name}</button>`).join('')}</div>`
+  switcher('cast', i => {
+    $('portrait').src = `assets/ira/${cast[i].toLowerCase()}/idle.webp`
+    $('portrait').alt = cast[i]
+  })
+}
+const previews = [
+  () => $('sample').innerHTML = `<small>Session timeline · World models</small><div>
+    <div class="event"><small>00:08</small><span>Scout · Searching for planning papers</span></div>
+    <div class="event"><small>00:23</small><code>Reader → Reading methods</code></div>
+    <div class="event"><small>01:12</small><span>Lead · Comparing rollout lengths</span></div>
+    </div><p>Which designs help a robot plan?</p>`,
+  () => example('SabhaForAll / scripts / join.py',['Code','Overview','SeeEverything'],[
+    '<code>box = importlib.reload(box)</code><p>Vyakhya · Reload the launcher after updating the checkout.</p>',
+    'Rachana · The bootstrap downloads Sabha and hands control to the box launcher.',
+    '<code>join.py → sabha.box → up()</code><p>Ask the map · Where does the hub start?</p>']),
+  () => example('DeepSeekMath · Council',['Atlas','Vernier','Lantern','Horizon'],[
+    'Map the paper from pretraining through reinforcement learning.','See the numbers · Which baseline did the authors use?',
+    'Walk through one group of candidate answers, step by step.','What would change if the problems came from another domain?']),
+  () => example('Which world-model designs actually help a robot plan?',['1 h','4 h','8 h'],['1 hour','4 hours','8 hours'].map(t=>`<code>Time budget · ${t}</code><p>Search → Read → Write chapter → Re-plan</p>`)),
+  () => $('sample').innerHTML = `<div class="bubble">What did my agents do today?</div><code>Box memory · Research + Desk</code><p>The crew drafted a chapter on robot planning. Desk also flagged a repeated invoice in April’s ledger.</p>`,
+  () => example('April.csv · File review',['Repeated rows','Missing cells','Totals'],[
+    '<code>Rows 18, 42</code><p>Invoice 1048 appears twice. Check the second entry.</p>',
+    '<code>C27 · Amount</code><p>No value recorded.</p>','<code>C51 · $1,260 reported</code><p>Rows 2–50 add up to $1,200. Difference of $60.</p>']),
+  () => example('Kaggle · 2× T4',['Models','MakeYourWorkFlow','Fan Favourites'],[
+    '<code>GPU 0 · 9B deep<br>GPU 1 · 9B reader</code>','Drafter → Critic → Judge<p>Loop back for revisions.</p>','Strong 27B<p>One model across both T4s.</p>']),
+  companions
+]
+$('modes').lastElementChild.id = 'ira'
+const showStudio = switcher('modes', i => {
+  const [name,title,description] = studios[i]
+  $('studio').textContent = name
+  $('title').textContent = title
+  $('description').textContent = description
+  previews[i]()
+})
+function handleHash() {
+  if (location.hash === '#ira') showStudio(7)
+}
+addEventListener('hashchange', handleHash)
+handleHash()
+
+const platforms = {
+  colab: ['Colab · T4', [
+    ['auto','Auto · 9B on T4'],['architect-14b','Architect 14B'],['coder-14b','Coder 14B'],['fast-4b','Fast 4B'],['pair-2b-2b','Pair · 2B + 2B']]],
+  kaggle: ['Kaggle · 2× T4', [
+    ['dual-9b-default','Dual 9B'],['strong-27b','Strong 27B · TP=2'],['dual-14b-coder-architect','Architect + Coder · 14B each'],
+    ['balanced-9b-4b','Balanced · 9B + 4B'],['4-small-swarm-2b','Small swarm · 4× 2B']]],
+  fleet: ['Multi-Colab fleet', [['worker','Join as a worker'],['hub','Start the primary Colab hub']]],
+  ollama: ['P100 / CPU', [['auto','Auto · P100, TPU VM or CPU'],['force','Force Ollama']]],
+  local: ['Local', [['ollama','Ollama · Qwen3.5 4B'],['demo','Laptop demo · Mock agents'],['coord','Headless coordinator']]]
+}
+const keys = Object.keys(platforms)
+$('platforms').innerHTML = keys.map(k => `<button>${platforms[k][0]}</button>`).join('')
+let platform, statusCell, copyTimer
+const bootstrap = 'exec(urllib.request.urlopen("https://raw.githubusercontent.com/Maverick-Ansh/SabhaForAll/main/scripts/join.py").read())'
+const heartbeat = notebookStatus
+function localCommands(preset) {
+  const commands = {
+    ollama: 'ollama pull qwen3.5:4b\npython -m sabha --model qwen3.5:4b=http://127.0.0.1:11434/v1',
+    demo: 'python -m sabha --demo --no-auth',
+    coord: 'python -m sabha --coordinator --tunnel cloudflared'
+  }
+  return `git clone --depth 1 https://github.com/Maverick-Ansh/SabhaForAll.git
+cd SabhaForAll
+python -m pip install aiohttp
+${commands[preset]}`
+}
+function boot(preset) {
+  const lines = ['import os, urllib.request']
+  if (preset === 'worker') {
+    const label = $('node').value.trim() || 'Colab-T4-2'
+    lines.push('from getpass import getpass')
+    const token = $('join').value.trim()
+    lines.push(`os.environ.update(SABHA_MODE="worker", SABHA_COLAB_SECRETS="0", SABHA_KEEPALIVE="0", SABHA_JOIN=${token ? JSON.stringify(token) : 'getpass("Scoped join link: ").strip()'}, SABHA_ROLE="${$('role').value}", SABHA_LABEL=${JSON.stringify(label)})`)
+  } else {
+    lines.push('os.environ["SABHA_KEEPALIVE"] = "0"')
+    if (preset === 'force') lines.push('os.environ["SABHA_ENGINE"] = "ollama"')
+    else if (!['auto','hub'].includes(preset)) lines.push(`os.environ["SABHA_PRESET"] = "${preset}"`)
+    if ($('voice').checked) lines.push('import subprocess, sys','subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "faster-whisper"])')
+    // Read requested secrets in the notebook only. box.up also imports available Kaggle secrets.
+    const secrets = Array.from(document.querySelectorAll('#options input[value]:checked'), el=>el.value)
+    lines.push('os.environ["SABHA_COLAB_SECRETS"] = "0"')
+    if (secrets.length) lines.push(
+      'if any(k.startswith("KAGGLE_") for k in os.environ) or os.path.isdir("/kaggle/working"):',
+      '    from kaggle_secrets import UserSecretsClient',
+      '    get_secret = UserSecretsClient().get_secret',
+      'else:',
+      '    from google.colab import userdata',
+      '    get_secret = userdata.get',
+      `for name in ${JSON.stringify(secrets)}:`,
+      '    os.environ[name] = get_secret(name)')
+  }
+  return [...lines,bootstrap].join('\n')
+}
+function render() {
+  const preset = $('preset').value
+  const local = platform === 'local'
+  const worker = preset === 'worker'
+  const kaggle = platform === 'kaggle'
+  const valid = !$('join').value.trim() || /^https:\/\/[a-z0-9.-]+(:\d+)?\/?#join=sjw_[a-f0-9]{32}$/i.test($('join').value.trim())
+  $('worker').hidden = !worker
+  $('extras').hidden = local || worker
+  $('second').hidden = local
+  $('first').textContent = local ? 'Terminal' : worker ? 'Cell 1 · Join' : 'Cell 1 · Boot'
+  $('open').href = local ? 'https://github.com/Maverick-Ansh/SabhaForAll#readme' :
+    worker ? $('colab').href.replace('_colab.ipynb','_colab_worker.ipynb') : $(kaggle?'kaggle':'colab').href
+  $('open').textContent = local ? 'Read the setup guide ↗' : worker ? 'Open Colab worker notebook ↗' : kaggle ? 'Open Kaggle notebook ↗' : 'Open Colab notebook ↗'
+  const steps = local ? {
+    ollama:'Start Ollama on your computer first. Run these commands in a fresh directory, then open the link printed by Sabha.',
+    demo:'Run in a terminal with Git and Python installed. Open http://127.0.0.1:8787 to try scripted missions.',
+    coord:'Install cloudflared first. Run the hub locally, then attach GPU workers from Nirmana.'
+  }[preset] : worker ? 'Start a hub first. In Nirmana → Add Colab T4, copy the scoped join link. Use it in Cell 1 of the worker notebook. Keep the link private.' :
+    kaggle ? 'In Session options, choose GPU T4 ×2 and turn Internet on. The link can appear in about a minute while both models warm up.' :
+    platform === 'ollama' ? 'Use a CPU or TPU VM in Colab, or a P100 on Kaggle with Internet on. A TPU VM runs Ollama on its CPU.' :
+    'In Colab, choose Runtime → Change runtime type → T4 GPU. Auto also detects L4 and A100 runtimes.'
+  $('guide').textContent = steps + (local ? '' : ' Run Cell 1, wait for it to finish, then run Cell 2 in the same notebook for live status. To use these settings, replace each cell with its matching copy below.')
+  $('hint').textContent = statusCell ? 'Run in the same notebook after Cell 1. Checks every four minutes. Interrupt to stop the heartbeat.' :
+    worker ? (valid ? 'If you leave the link blank here, the copied cell prompts for it in Colab.' : 'Enter a scoped #join=sjw_… link. Keep the admin link private.') :
+    local ? 'Run the commands in order.' : 'Keep the printed link private. Anyone with it can control the box. Run Cell 2 for status and keepalive.'
+  $('copy').disabled = worker && !valid && !statusCell
+  clearTimeout(copyTimer)
+  $('copy').textContent = local ? 'Copy commands' : statusCell ? 'Copy Cell 2' : 'Copy Cell 1'
+  $('code').textContent = statusCell ? heartbeat : local ? localCommands(preset) :
+    worker && !valid ? '# Waiting for a scoped worker link' : boot(preset)
+  $('code').scrollTop = 0
+  $('copy').classList.toggle('second',statusCell)
+  $('other').hidden = local
+  $('other').textContent = statusCell ? 'Copy Cell 1' : 'Copy Cell 2'
+}
+const selectCell = switcher('cells', i => {
+  statusCell = i === 1
+  if (platform) render()
+})
+const selectPlatform = switcher('platforms', i => {
+  platform = keys[i]
+  $('preset').replaceChildren(...platforms[platform][1].map(([value,label]) => new Option(label,value)))
+  selectCell(0)
+})
+for (const id of ['worker','options','preset']) $(id).oninput = () => selectCell(0)
+for (const link of document.querySelectorAll('[data-platform]')) {
+  link.onclick = () => selectPlatform(keys.indexOf(link.dataset.platform))
+}
+$('scale').addEventListener('click', event => {
+  const i = Array.from($('scale').children).indexOf(event.target)
+  if (i >= 0) selectPlatform(Math.min(i,2))
+})
+$('other').onclick = () => { selectCell(statusCell ? 0 : 1); $('copy').click() }
+$('copy').onclick = async () => {
+  const code = $('code').textContent
+  const label = platform === 'local' ? 'Copy commands' : 'Copy cell'
+  try {
+    await navigator.clipboard.writeText(code)
+    if (code !== $('code').textContent) return
+    $('copy').textContent = 'Copied ✓'
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => $('copy').textContent = label, 1800)
+  } catch {
+    const range = document.createRange()
+    range.selectNodeContents($('code'))
+    const selection = window.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    $('hint').textContent = 'Code selected. Use your device’s Copy command.'
+  }
+}
+</script>
+<script src="welcome.js"></script>
+</body>
+</html>

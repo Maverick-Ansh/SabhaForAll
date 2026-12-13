@@ -12,7 +12,7 @@ from any browser, including your phone.
 
 *Sabha* means council. Your agents sit in session. You hold the floor.
 
-> **Interactive Launchpad (pick your hardware & copy the exact cell):** [maverick-ansh.github.io/SabhaForAll](https://maverick-ansh.github.io/SabhaForAll/)
+> **Interactive Launchpad (choose your notebook and copy both cells):** [maverick-ansh.github.io/SabhaForAll](https://maverick-ansh.github.io/SabhaForAll/)
 
 ```
 your laptop / phone                     Colab or Kaggle box
@@ -30,7 +30,7 @@ your laptop / phone                     Colab or Kaggle box
 
 1. Click **Open in Kaggle** above (you need a Kaggle account with a verified phone number, for GPUs and internet).
    In the notebook's right panel, **Session options**: Accelerator **GPU T4 x2**, Internet **on**.
-2. Run the one cell. About **1 minute** later it prints one link. Open it on your laptop or phone.
+2. Run **Cell 1** to start Sabha. Once it finishes, run **Cell 2** in the same notebook for live status. Open the private link on your laptop or phone.
 3. The app shows your box coming up in a strip under the top bar. The two models are ready about
    **15 minutes** after you ran the cell. Then use any tab:
    - **Watch (default):** live lotus orbit of every active agent, full transcript, and session timeline.
@@ -49,8 +49,8 @@ your laptop / phone                     Colab or Kaggle box
 Measured on a fresh Kaggle 2x T4 session: the link in ~1 min, agent tools and vLLM installed in ~4 min, single shared weight download for **Dual Qwen3.5-9B (4-bit)** (one per T4), then warm-up (~12–15 min total).
 
 Good to know:
-- **Keep the cell running and the Kaggle tab open on an awake computer.** The cell prints a status line every 4 minutes,
-  which stops Kaggle from shutting an idle session. Stopping the cell stops nothing else; run it again to get the link back (`SABHA_NEW_LINK=1` for a new one).
+- **Keep Cell 2 running and the Kaggle tab open on an awake computer.** The cell prints a status line every 4 minutes,
+  which stops Kaggle from shutting an idle session. Stopping Cell 2 pauses status updates. Run it again to get the link back (`SABHA_NEW_LINK=1` for a new one).
 - **Keep the link private.** It carries the box's token: whoever has it controls the box.
 - **Kaggle limits:** a session ends after 12 hours, and you get about 30 GPU hours a week. Everything on the box is
   gone when the session ends, so download your research results first (or set a GitHub repo, below).
