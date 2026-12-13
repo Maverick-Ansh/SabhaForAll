@@ -70,6 +70,15 @@ def main():
     arch = next(p for p in catalog.presets(gp(T4), host("colab", 12.7, 2)) if p["id"] == "architect-14b")
     assert arch["servers"][0]["ctx"] == 8192, arch["servers"][0]["ctx"]
     print("PASS  forced Ollama engine; 14B on one T4 gets the 8k context that fits")
+
+    # The shim in front of Ollama: vLLM's thinking switch becomes Ollama's, an explicit effort wins.
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+    from ollama_dialect import translate
+    assert translate({"chat_template_kwargs": {"enable_thinking": False}}) == {"reasoning_effort": "none"}
+    assert translate({"chat_template_kwargs": {"enable_thinking": True}}) == {"reasoning_effort": "medium"}
+    assert translate({"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": False}}) == {"reasoning_effort": "high"}
+    assert translate({"messages": []}) == {"messages": []}
+    print("PASS  Ollama shim maps enable_thinking to reasoning_effort")
     print("ALL PRESET TESTS PASSED")
 
 

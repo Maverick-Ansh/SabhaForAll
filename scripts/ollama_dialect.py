@@ -10,7 +10,7 @@ vLLM switch, so with this in front an Ollama role behaves like a vLLM one and no
 import json
 import sys
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host", "content-encoding"}
 
@@ -45,15 +45,15 @@ def make_app(upstream: str) -> web.Application:
         except Exception as e:  # noqa: BLE001  (Ollama restarting: the supervisor sees the role as not up)
             return web.json_response({"error": {"message": f"model server not reachable: {e}"}}, status=502)
         out = web.StreamResponse(status=up.status, headers={k: v for k, v in up.headers.items() if k.lower() not in HOP})
-        await out.prepare(request)
         try:
+            await out.prepare(request)
             async for chunk in up.content.iter_any():
                 await out.write(chunk)
-        except (ConnectionResetError, RuntimeError):
-            pass  # the caller went away mid-stream
+            await out.write_eof()
+        except (ConnectionError, RuntimeError, ClientError):
+            pass  # the caller went away mid-answer (a status poll that timed out): nothing left to send
         finally:
             up.release()
-        await out.write_eof()
         return out
 
     app = web.Application(client_max_size=256 * 1024 * 1024)

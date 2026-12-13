@@ -77,6 +77,7 @@ while true; do
   SP=$!
   for _ in $(seq 60); do api version 3 > /dev/null && break; sleep 1; done
   if [ $ready = 0 ]; then
+    "$OLLAMA_BIN" rm "$ROLE" > /dev/null 2>&1  # a role name left by an earlier run would read as ready before this one loads
     say "downloading $TAG"
     "$OLLAMA_BIN" pull "$TAG" 2>&1 | tr '\r' '\n' | grep -v '^\s*$' | awk 'NR % 40 == 1 || /success|error|Error/' >> "$LOG"
     say "loading $TAG into memory (first answer warms it up)"
