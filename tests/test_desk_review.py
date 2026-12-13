@@ -151,3 +151,4 @@ def test_model_output_formats():
     assert desk_review.parse_points(json.dumps({"points": points})) == points
     assert desk_review.parse_points(json.dumps(points)) == points
     assert desk_review.parse_points("No usable JSON") == []
+    assert desk_review.parse_points(json.dumps(points)[:-6]) == points[:1]

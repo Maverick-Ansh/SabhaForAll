@@ -265,14 +265,52 @@ def parse_points(reply):
         items, _ = json.JSONDecoder().raw_decode(reply[start:])
         return items if isinstance(items, list) else []
     except ValueError:
-        return []
+        # Generation hit its token cap. Only retain whole objects before the cut.
+        items = []
+        rest = reply[start + 1:].lstrip()
+        while rest.startswith("{") and len(items) < 5:
+            try:
+                item, end = json.JSONDecoder().raw_decode(rest)
+            except ValueError:
+                break
+            items.append(item)
+            rest = rest[end:].lstrip()
+            if not rest.startswith(","):
+                break
+            rest = rest[1:].lstrip()
+        return items
+
+
+def completed_batches(desk, job):
+    """Reuse only this job's matching batch prompts on resume. Recompute the final comparison."""
+    from .exchanges import path_for
+    path = Path(path_for(str(desk.hub.cfg.data_dir), "desk", job["id"]))
+    cache = {}
+    if path.exists():
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(row, dict) and row.get("step") == "review-batch" and row.get("system") == SYSTEM
+                        and not row.get("error") and row.get("output") and parse_points(row["output"])):
+                    cache[row["input"]] = row["output"]
+    return cache
 
 
 async def synthesize(desk, job, rows, stop):
     """Reduce small batches, then compare their strongest points across the collection."""
+    previous = await asyncio.to_thread(completed_batches, desk, job)
+
     async def compare(evidence, step):
         prompt = json.dumps({"goal": job["goal"], "excerpts": evidence}, ensure_ascii=False)
-        request = asyncio.create_task(desk._ask(job, SYSTEM, prompt, 900, step))
+        async def answer():
+            if step == "review-batch" and prompt in previous:
+                return previous[prompt]
+            return await desk._ask(job, SYSTEM, prompt, 900, step)
+
+        request = asyncio.create_task(answer())
         stopping = asyncio.create_task(stop.wait())
         try:
             done, _ = await asyncio.wait([request, stopping], timeout=min(90, max(0, job["ends_at"] - time.time())),
