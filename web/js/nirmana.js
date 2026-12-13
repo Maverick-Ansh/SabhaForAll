@@ -27,6 +27,7 @@ const shortHf = (hf) => String(hf || '').split('/').pop();
 
 export function createNirmana() {
   let pane = 'models', active = false, timer = 0, forge = null, combosData = null;
+  let pendingFleet = null, pendingCombo = null;
   const el = h('section.view.nirmana');
 
   // ---------- header (3 clean tabs: Models | MakeYourWorkFlow | Fan Favourites) ----------
@@ -168,8 +169,8 @@ export function createNirmana() {
     if (active) refresh();
   });
 
-  // Clean 3-section layout (no Specialists, no duplicate Added-by-agents lookup)
-  modelsEl.append(boxSec, combosSec, remoteSec);
+  // Put pooled remote boxes right near the top under Box 1 so all connected Colab/Kaggle GPUs are visible immediately!
+  modelsEl.append(boxSec, remoteSec, combosSec);
 
   const cards = new Map();
 
@@ -251,39 +252,117 @@ export function createNirmana() {
     return (servers || []).map((x) => `${x.role}=${x.hf}@${(x.gpus || []).join(',')}`).sort().join('|');
   }
 
+  function normHf(hf) { return String(hf || '').trim().toLowerCase(); }
+
+  function fleetPresetState(fp) {
+    const assigns = fp.assignments || [];
+    const total = assigns.length;
+    const isPending = !!(pendingFleet && pendingFleet.id === fp.id);
+    if (!forge || !total) {
+      return isPending ? { kind: 'applying', ready: 0, total, details: [] } : { kind: 'idle', ready: 0, total, details: [] };
+    }
+    const byBox = new Map();
+    byBox.set('local', forge.servers || []);
+    for (const rb of (forge.remote || [])) {
+      if (rb && rb.id) byBox.set(rb.id, rb.servers || []);
+    }
+    let matched = 0, ready = 0, failed = 0, busy = 0;
+    const details = [];
+    for (const a of assigns) {
+      const srvs = byBox.get(a.box_id) || [];
+      const hit = srvs.find((s) => s.role === a.role && normHf(s.hf) === normHf(a.hf))
+        || srvs.find((s) => normHf(s.hf) === normHf(a.hf));
+      if (!hit) {
+        details.push({ box: a.box_label || a.box_id, role: a.role, status: isPending ? 'switching' : 'missing', detail: '' });
+        continue;
+      }
+      matched++;
+      const st = String(hit.status || 'starting').toLowerCase();
+      if (st === 'ready' || st === 'demo') ready++;
+      else if (st === 'failed' || st === 'down') failed++;
+      else busy++;
+      details.push({ box: a.box_label || a.box_id, role: a.role, status: st, detail: hit.detail || '' });
+    }
+    // Check that no box has an extra/different count than expected for this preset
+    const expectedCounts = new Map();
+    for (const a of assigns) expectedCounts.set(a.box_id, (expectedCounts.get(a.box_id) || 0) + 1);
+    const exactMatch = matched === total && [...expectedCounts.entries()].every(([bid, cnt]) => (byBox.get(bid) || []).length === cnt);
+
+    if (exactMatch) {
+      if (isPending) pendingFleet = null;
+      if (ready === total) return { kind: 'ready', ready, total, details };
+      if (failed > 0 && busy === 0) return { kind: 'failed', ready, total, details };
+      return { kind: 'progress', ready, total, details };
+    }
+    if (isPending) {
+      if (Date.now() - pendingFleet.startedAt > 45000) pendingFleet = null;
+      else return { kind: 'applying', ready, total, details };
+    }
+    return { kind: 'idle', ready, total, details };
+  }
+
   function paintCombos() {
     clear(combosGrid);
     const fl = forge && forge.fleet;
     const fleetPresets = (fl && fl.presets) || [];
     const multiBox = fl && fl.boxes_up >= 2;
     const liveSig = forge ? comboSig(forge.servers) : '';
+    const localServers = (forge && forge.servers) || [];
 
     // 1. Multi-box pooled Fleet Default Options (automatically shown whenever 2+ boxes are pooled!)
     if (multiBox && fleetPresets.length) {
       for (const fp of fleetPresets) {
-        const applyBtn = h('button.btn.sm.brand', {
+        const st = fleetPresetState(fp);
+        const inFlight = st.kind === 'applying' || st.kind === 'progress';
+        const isReady = st.kind === 'ready';
+        const btnLabel = st.kind === 'applying'
+          ? `Applying to ${fp.boxes_used} boxes…`
+          : st.kind === 'progress'
+            ? `In progress (${st.ready}/${st.total} ready)`
+            : isReady
+              ? `Active across ${fp.boxes_used} boxes`
+              : `Apply across ${fp.boxes_used} boxes`;
+        const applyBtn = h('button.btn.sm' + (inFlight ? '.nm-btn-prog' : isReady ? '' : '.brand'), {
+          disabled: inFlight || isReady,
           onclick: async () => {
-            applyBtn.disabled = true;
-            setText(applyBtn, 'Applying...');
+            pendingFleet = { id: fp.id, title: fp.title, startedAt: Date.now() };
+            paintCombos();
             try {
               const r = await post('/api/nirmana/fleet/apply', { preset_id: fp.id });
               const errTxt = (r.errors && r.errors.length) ? ` (${r.errors.length} box issue)` : '';
-              toast(`Fleet switched: ${r.applied}${errTxt}`, { body: r.note, tone: errTxt ? 'sun' : 'mint', timeout: 8000 });
-              refresh();
+              toast(`Fleet switching: ${r.applied}${errTxt}`, { body: r.note, tone: errTxt ? 'sun' : 'mint', timeout: 8000 });
+              await refresh();
             } catch (e) {
+              pendingFleet = null;
               toast('Fleet switch failed', { body: e.message, tone: 'bad' });
-            } finally {
-              applyBtn.disabled = false;
-              setText(applyBtn, `Apply across ${fp.boxes_used} boxes`);
+              paintCombos();
             }
           },
-        }, `Apply across ${fp.boxes_used} boxes`);
-        combosGrid.append(h('div.nm-combo-card.card.nm-fleet-preset', null,
+        }, inFlight ? h('span.nm-dot.pulsing') : null, btnLabel);
+
+        const statusLine = inFlight
+          ? h('div.nm-combo-status.in-progress', null,
+              h('div.nm-combo-status-row', null,
+                h('span.nm-dot.pulsing'),
+                h('span', null, st.kind === 'applying'
+                  ? `Dispatching ${fp.title} across ${fp.boxes_used} boxes…`
+                  : `Loading & warming up across ${fp.boxes_used} boxes · ${st.ready}/${st.total} ready`)),
+              h('div.nm-prog', null, h('span', { style: { width: `${Math.max(12, Math.round((st.ready / Math.max(1, st.total)) * 100))}%` } })),
+              h('div.nm-combo-perbox.mono', null, st.details.map((d) =>
+                h('span.nm-perbox-pill', { class: `st-${d.status}` }, `${d.box}: ${d.status}`))))
+          : isReady
+            ? h('div.nm-combo-status.is-ready', null,
+                h('span.nm-dot'),
+                h('span', null, `Running across all ${fp.boxes_used} boxes (${st.ready}/${st.total} ready)`))
+            : null;
+
+        combosGrid.append(h('div.nm-combo-card.card.nm-fleet-preset' + (inFlight ? '.in-progress' : isReady ? '.on.is-ready' : ''), null,
           h('div.nm-combo-h', null,
             h('div.nm-combo-t', null,
               h('b', null, fp.title),
               h('span.nm-combo-tag.fleet', null, fp.badge || `${fp.total_gpus} GPUs`)),
             h('div.nm-combo-act', null, applyBtn)),
+          statusLine,
           fp.why ? h('p.nm-combo-why', null, fp.why) : null,
           h('div.nm-combo-slots', null, (fp.assignments || []).map((a, idx) =>
             h('span.nm-default-chip', { class: `hue-${hueOf(a.role, idx)}` },
@@ -297,18 +376,36 @@ export function createNirmana() {
     const makeCard = (item, isSaved) => {
       const servers = item.servers || [];
       const activeCombo = !!liveSig && comboSig(servers) === liveSig;
-      const applyBtn = h('button.btn.sm' + (activeCombo ? '' : '.brand'), {
-        disabled: activeCombo,
+      const isPending = !!(pendingCombo && pendingCombo.id === item.id && (Date.now() - pendingCombo.startedAt < 45000));
+      if (activeCombo && isPending) pendingCombo = null;
+      const readyN = activeCombo ? localServers.filter((s) => s.status === 'ready' || s.status === 'demo').length : 0;
+      const localInProgress = isPending || (activeCombo && localServers.some((s) => s.status !== 'ready' && s.status !== 'demo' && s.status !== 'failed'));
+      const localReady = activeCombo && !localInProgress;
+
+      const btnTxt = isPending
+        ? 'Applying…'
+        : localInProgress
+          ? `In progress (${readyN}/${localServers.length})`
+          : localReady
+            ? 'Active now'
+            : 'Use combo';
+      const applyBtn = h('button.btn.sm' + (localInProgress ? '.nm-btn-prog' : localReady ? '' : '.brand'), {
+        disabled: localReady || localInProgress,
         onclick: async () => {
-          applyBtn.disabled = true;
+          pendingCombo = { id: item.id, startedAt: Date.now() };
+          paintCombos();
           try {
             const payload = isSaved ? { combo_id: item.id } : { builtin_id: item.id };
             const r = await post('/api/nirmana/combos/apply', payload);
-            toast(`Switched to ${r.applied}`, { body: r.note, tone: 'mint', timeout: 7000 });
-            refresh();
-          } catch (e) { toast('Switch failed', { body: e.message, tone: 'bad' }); applyBtn.disabled = false; }
+            toast(`Switching to ${r.applied}`, { body: r.note, tone: 'mint', timeout: 7000 });
+            await refresh();
+          } catch (e) {
+            pendingCombo = null;
+            toast('Switch failed', { body: e.message, tone: 'bad' });
+            paintCombos();
+          }
         },
-      }, activeCombo ? 'Active now' : 'Use combo');
+      }, localInProgress ? h('span.nm-dot.pulsing') : null, btnTxt);
 
       const delBtn = isSaved ? h('button.btn.ghost.icon.sm', {
         title: 'Delete saved combination',
@@ -319,12 +416,21 @@ export function createNirmana() {
         },
       }, icon('trash', 13)) : null;
 
-      return h('div.nm-combo-card.card' + (activeCombo ? '.on' : ''), null,
+      const localStatus = localInProgress
+        ? h('div.nm-combo-status.in-progress', null,
+            h('div.nm-combo-status-row', null,
+              h('span.nm-dot.pulsing'),
+              h('span', null, isPending ? 'Switching local box layout…' : `Starting models (${readyN}/${localServers.length} ready)…`)),
+            h('div.nm-prog', null, h('span', { style: { width: `${Math.max(15, Math.round((readyN / Math.max(1, localServers.length)) * 100))}%` } })))
+        : null;
+
+      return h('div.nm-combo-card.card' + (localInProgress ? '.in-progress' : localReady ? '.on.is-ready' : ''), null,
         h('div.nm-combo-h', null,
           h('div.nm-combo-t', null,
             h('b', null, isSaved ? item.name : item.title),
             h('span.nm-combo-tag', { class: isSaved ? 'mine' : '' }, isSaved ? (item.task || 'Saved') : (multiBox ? 'Local box' : 'Ready'))),
           h('div.nm-combo-act', null, applyBtn, delBtn)),
+        localStatus,
         (isSaved ? item.note : item.why) ? h('p.nm-combo-why', null, isSaved ? item.note : item.why) : null,
         h('div.nm-combo-slots', null, servers.map((s, idx) =>
           h('span.nm-default-chip', { class: `hue-${hueOf(s.role, idx)}` },

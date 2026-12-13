@@ -672,6 +672,25 @@
 .nm-fleet-node.up .nm-dot { background: var(--st-done); box-shadow: 0 0 0 3px rgba(var(--mint-rgb), .2); }
 .nm-fleet-node.down .nm-dot { background: var(--st-failed); }
 .nm-fleet-preset { border-color: rgba(139, 124, 246, .35); }
+.nm-combo-card.in-progress { border-color: rgba(251, 191, 36, .62);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, .28), 0 10px 28px -12px rgba(251, 191, 36, .25); }
+.nm-combo-card.is-ready { border-color: rgba(var(--mint-rgb), .52);
+  box-shadow: 0 0 0 1px rgba(var(--mint-rgb), .24); }
+.nm-btn-prog { background: rgba(251, 191, 36, .16) !important; color: var(--sun-deep, #fbbf24) !important;
+  border-color: rgba(251, 191, 36, .45) !important; opacity: 1 !important; display: inline-flex; align-items: center; gap: 6px; }
+.nm-dot.pulsing { background: var(--st-running, #fbbf24); box-shadow: 0 0 0 3px rgba(251, 191, 36, .24);
+  animation: nm-breathe 1.3s infinite; }
+.nm-combo-status { display: flex; flex-direction: column; gap: 7px; padding: 9px 11px; border-radius: 11px;
+  font-size: 12px; background: rgba(251, 191, 36, .08); border: 1px solid rgba(251, 191, 36, .25); color: var(--ink); }
+.nm-combo-status.is-ready { flex-direction: row; align-items: center; gap: 8px;
+  background: rgba(var(--mint-rgb), .09); border-color: rgba(var(--mint-rgb), .3); color: var(--mint-deep, var(--mint)); font-weight: 550; }
+.nm-combo-status.is-ready .nm-dot { background: var(--st-done); box-shadow: 0 0 0 3px rgba(var(--mint-rgb), .22); }
+.nm-combo-status-row { display: flex; align-items: center; gap: 7px; font-weight: 550; }
+.nm-combo-perbox { display: flex; flex-wrap: wrap; gap: 5px; font-size: 10.5px; }
+.nm-perbox-pill { padding: 2px 7px; border-radius: 99px; background: var(--wash); border: 1px solid var(--line); color: var(--ink-2); }
+.nm-perbox-pill.st-ready, .nm-perbox-pill.st-demo { background: var(--mint-soft); color: var(--mint-deep, var(--mint)); border-color: rgba(var(--mint-rgb), .3); }
+.nm-perbox-pill.st-starting, .nm-perbox-pill.st-downloading, .nm-perbox-pill.st-switching { background: rgba(251, 191, 36, .14); color: var(--sun-deep, #fbbf24); border-color: rgba(251, 191, 36, .35); }
+.nm-perbox-pill.st-failed, .nm-perbox-pill.st-down { background: var(--coral-soft); color: var(--coral-deep); }
 .nm-scale-card { border: 1.5px dashed rgba(139, 124, 246, .38); background: rgba(139, 124, 246, .05); }
 .nm-combo-tag.fleet { background: rgba(139, 124, 246, .16); color: var(--core-a); }
 .nm-cell-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
