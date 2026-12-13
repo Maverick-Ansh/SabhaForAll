@@ -792,7 +792,7 @@ export function createCodex() {
         const nb = cells.reduce((s, c) => s + (blocksByCell.get(c.index) || []).length, 0);
         const explain = cells.some((c) => c.explain);
         const isOpen = f.path === openFile;
-        side.appendChild(h('button', { class: 'cx-file' + (isOpen ? ' on' : ''), onclick: () => { openFile = f.path; renderBody(); el.scrollTo({ top: bodyHost.offsetTop - 80, behavior: 'smooth' }); } },
+        side.appendChild(h('button', { class: 'cx-file' + (isOpen ? ' on' : ''), onclick: () => { openFile = f.path; renderBody(); mainCol.scrollTo({ top: bodyHost.offsetTop - 80, behavior: 'smooth' }); } },
           h('span.cx-ldot', { style: { background: hueOf(LANG_HUE[f.lang] || 'sky') } }),
           h('span.cx-file-n', null, f.path.split('/').pop()),
           explain ? h('span.cx-file-b.lines', { title: 'Explained line by line' }, 'lines') : null,
@@ -806,7 +806,7 @@ export function createCodex() {
       }
       if (!shown.length) side.appendChild(h('div.cx-mb-desc', null, 'No file matches the search.'));
 
-      const main = h('div.cx-main');
+      const main = h('div.cx-code-col');
       const cells = cellsByPath.get(openFile) || [];
       const fmeta = files.find((f) => f.path === openFile) || {};
       const explain = cells.some((c) => c.explain);
@@ -857,7 +857,7 @@ export function createCodex() {
         }
       } else side.appendChild(h('div.cx-mb-desc', null, 'Waiting for Rachana\'s first blocks…'));
 
-      const main = h('div.cx-main');
+      const main = h('div.cx-code-col');
       const a = archCard();
       if (a) main.appendChild(a);
       const blocksByCell = new Map();
