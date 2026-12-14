@@ -45,16 +45,16 @@
 
 /* Futuristic artistic holographic stage + bespoke luminous palettes for all 5 companions. */
 .ira-stage { --pulse:0; --band0:0; --band1:0; --band2:0; --av-a:167,139,250; --av-b:244,114,182; --av-c:96,165,250; width:min(100%,clamp(260px,34vh,310px)); aspect-ratio:1; position:relative; isolation:isolate; display:grid; place-items:center }
-.ira-stage[data-avatar=ira] { --av-a:167,139,250; --av-b:244,114,182; --av-c:96,165,250 }
-.ira-stage[data-avatar=aria] { --av-a:56,189,248; --av-b:45,212,191; --av-c:192,132,252 }
-.ira-stage[data-avatar=diya] { --av-a:251,191,36; --av-b:249,115,22; --av-c:244,114,182 }
-.ira-stage[data-avatar=chloe] { --av-a:99,102,241; --av-b:56,189,248; --av-c:165,180,252 }
-.ira-stage[data-avatar=sora] { --av-a:232,121,249; --av-b:34,211,238; --av-c:139,92,246 }
-.ira-stage[data-avatar=maya] { --av-a:253,164,175; --av-b:251,191,36; --av-c:254,215,170 }
-.ira-stage[data-avatar=zara] { --av-a:52,211,153; --av-b:163,230,53; --av-c:94,234,212 }
-.ira-stage[data-avatar=meera] { --av-a:251,146,60; --av-b:225,29,72; --av-c:253,186,116 }
-.ira-stage[data-avatar=elena] { --av-a:148,163,184; --av-b:45,212,191; --av-c:203,213,225 }
-.ira-stage[data-avatar=tara] { --av-a:59,130,246; --av-b:125,211,252; --av-c:191,219,254 }
+:is(.ira-stage,.ira-full)[data-avatar=ira] { --av-a:167,139,250; --av-b:244,114,182; --av-c:96,165,250 }
+:is(.ira-stage,.ira-full)[data-avatar=aria] { --av-a:56,189,248; --av-b:45,212,191; --av-c:192,132,252 }
+:is(.ira-stage,.ira-full)[data-avatar=diya] { --av-a:251,191,36; --av-b:249,115,22; --av-c:244,114,182 }
+:is(.ira-stage,.ira-full)[data-avatar=chloe] { --av-a:99,102,241; --av-b:56,189,248; --av-c:165,180,252 }
+:is(.ira-stage,.ira-full)[data-avatar=sora] { --av-a:232,121,249; --av-b:34,211,238; --av-c:139,92,246 }
+:is(.ira-stage,.ira-full)[data-avatar=maya] { --av-a:253,164,175; --av-b:251,191,36; --av-c:254,215,170 }
+:is(.ira-stage,.ira-full)[data-avatar=zara] { --av-a:52,211,153; --av-b:163,230,53; --av-c:94,234,212 }
+:is(.ira-stage,.ira-full)[data-avatar=meera] { --av-a:251,146,60; --av-b:225,29,72; --av-c:253,186,116 }
+:is(.ira-stage,.ira-full)[data-avatar=elena] { --av-a:148,163,184; --av-b:45,212,191; --av-c:203,213,225 }
+:is(.ira-stage,.ira-full)[data-avatar=tara] { --av-a:59,130,246; --av-b:125,211,252; --av-c:191,219,254 }
 .ira-stage::before,.ira-stage::after { content:""; position:absolute; inset:5%; border-radius:50%; z-index:-2; pointer-events:none; transition:background .45s ease, border-color .45s ease }
 .ira-stage::before { background:radial-gradient(ellipse at 74% 26%,rgba(var(--av-b),.26),transparent 58%),radial-gradient(ellipse at 26% 68%,rgba(var(--av-a),.28),transparent 70%),radial-gradient(circle at 50% 50%,rgba(var(--av-c),.14),transparent 62%); box-shadow:0 0 64px rgba(var(--av-a),.18), inset 0 0 42px rgba(var(--av-b),.16); border:1px solid rgba(var(--av-b),.28); transform:scale(calc(1 + var(--pulse)*.09 + var(--band0)*.055)) }
 .ira-stage::after { inset:1%; border:1px solid rgba(var(--av-a),.62); box-shadow:0 0 22px rgba(var(--av-b),.44); opacity:min(1,calc(.32 + var(--pulse)*.68 + var(--band2)*.4)); transform:scale(calc(1 + var(--pulse)*.075 + var(--band1)*.05)) }
@@ -174,3 +174,49 @@
 .is-orch-link { font-size:12px; font-weight:600; color:var(--brand); text-decoration:none }
 .is-orch-check { display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--ink-2); cursor:pointer }
 .is-orch-result { display:flex; flex-direction:column; gap:8px; padding:12px; border-radius:12px; border:1px solid rgba(139,124,246,.35); background:rgba(139,124,246,.08) }
+
+/* Full screen talk: the companion fills the phone or laptop screen like a video call. */
+html.is-ira-full { overflow:hidden }
+.ira-stage > .is-full-open { position:absolute; top:3%; right:3%; z-index:4; width:30px; height:30px; padding:0; display:grid; place-items:center; border-radius:50%; border:1px solid rgba(var(--av-a),.4); background:rgba(var(--glass-rgb),.6); color:var(--ink-2); backdrop-filter:blur(8px); opacity:.72; transition:opacity .2s ease, transform .2s ease }
+.ira-stage > .is-full-open:hover,.ira-stage > .is-full-open:focus-visible { opacity:1; transform:scale(1.08); color:var(--ink) }
+.ira-full .ira-stage > .is-full-open { display:none }
+.ira-full { --av-a:167,139,250; --av-b:244,114,182; --av-c:96,165,250; position:fixed; inset:0; z-index:2147483000; display:grid; grid-template-rows:auto minmax(0,1fr); color:#f6f4ff; background:#07060b; overflow:hidden; isolation:isolate; font-size:15px; padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); animation:ira-full-in .35s ease both }
+@keyframes ira-full-in { from { opacity:0 } }
+.ira-full-sky { position:absolute; inset:-12%; z-index:-1; pointer-events:none; background:radial-gradient(46% 40% at 50% 38%,rgba(var(--av-a),.34),transparent 72%),radial-gradient(36% 34% at 15% 80%,rgba(var(--av-b),.22),transparent 70%),radial-gradient(38% 36% at 86% 16%,rgba(var(--av-c),.2),transparent 72%); animation:ira-sky 24s ease-in-out infinite alternate; will-change:transform }
+@keyframes ira-sky { to { transform:translate3d(1.5%,-2%,0) scale(1.07) } }
+.ira-full-top { position:relative; z-index:3; display:flex; align-items:center; gap:12px; padding:14px 18px 4px }
+.ira-full-who { display:grid; gap:1px; margin-right:auto; min-width:0 }
+.ira-full-who strong { font-size:21px; font-weight:600; letter-spacing:-.02em; line-height:1.2 }
+.ira-full-who small { color:rgba(246,244,255,.64); font-size:12.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.ira-full-state { padding:5px 12px; border-radius:20px; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.13); font-size:12px; text-transform:capitalize; white-space:nowrap; backdrop-filter:blur(10px) }
+.ira-full button { color:inherit; font:inherit }
+.ira-full-close { width:40px; height:40px; flex:none; display:grid; place-items:center; padding:0; border-radius:50%; border:1px solid rgba(255,255,255,.14); background:rgba(255,255,255,.07); cursor:pointer }
+.ira-full-close:hover { background:rgba(255,255,255,.14) }
+.ira-full-stage { position:relative; z-index:1; min-height:0; display:grid; place-items:start center }
+.ira-full .ira-stage { width:min(calc(100dvh - 70px),150vw); max-width:none }
+.ira-full button.ira-stage-frame { width:100%; height:100%; padding:0; border:0; border-radius:0; background:transparent; cursor:pointer }
+.ira-full .ira-holo { opacity:calc(.26 + var(--pulse)*.24) }
+.ira-full .ira-stage::after { opacity:min(.7,calc(.14 + var(--pulse)*.4 + var(--band2)*.2)) }
+.ira-full-bottom { position:absolute; left:0; right:0; bottom:0; z-index:3; display:grid; justify-items:center; gap:12px; padding:56px 16px calc(18px + env(safe-area-inset-bottom)); background:linear-gradient(rgba(7,6,11,0),rgba(7,6,11,.74) 40%,rgba(7,6,11,.92)); pointer-events:none }
+.ira-full-bottom > * { pointer-events:auto }
+.ira-full .is-caption { width:auto; max-width:min(760px,100%); max-height:5.4em; margin:0; padding:0 6px; background:none; border:0; border-radius:0; backdrop-filter:none; font-size:clamp(16px,2vw,21px); line-height:1.45; color:#fff; text-shadow:0 1px 14px rgba(0,0,0,.7) }
+.ira-full .is-caption:empty { visibility:hidden; min-height:1.45em }
+.ira-full-bar { display:flex; align-items:center; gap:10px; width:min(720px,100%) }
+.ira-full-talk { flex:none; display:inline-flex; align-items:center; gap:8px; padding:12px 20px; border-radius:26px; font-size:15px; font-weight:550; cursor:pointer }
+.ira-full-talk.is-on { box-shadow:0 0 0 0 rgba(var(--av-a),.55); animation:ira-call 1.6s ease-out infinite }
+@keyframes ira-call { to { box-shadow:0 0 0 14px rgba(var(--av-a),0) } }
+.ira-full-type { flex:1; min-width:0; display:flex; align-items:center; gap:6px; padding:3px 4px 3px 16px; border-radius:26px; background:rgba(255,255,255,.09); border:1px solid rgba(255,255,255,.14); backdrop-filter:blur(14px) }
+.ira-full-type:focus-within { border-color:rgba(var(--av-a),.7) }
+.ira-full-type input { flex:1; min-width:0; padding:9px 0; border:0; outline:0; background:transparent; color:inherit; font-size:15px }
+.ira-full-type input::placeholder { color:rgba(246,244,255,.5) }
+.ira-full-send { width:38px; height:38px; flex:none; display:grid; place-items:center; padding:0; border:0; border-radius:50%; background:rgba(var(--av-a),.88); color:#0b0a10; cursor:pointer }
+.ira-full-hush { flex:none; display:inline-flex; align-items:center; gap:6px; padding:11px 16px; border-radius:26px; border:1px solid rgba(255,255,255,.16); background:rgba(255,255,255,.08); cursor:pointer }
+.ira-full-hush[hidden] { display:none }
+@media (max-width:560px) {
+  .ira-full-top { padding:12px 14px 2px }
+  .ira-full-who strong { font-size:19px }
+  .ira-full-bar { flex-wrap:wrap }
+  .ira-full-type { order:-1; flex-basis:100% }
+  .ira-full-talk,.ira-full-hush { flex:1; justify-content:center }
+}
+@media (prefers-reduced-motion:reduce) { .ira-full,.ira-full-sky,.ira-full-talk.is-on { animation:none } }

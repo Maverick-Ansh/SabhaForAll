@@ -180,9 +180,9 @@ function loadImg(src) {
   return entry;
 }
 
-export function avatarAsset(avatarId, frame) {
+export function avatarAsset(avatarId, frame, hd = false) {
   const id = VALID_AV.has(avatarId) ? avatarId : 'ira';
-  return `assets/ira/${id}/${frame}.webp`;
+  return `assets/ira/${id}/${hd ? 'hd/' : ''}${frame}.webp`;
 }
 
 export function stripEmotionTags(text) {
@@ -679,13 +679,23 @@ function gpuRenderer(canvas) {
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
   gl.useProgram(program);
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 10, gl.RGBA8, 512, 512, FRAMES.length);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // The frames' texture is as big as the frames: 512, or 1024 for the HD set a big stage loads. The
+  // rig works in 512 frame units either way (uv = q / 512), so only the detail changes.
+  let tex = null,
+    texSize = 0;
+  function allocFrames(size) {
+    if (tex) gl.deleteTexture(tex);
+    tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, Math.log2(size) + 1, gl.RGBA8, size, size, FRAMES.length);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    texSize = size;
+  }
+  allocFrames(512);
   // Premultiply on the CPU once per companion: browsers disagree on UNPACK_PREMULTIPLY_ALPHA for
   // texture arrays, and straight alpha would bleed the white transparent pixels into the outline.
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -703,6 +713,21 @@ function gpuRenderer(canvas) {
   const scratch = document.createElement('canvas');
   scratch.width = scratch.height = 512;
   const sctx = scratch.getContext('2d', { willReadFrequently: true });
+  let big = null,
+    bctx = null;
+  // A frame's pixels at `size`, premultiplied on the CPU (see below).
+  function pixels(ctx, img, size) {
+    ctx.clearRect(0, 0, size, size);
+    ctx.drawImage(img, 0, 0, size, size);
+    const px = new Uint8Array(ctx.getImageData(0, 0, size, size).data.buffer);
+    for (let j = 0; j < px.length; j += 4) {
+      const a = px[j + 3] / 255;
+      px[j] = px[j] * a + 0.5;
+      px[j + 1] = px[j + 1] * a + 0.5;
+      px[j + 2] = px[j + 2] * a + 0.5;
+    }
+    return px;
+  }
   const U = {};
   for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim'])
     U[k] = gl.getUniformLocation(program, k);
@@ -717,18 +742,20 @@ function gpuRenderer(canvas) {
       return lost;
     },
     upload(images, rig) {
+      const size = images[FRAMES[0]].img.naturalWidth >= 1024 ? 1024 : 512;
+      if (size !== texSize) allocFrames(size);
+      if (size > 512 && (!big || big.width !== size)) {
+        big = document.createElement('canvas');
+        big.width = big.height = size;
+        bctx = big.getContext('2d', { willReadFrequently: true });
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+      // The masks below are measured on 512 frames whatever the texture size.
       const frames = FRAMES.map((k, i) => {
-        sctx.clearRect(0, 0, 512, 512);
-        sctx.drawImage(images[k].img, 0, 0, 512, 512);
-        const px = new Uint8Array(sctx.getImageData(0, 0, 512, 512).data.buffer);
-        for (let j = 0; j < px.length; j += 4) {
-          const a = px[j + 3] / 255;
-          px[j] = px[j] * a + 0.5;
-          px[j + 1] = px[j + 1] * a + 0.5;
-          px[j + 2] = px[j + 2] * a + 0.5;
-        }
-        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-        return px;
+        const px = pixels(size > 512 ? bctx : sctx, images[k].img, size);
+        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return size > 512 ? pixels(sctx, images[k].img, 512) : px;
       });
       gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
       // Frames 1 to 4 are the painted expressions, frame 5 the closed eyes: one mask each, as r and g.
@@ -990,27 +1017,40 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     if (!css) return;
     const size = Math.round(clamp(css * (window.devicePixelRatio || 1), 256, 1024));
     if (canvas.width !== size) canvas.width = canvas.height = size;
+    // A big stage (full screen, or a sharp phone) gets the 1024 frames once.
+    if (wantHd() && shown && !shownHd) load();
   });
   resize.observe(frame);
 
   // Frames for the chosen companion; the GPU keeps showing the previous one until all have loaded.
   let shown = null,
+    shownHd = false,
     rig = faceRig(id),
     images = {},
     loading = 0;
-  function load() {
+  const noHd = new Set();
+  const wantHd = () => renderer.kind === 'gpu' && canvas.width > 640 && !noHd.has(id);
+  function load(hd = wantHd()) {
     const want = id,
       ticket = ++loading;
     const keys = renderer.kind === 'flat' ? [...FRAMES, ...VIS_KEYS.map((v) => 'm_' + v)] : FRAMES;
-    const next = Object.fromEntries(keys.map((k) => [k, loadImg(avatarAsset(want, k))]));
+    const next = Object.fromEntries(keys.map((k) => [k, loadImg(avatarAsset(want, k, hd && FRAMES.includes(k)))]));
     Promise.all(FRAMES.map((k) => next[k].done)).then((ok) => {
-      if (ticket !== loading || !ok.every(Boolean)) return;
+      if (ticket !== loading) return;
+      if (!ok.every(Boolean)) {
+        if (hd) {
+          noHd.add(want); // no HD set for this companion: the 512 one, and no more asking
+          load(false);
+        }
+        return;
+      }
       const swap = () => {
         if (ticket !== loading) return;
         images = next;
         rig = faceRig(want);
         renderer.upload(images, rig);
         shown = want;
+        shownHd = hd;
         canvas.classList.remove('is-swapping');
       };
       if (shown && shown !== want) {

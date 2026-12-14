@@ -84,6 +84,7 @@ export function createIra() {
     poll = 0,
     feedEpoch = 0,
     lastFeed = 0;
+  let full = null; // the full-screen talk overlay while it is open
   let busy = false,
     speaking = false,
     dreaming = false,
@@ -146,6 +147,7 @@ export function createIra() {
     onPoke: () => speak(avatar.intro),
     onEmotion: (v) => {
       emotion.textContent = emotionLabel(v);
+      full?.sync();
     },
   });
   stage.setActive(false);
@@ -219,6 +221,113 @@ export function createIra() {
     role.textContent = avatar.role;
     if (data) chatKey = '';
     Array.from(cast.children).forEach((b, i) => mark(b, AVATAR_LIST[i] === avatar));
+    full?.sync();
+  }
+
+  // Full screen: the companion fills the phone or laptop screen like a video call, her words under her,
+  // with talk, type and stop. The same stage (its GPU frames, its voice) and caption move into the
+  // overlay and back, so nothing reloads; the big stage fetches the HD frames by itself.
+  const fullOpen = button(icon('expand', 15), () => enterFull(), 'is-full-open');
+  fullOpen.title = 'Talk full screen';
+  fullOpen.setAttribute('aria-label', 'Talk full screen');
+  stage.el.append(fullOpen);
+  function enterFull() {
+    if (full || !active) return;
+    const home = stage.el.parentNode,
+      capNext = caption.nextSibling;
+    const fname = h('strong'),
+      frole = small(''),
+      fstate = h('span.ira-full-state'),
+      typed = h('input', { type: 'text', 'aria-label': 'Message', enterkeyhint: 'send', autocomplete: 'off' });
+    const say = () => {
+      const text = typed.value.trim();
+      if (!text || busy) return;
+      typed.value = '';
+      input.value = text;
+      submit().catch(fail);
+    };
+    typed.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        say();
+      }
+    });
+    const talk = button('', () => (micActive && handsFree ? closeMic() : startMic(true)), 'is-primary ira-full-talk');
+    const hush = button([icon('stop', 14), 'Stop'], silence, 'ira-full-hush');
+    const close = button(icon('shrink', 18), () => exitFull(), 'ira-full-close');
+    close.title = 'Leave full screen (Esc)';
+    close.setAttribute('aria-label', 'Leave full screen');
+    const send = button(icon('send', 17), say, 'ira-full-send');
+    send.setAttribute('aria-label', 'Send');
+    const place = h('div.ira-full-stage');
+    const bottom = h(
+      'footer.ira-full-bottom',
+      null,
+      caption,
+      h('div.ira-full-bar', null, talk, h('div.ira-full-type', null, typed, send), hush),
+    );
+    const overlay = h(
+      'div.ira-full',
+      { role: 'dialog', 'aria-modal': 'true' },
+      h('div.ira-full-sky', { 'aria-hidden': 'true' }),
+      h('header.ira-full-top', null, h('div.ira-full-who', null, fname, frole), fstate, close),
+      place,
+      bottom,
+    );
+    place.append(stage.el);
+    document.body.append(overlay);
+    document.documentElement.classList.add('is-ira-full');
+    let lock = null;
+    navigator.wakeLock?.request('screen').then(
+      (l) => (full ? (lock = l) : l.release()),
+      () => {},
+    );
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !document.fullscreenElement) exitFull();
+    };
+    const onFs = () => {
+      if (!document.fullscreenElement && full?.fs) exitFull();
+    };
+    addEventListener('keydown', onKey);
+    document.addEventListener('fullscreenchange', onFs);
+    full = {
+      fs: false,
+      sync() {
+        overlay.dataset.avatar = avatar.id;
+        overlay.dataset.state = stage.getState();
+        overlay.setAttribute('aria-label', avatar.name + ', full screen');
+        fname.textContent = avatar.name;
+        frole.textContent = avatar.role;
+        fstate.textContent = speaking ? emotion.textContent : mood.textContent;
+        typed.placeholder = 'Type to ' + avatar.name + '…';
+        talk.replaceChildren(icon('mic', 18), micActive && handsFree ? 'End call' : 'Talk');
+        mark(talk, micActive && handsFree);
+        hush.hidden = !speaking;
+      },
+      teardown() {
+        removeEventListener('keydown', onKey);
+        document.removeEventListener('fullscreenchange', onFs);
+        lock?.release().catch(() => {});
+        if (document.fullscreenElement === overlay) document.exitFullscreen().catch(() => {});
+        home.insertBefore(caption, capNext); // the stage sat right before the caption
+        home.insertBefore(stage.el, caption);
+        overlay.remove();
+        document.documentElement.classList.remove('is-ira-full');
+      },
+    };
+    full.sync();
+    overlay.requestFullscreen?.({ navigationUI: 'hide' }).then(
+      () => full && (full.fs = true),
+      () => {},
+    );
+    close.focus({ preventScroll: true });
+  }
+  function exitFull() {
+    if (!full) return;
+    const f = full;
+    full = null;
+    f.teardown();
+    fullOpen.focus({ preventScroll: true });
   }
   const services = h('div.is-services');
   const left = h(
@@ -272,6 +381,7 @@ export function createIra() {
             : state;
     stage.setState(state);
     stop.hidden = !speaking;
+    full?.sync();
     send.disabled = busy;
     call.textContent = micActive && handsFree ? 'End hands-free call' : 'Hands-free voice call';
     mark(call, micActive && handsFree);
@@ -765,7 +875,7 @@ export function createIra() {
         context: isInbox ? 'inbox' : undefined,
       });
       const reply = res.message?.text || res.greeting || res.reply;
-      if (active && epoch === voiceEpoch && (handsFree || auto.checked)) speak(reply);
+      if (active && epoch === voiceEpoch && (handsFree || auto.checked || full)) speak(reply);
       else {
         if (active && epoch === voiceEpoch) show(reply);
         resumeCallAfterTurn();
@@ -1676,6 +1786,7 @@ export function createIra() {
         refresh();
         timer = setInterval(refresh, 5000);
       } else {
+        exitFull();
         poll++;
         feedEpoch++;
         closeMic();
