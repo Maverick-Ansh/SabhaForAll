@@ -5,6 +5,7 @@ Anthropic-style /memories + Dreaming consolidation, .ics calendar export, and vo
 from __future__ import annotations
 
 import asyncio
+import base64
 import sys
 import tempfile
 from unittest.mock import patch
@@ -210,6 +211,32 @@ async def run() -> None:
                 assert synth.call_count == 68
                 assert (await cli.post("/api/ira/speak", json={"text": "Hello", "rate": "bad"})).status == 400
             print("PASS  Rate-aware speech cache, eviction and independent acting cues")
+
+            # The voice service sometimes drops the connection before any audio: a retry recovers it,
+            # and a real outage is a clean 503 (the page then falls back to browser speech).
+            with patch("edge_tts.Communicate") as synth:
+                tries = []
+
+                class FlakySpeech:
+                    async def stream(self):
+                        tries.append(1)
+                        if len(tries) < 3:
+                            raise ConnectionError("closed before audio (1006)")
+                        yield {"type": "audio", "data": b"mp3-after-retry"}
+
+                synth.return_value = FlakySpeech()
+                sp = await (await cli.post("/api/ira/speak", json={"text": "Retry me please", "sync": True})).json()
+                assert base64.b64decode(sp["audio_b64"]) == b"mp3-after-retry" and len(tries) == 3, tries
+
+                class DeadSpeech:
+                    async def stream(self):
+                        raise ConnectionError("service down")
+                        yield {}
+
+                synth.return_value = DeadSpeech()
+                res = await cli.post("/api/ira/speak", json={"text": "Nobody home", "sync": True})
+                assert res.status == 503 and "voice" in (await res.json())["error"], await res.text()
+            print("PASS  Neural voice retries dropped connections; outage is a clean 503")
 
             secret = "unique-secret-1234"
             url = "https://example.invalid/" + secret

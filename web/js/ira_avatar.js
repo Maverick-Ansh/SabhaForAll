@@ -443,11 +443,14 @@ void main() {
     edge = gUp - h;
   } else {
     float lipT = 14. * s, chin = geo.y;
-    float jaw = reach * 0.7 * exp(-pow(dx / (1.6 * hw), 2.));
+    // The jaw drop stays on the chin: flat across it, gone by 1.6 mouth half-widths, and it ends at the
+    // chin's edge. A wide falloff slid the cheeks and the jawline up to the ears down with every vowel, so
+    // the whole face looked to swell while she talked.
+    float jaw = reach * 0.6 * exp(-pow(dx / (1.2 * hw), 4.));
     float ds = max(v - gDn, 0.);
     for (int i = 0; i < 6; i++) {
       float D = mix(gDn, jaw, smoothstep(0., lipT, ds)) * mix(1., 0.5, smoothstep(lipT, chin, ds))
-              * (1. - smoothstep(chin - 2. * s, chin + 14. * s, ds));
+              * (1. - smoothstep(chin - 2. * s, chin + 6. * s, ds));
       ds = mix(ds, max(v - D, 0.), 0.7);
     }
     q.y = sy + ds;

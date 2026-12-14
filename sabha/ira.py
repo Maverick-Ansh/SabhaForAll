@@ -2034,28 +2034,42 @@ class IraManager:
         except ImportError:
             raise ApiError(503, "edge-tts not installed on box") from None
 
-        comm = edge_tts.Communicate(clean, voice=v, rate=rate, boundary="WordBoundary")
-        buf = bytearray()
-        word_bounds: list[dict] = []
-        sent_bounds: list[dict] = []
-        async for chunk in comm.stream():
-            ctype = chunk.get("type")
-            if ctype == "audio" and chunk.get("data"):
-                buf.extend(chunk["data"])
-            elif ctype == "WordBoundary":
-                word_bounds.append({
-                    "t": round(float(chunk.get("offset") or 0) / 10000.0),
-                    "d": max(40, round(float(chunk.get("duration") or 0) / 10000.0)),
-                    "text": str(chunk.get("text") or ""),
-                })
-            elif ctype == "SentenceBoundary":
-                sent_bounds.append({
-                    "t": round(float(chunk.get("offset") or 0) / 10000.0),
-                    "d": max(150, round(float(chunk.get("duration") or 0) / 10000.0)),
-                    "text": str(chunk.get("text") or ""),
-                })
+        # The voice service now and then closes the connection before any audio (close code 1006, rate
+        # limits under bursts). A fresh connection almost always works, and failing a clause would make the
+        # browser finish the sentence in its own robotic voice, so try three times before giving up.
+        failure = "neural voice returned empty audio"
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(0.3 * attempt)
+            buf = bytearray()
+            word_bounds: list[dict] = []
+            sent_bounds: list[dict] = []
+            try:
+                comm = edge_tts.Communicate(clean, voice=v, rate=rate, boundary="WordBoundary")
+                async for chunk in comm.stream():
+                    ctype = chunk.get("type")
+                    if ctype == "audio" and chunk.get("data"):
+                        buf.extend(chunk["data"])
+                    elif ctype == "WordBoundary":
+                        word_bounds.append({
+                            "t": round(float(chunk.get("offset") or 0) / 10000.0),
+                            "d": max(40, round(float(chunk.get("duration") or 0) / 10000.0)),
+                            "text": str(chunk.get("text") or ""),
+                        })
+                    elif ctype == "SentenceBoundary":
+                        sent_bounds.append({
+                            "t": round(float(chunk.get("offset") or 0) / 10000.0),
+                            "d": max(150, round(float(chunk.get("duration") or 0) / 10000.0)),
+                            "text": str(chunk.get("text") or ""),
+                        })
+            except Exception as e:  # edge_tts raises its own errors and aiohttp/socket ones
+                failure = f"{type(e).__name__}: {short(str(e), 160)}"
+                continue
+            if buf:
+                break
         if not buf:
-            raise ApiError(502, "neural voice returned empty audio")
+            log.warning("ira voice %s failed after 3 tries: %s", v, failure)
+            raise ApiError(503, "The neural voice did not answer. Try again in a moment.")
         audio = {"ok": True, "voice": v, "mime": "audio/mpeg", "rate": rate, "text": clean,
                  "audio_b64": base64.b64encode(buf).decode("ascii")}
         self._speech_cache[key] = (audio, word_bounds, sent_bounds)
