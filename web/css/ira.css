@@ -6,6 +6,11 @@
 .ira-av-badge[data-avatar=diya] { --av-a:251,191,36; --av-b:249,115,22 }
 .ira-av-badge[data-avatar=chloe] { --av-a:99,102,241; --av-b:56,189,248 }
 .ira-av-badge[data-avatar=sora] { --av-a:232,121,249; --av-b:34,211,238 }
+.ira-av-badge[data-avatar=maya] { --av-a:253,164,175; --av-b:251,191,36 }
+.ira-av-badge[data-avatar=zara] { --av-a:52,211,153; --av-b:163,230,53 }
+.ira-av-badge[data-avatar=meera] { --av-a:251,146,60; --av-b:225,29,72 }
+.ira-av-badge[data-avatar=elena] { --av-a:148,163,184; --av-b:45,212,191 }
+.ira-av-badge[data-avatar=tara] { --av-a:59,130,246; --av-b:125,211,252 }
 .ira-av-badge img { width:100%; height:100%; object-fit:cover }
 .ira-view { overflow:auto; overscroll-behavior:contain; --soft:rgba(var(--ink-rgb),.045) }
 .is-studio { max-width:1530px; height:100%; margin:auto; display:grid; grid-template-columns:clamp(336px,30vw,424px) minmax(0,1fr); padding:clamp(12px,2vw,32px); gap:clamp(20px,3vw,52px) }
@@ -45,6 +50,11 @@
 .ira-stage[data-avatar=diya] { --av-a:251,191,36; --av-b:249,115,22; --av-c:244,114,182 }
 .ira-stage[data-avatar=chloe] { --av-a:99,102,241; --av-b:56,189,248; --av-c:165,180,252 }
 .ira-stage[data-avatar=sora] { --av-a:232,121,249; --av-b:34,211,238; --av-c:139,92,246 }
+.ira-stage[data-avatar=maya] { --av-a:253,164,175; --av-b:251,191,36; --av-c:254,215,170 }
+.ira-stage[data-avatar=zara] { --av-a:52,211,153; --av-b:163,230,53; --av-c:94,234,212 }
+.ira-stage[data-avatar=meera] { --av-a:251,146,60; --av-b:225,29,72; --av-c:253,186,116 }
+.ira-stage[data-avatar=elena] { --av-a:148,163,184; --av-b:45,212,191; --av-c:203,213,225 }
+.ira-stage[data-avatar=tara] { --av-a:59,130,246; --av-b:125,211,252; --av-c:191,219,254 }
 .ira-stage::before,.ira-stage::after { content:""; position:absolute; inset:5%; border-radius:50%; z-index:-2; pointer-events:none; transition:background .45s ease, border-color .45s ease }
 .ira-stage::before { background:radial-gradient(ellipse at 74% 26%,rgba(var(--av-b),.26),transparent 58%),radial-gradient(ellipse at 26% 68%,rgba(var(--av-a),.28),transparent 70%),radial-gradient(circle at 50% 50%,rgba(var(--av-c),.14),transparent 62%); box-shadow:0 0 64px rgba(var(--av-a),.18), inset 0 0 42px rgba(var(--av-b),.16); border:1px solid rgba(var(--av-b),.28); transform:scale(calc(1 + var(--pulse)*.09 + var(--band0)*.055)) }
 .ira-stage::after { inset:1%; border:1px solid rgba(var(--av-a),.62); box-shadow:0 0 22px rgba(var(--av-b),.44); opacity:min(1,calc(.32 + var(--pulse)*.68 + var(--band2)*.4)); transform:scale(calc(1 + var(--pulse)*.075 + var(--band1)*.05)) }
@@ -61,7 +71,8 @@
 .is-caption { width:100%; background:rgba(var(--glass-rgb),.52); border:1px solid var(--line); padding:10px 15px; font-size:13px; line-height:1.5; max-height:85px; overflow:auto; border-radius:16px; backdrop-filter:blur(14px); text-align:center; margin-top:-15px; overflow-wrap:anywhere }
 .is-caption:empty { visibility:hidden; min-height:42px }
 .is-cast,.is-audio,.is-services { display:flex; align-items:center; width:100%; gap:5px; justify-content:center }
-.is-cast button { flex:1; flex-direction:column; border:none; background:transparent; color:var(--ink-2); font-size:11px; padding:7px 2px; border-radius:15px }
+.is-cast { flex-wrap:wrap; row-gap:2px }
+.is-cast button { flex:0 0 calc(20% - 4px); min-width:0; flex-direction:column; border:none; background:transparent; color:var(--ink-2); font-size:11px; padding:7px 2px; border-radius:15px }
 .is-cast .is-on .ira-av { box-shadow:0 0 0 2px var(--paper),0 0 0 3px var(--lilac) }
 /* Expression chips: one scrolling row so the presence column stays short. */
 .is-moods { display:flex; gap:5px; width:100%; overflow-x:auto; scrollbar-width:none; padding:2px 10px; mask-image:linear-gradient(90deg,transparent,black 18px,black calc(100% - 18px),transparent) }

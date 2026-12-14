@@ -44,6 +44,44 @@ export const AVATAR_LIST = [
     intro:
       '[excited] Yo! Sora reporting in! [focused] Let us tear through some code, scout the web, [playful] and ship fast!',
   },
+  {
+    id: 'maya',
+    name: 'Maya',
+    role: 'Life Concierge',
+    voice: 'en-US-JennyNeural',
+    intro: '[happy] Hi, I am Maya! [warm] Tell me what your day needs, [excited] and I will line up every errand and plan.',
+  },
+  {
+    id: 'zara',
+    name: 'Zara',
+    role: 'Research Partner',
+    voice: 'en-GB-LibbyNeural',
+    intro:
+      '[playful] Zara here. [curious] Hand me a paper or a big question, [focused] and I will dig until we have the answer.',
+  },
+  {
+    id: 'meera',
+    name: 'Meera',
+    role: 'Operations Chief',
+    voice: 'en-US-MichelleNeural',
+    intro:
+      '[warm] Good to meet you, I am Meera. [focused] Point me at your agents and machines, [proud] and I will keep everything running.',
+  },
+  {
+    id: 'elena',
+    name: 'Elena',
+    role: 'Focus Coach',
+    voice: 'en-AU-NatashaNeural',
+    intro: '[warm] Hey, Elena here. [focused] Let us set your priorities, [happy] and I will keep you on track all week.',
+  },
+  {
+    id: 'tara',
+    name: 'Tara',
+    role: 'Deal Closer',
+    voice: 'en-IE-EmilyNeural',
+    intro:
+      '[excited] Hiya, I am Tara! [think] Give me anything to shop, compare, or book, [playful] and I will find you the best deal.',
+  },
 ];
 
 // Face geometry in 512-px frame space, measured on each idle frame:
@@ -55,6 +93,12 @@ const FACE = {
   diya: { seam: [[230.5, 231], [259.2, 237.8], [288, 230.8]], eyes: [[228.2, 181], [291.2, 181]], brows: [[221, 150], [295, 150]], chin: 34 },
   chloe: { seam: [[228, 172.9], [251.5, 173.8], [275, 163.3]], eyes: [[222.2, 127.6], [279.2, 122.6]], brows: [[214.2, 103.6], [274, 95.5]], chin: 27 },
   sora: { seam: [[235, 189], [258.5, 190.1], [282, 179.4]], eyes: [[230.2, 145.2], [283.2, 139.2]], brows: [[222, 121.8], [281, 113.5]], chin: 28 },
+  // Measured from 203-point face landmarks on each idle frame (scripts/ira_companion_build.py).
+  maya: { seam: [[219.3, 189], [248.6, 204.9], [278.2, 198.4]], eyes: [[227.9, 145.6], [284.2, 154.3]], brows: [[225.9, 112.7], [297.1, 125.2]], chin: 36 },
+  zara: { seam: [[226.7, 209], [250.4, 216.9], [275.7, 211.4]], eyes: [[226.1, 158.4], [286.1, 161.8]], brows: [[221.3, 119.9], [295, 124]], chin: 26 },
+  meera: { seam: [[227.3, 259.7], [263.3, 268], [284, 262.6]], eyes: [[220.8, 196.5], [290.8, 199.5]], brows: [[222.5, 162], [299.3, 167.6]], chin: 37 },
+  elena: { seam: [[227.7, 207], [254.6, 212.8], [281.1, 206.8]], eyes: [[225.7, 160.7], [285.7, 159.5]], brows: [[221.6, 128.1], [289.5, 128.8]], chin: 30 },
+  tara: { seam: [[235.6, 201.4], [259.1, 207.3], [287.9, 194]], eyes: [[227.4, 154.4], [286.3, 145.6]], brows: [[216.3, 118.4], [280.2, 111.4]], chin: 31 },
 };
 // Signature rim-light tint per companion (linear RGB for the shader).
 const RIMS = {
@@ -63,6 +107,11 @@ const RIMS = {
   diya: [0.98, 0.72, 0.26],
   chloe: [0.42, 0.64, 0.99],
   sora: [0.92, 0.45, 0.98],
+  maya: [0.99, 0.66, 0.62],
+  zara: [0.3, 0.86, 0.62],
+  meera: [0.98, 0.52, 0.3],
+  elena: [0.6, 0.82, 0.86],
+  tara: [0.4, 0.66, 1.0],
 };
 
 // Moods the companions can act. `frames` blends the painted expression frames; the rest drives the rig:
@@ -796,6 +845,11 @@ const DEFAULT_PATCHES = {
   diya: { x: 201, y: 196 },
   chloe: { x: 195, y: 136 },
   sora: { x: 201, y: 151 },
+  maya: { x: 193, y: 167 },
+  zara: { x: 194, y: 179 },
+  meera: { x: 207, y: 230 },
+  elena: { x: 199, y: 175 },
+  tara: { x: 203, y: 169 },
 };
 
 function clauses(text) {

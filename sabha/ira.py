@@ -59,6 +59,8 @@ IRA_VOICES = [
     {"id": "en-AU-NatashaNeural", "label": "Natasha · Breezy Aussie"},
     {"id": "en-US-MichelleNeural", "label": "Michelle · Calm & Soothing"},
     {"id": "en-GB-LibbyNeural", "label": "Libby · Cheerful British"},
+    {"id": "en-US-JennyNeural", "label": "Jenny · Friendly & Upbeat"},
+    {"id": "en-IE-EmilyNeural", "label": "Emily · Bright Irish"},
 ]
 VALID_VOICE_IDS = {v["id"] for v in IRA_VOICES}
 
@@ -73,6 +75,16 @@ IRA_AVATARS = [
      "vibe": "Crisp British wit, organized strategist, loves deep research and clean plans."},
     {"id": "sora", "name": "Sora", "role": "Tech Wingwoman", "voice": "en-US-AriaNeural",
      "vibe": "High-energy, code-obsessed builder companion who loves repos, papers, and shipping fast."},
+    {"id": "maya", "name": "Maya", "role": "Life Concierge", "voice": "en-US-JennyNeural",
+     "vibe": "Sunny, caring planner who keeps your errands, plans, and people in sync."},
+    {"id": "zara", "name": "Zara", "role": "Research Partner", "voice": "en-GB-LibbyNeural",
+     "vibe": "Cool-headed, curious researcher who reads the papers so you do not have to."},
+    {"id": "meera", "name": "Meera", "role": "Operations Chief", "voice": "en-US-MichelleNeural",
+     "vibe": "Composed, precise operator who runs your agents, GPUs, and workflows like clockwork."},
+    {"id": "elena", "name": "Elena", "role": "Focus Coach", "voice": "en-AU-NatashaNeural",
+     "vibe": "Calm, encouraging coach who guards your focus, habits, and deadlines."},
+    {"id": "tara", "name": "Tara", "role": "Deal Closer", "voice": "en-IE-EmilyNeural",
+     "vibe": "Bold, quick-witted negotiator who compares every option and lands you the best deal."},
 ]
 VALID_AVATAR_IDS = {a["id"] for a in IRA_AVATARS}
 
