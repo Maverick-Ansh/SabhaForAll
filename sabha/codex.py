@@ -45,9 +45,9 @@ HUES = ("sky", "mint", "lilac", "sun", "rose", "coral")
 ROLES = ("setup", "io", "data", "model", "patch", "compute", "control", "metric", "eval", "output", "comment")
 REL_KINDS = ("feeds", "patches", "configures", "defines", "invokes", "evaluates", "validates", "reuses", "contrasts")
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0.15}
-LINE_CHUNK = 22          # tuned for vLLM continuous batching: high parallelism, low tail latency, zero truncation
+LINE_CHUNK = 16          # tuned for vLLM --max-num-seqs 8 continuous batching: zero truncation retries, 16+ parallel waves across 2 GPUs
 BLOCK_CHUNK = 140        # parallel Pass-1 windows snapped to function/class boundaries
-SLOTS_PER_MODEL = 12     # concurrent requests per GPU (vLLM batches 12-16 seqs with near-constant decode speed)
+SLOTS_PER_MODEL = 8      # matches vLLM --max-num-seqs 8 so overflow balances cleanly across GPUs
 SEATS = ("auto", "deep", "reader")
 BIG_PASS2_BLOCKS = 80    # above this, Pass 2 groups files/packages into systems first, then relates blocks per system
 MEGA_LINES = 25_000      # above this (up to 1.5M LOC), auto-tiers: deep LLM on core hubs + static AST + package LLM
@@ -1460,7 +1460,7 @@ class CodexManager:
                         ctx_after="\n".join(f"L{x['n']}: {x['text']}" for x in ctx_after) or "(end)",
                         example_n=lines[0]["n"],
                     )
-                    parsed = await self._call(art, "line_explainer", LINE_SYSTEM, prompt, min(3200, 76 * len(lines) + 260))
+                    parsed = await self._call(art, "line_explainer", LINE_SYSTEM, prompt, min(3600, 120 * len(lines) + 320))
                     out: dict[int, dict] = {}
                     if isinstance(parsed, dict) and isinstance(parsed.get("lines"), list):
                         for item in parsed["lines"]:
@@ -1903,10 +1903,10 @@ class CodexManager:
                 max_mb=max_mb,
                 target_rels=target_rels,
                 roles_rule=('For each block, include a 1-sentence "block_roles" entry (how it fits the wider codebase).'
-                            if len(blocks) <= 45 else
-                            'Leave "block_roles" empty ({}): Pass 3 writes them. Keep the answer short enough to finish.'),
+                            if len(blocks) <= 12 else
+                            'Leave "block_roles" empty ({}): Pass 3 writes them in parallel across GPUs. Keep the answer concise and fast.'),
             )
-            parsed = await self._call(art, "architect", PASS2_SYSTEM, prompt, 5000, borrow=True)
+            parsed = await self._call(art, "architect", PASS2_SYSTEM, prompt, 3600, borrow=True)
         self._apply_pass2(art, parsed)
         if big and art["multiblocks"]:
             await self._pass2_relations(art)
