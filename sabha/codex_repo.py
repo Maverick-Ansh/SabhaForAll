@@ -37,13 +37,13 @@ from .util import ApiError
 
 log = logging.getLogger("sabha.codex.repo")
 
-MAX_FILE_BYTES = 400_000        # bigger files are listed but cannot be picked
-MAX_LIST = 25_000               # files listed at most (huge monorepos are cut, and say so)
-MAX_PICK_FILES = 300
-MAX_TOTAL_LINES = 60_000        # everything picked (overview + line by line)
-MAX_EXPLAIN_LINES = 12_000      # line-by-line share of it
-SUGGEST_LINES = 5_000
-SUGGEST_FILES = 36
+MAX_FILE_BYTES = 500_000        # bigger single files are listed but skipped (minified/generated bundles)
+MAX_LIST = 150_000              # files listed at most (massive monorepos supported)
+MAX_PICK_FILES = 5_000
+MAX_TOTAL_LINES = 1_500_000     # up to 1.5M lines in one analysis (auto-tiered above 25k LOC)
+MAX_EXPLAIN_LINES = 100_000     # line-by-line share of it (any other file can be explained on demand)
+SUGGEST_LINES = 8_000
+SUGGEST_FILES = 48
 CACHE_SECONDS = 1800
 
 URL_RE = re.compile(
@@ -438,7 +438,7 @@ class RepoCache:
                 log.info("raw fetch failed for %s: %s", p, e)
                 return p, None
 
-        with ThreadPoolExecutor(8) as ex:
+        with ThreadPoolExecutor(16) as ex:
             return {p: t for p, t in ex.map(one, paths) if t is not None}
 
     # ------------------------------------------------------------ the document Codex analyses

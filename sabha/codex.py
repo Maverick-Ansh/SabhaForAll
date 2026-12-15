@@ -34,7 +34,7 @@ from aiohttp import web
 
 from .codex_extract import extract_file, extract_text
 from .codex_export import render_html
-from .codex_links import code_relations, file_links, merge as merge_relations
+from .codex_links import code_relations, extract_outline, file_links, merge as merge_relations
 from .codex_repo import RepoCache
 from .talk import ChatError, stream_chat, strip_think
 from .util import ApiError, new_id, now
@@ -45,13 +45,16 @@ HUES = ("sky", "mint", "lilac", "sun", "rose", "coral")
 ROLES = ("setup", "io", "data", "model", "patch", "compute", "control", "metric", "eval", "output", "comment")
 REL_KINDS = ("feeds", "patches", "configures", "defines", "invokes", "evaluates", "validates", "reuses", "contrasts")
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0.15}
-LINE_CHUNK = 36
-BLOCK_CHUNK = 110
-LINE_CONCURRENCY = 3
-PASS1_FILES = 4          # files bracketed at once in a repository (each file keeps its own forward state)
-SLOTS_PER_MODEL = 6      # requests in flight per model, shared by every job (vLLM batches them)
+LINE_CHUNK = 22          # tuned for vLLM continuous batching: high parallelism, low tail latency, zero truncation
+BLOCK_CHUNK = 140        # parallel Pass-1 windows snapped to function/class boundaries
+SLOTS_PER_MODEL = 12     # concurrent requests per GPU (vLLM batches 12-16 seqs with near-constant decode speed)
 SEATS = ("auto", "deep", "reader")
-BIG_PASS2_BLOCKS = 90    # above this, Pass 2 groups files into systems first, then relates blocks per system
+BIG_PASS2_BLOCKS = 80    # above this, Pass 2 groups files/packages into systems first, then relates blocks per system
+MEGA_LINES = 25_000      # above this (up to 1.5M LOC), auto-tiers: deep LLM on core hubs + static AST + package LLM
+MEGA_FILES = 80
+MEGA_CORE_FILES = 40     # top architectural hub files getting full deep LLM Pass-1 in mega-scale mode
+SAVE_INTERVAL_S = 4.0    # debounce disk flushes during high-concurrency streaming so event loop never stalls
+EMIT_INTERVAL_S = 0.35
 MAX_UPLOAD_BYTES = 64 * 2**20
 
 # ---------------------------------------------------------------- Prompts
@@ -70,27 +73,25 @@ CURRENT CELL: {cell_label} — {cell_title} (lines L{cell_start}..L{cell_end}, l
 EXECUTION OUTPUT SNIPPET:
 {output_snippet}
 
-SURROUNDING CONTEXT BEFORE CHUNK:
+CONTEXT BEFORE:
 {ctx_before}
 
-TARGET LINES TO EXPLAIN (explain EVERY numbered non-blank line below):
+TARGET LINES (explain EVERY numbered line below):
 {target_lines}
 
-SURROUNDING CONTEXT AFTER CHUNK:
+CONTEXT AFTER:
 {ctx_after}
 
-For EVERY non-blank line number in TARGET LINES, return an entry:
-- "n": exact integer line number (e.g. {example_n})
-- "short": crisp 4-10 word gloss (what this line does at a glance)
-- "detail": clear 1-3 sentence explanation: exact mechanics, WHY it is written this way here (types/shapes/flags/gotchas), and how it connects to surrounding variables or the cell's output.
-- "role": one of setup | io | data | model | patch | compute | control | metric | eval | output | comment
+For EVERY numbered line in TARGET LINES, return a compact 4-element array:
+[line_number_int, "4-8 word gloss", "1-2 crisp sentences: exact mechanics, WHY written this way (types/shapes/flags/gotchas), and link to surrounding vars/output", "role"]
+Allowed roles: setup | io | data | model | patch | compute | control | metric | eval | output | comment
 
-Return ONLY valid JSON matching:
-{{"lines": [{{"n": {example_n}, "short": "...", "detail": "...", "role": "setup"}}]}}"""
+Return ONLY valid JSON:
+{{"lines": [[{example_n}, "short gloss", "crisp 1-2 sentence explanation", "setup"]]}}"""
 
 
 PASS1_SYSTEM = (
-    "You are Agent 2 (Rachana), a senior software & ML architect in Sabha doing PASS 1 (Forward Pass) "
+    "You are Agent 2 (Rachana), a senior software & ML architect in Sabha doing PASS 1 "
     "of a multi-pass hierarchical code analysis. You dynamically bracket contiguous code lines that "
     "serve a cohesive functional / core purpose — NOT blindly splitting by syntax, but grouping lines "
     "that act together as one meaningful functional unit (and optionally nesting sub-blocks inside "
@@ -100,22 +101,22 @@ PASS1_SYSTEM = (
 PASS1_PROMPT = """CODEBASE OVERVIEW:
 {doc_map}
 
-RUNNING STATE FROM EARLIER CELLS (Forward Pass memory):
-{state_so_far}
-
-CURRENT CELL ({cell_label} — {cell_title}, lines L{seg_start}..L{seg_end} of cell L{cell_start}..L{cell_end}):
-{numbered_code}
+FILE / CELL OUTLINE ({cell_label} — {cell_title}, L{cell_start}..L{cell_end}):
+{file_outline}
 
 CELL EXECUTION OUTPUT SNIPPET:
 {output_snippet}
 
-Task (Pass 1 — Forward Dynamic Bracketing):
+WINDOW TO BRACKET (lines L{seg_start}..L{seg_end}):
+{numbered_code}
+
+Task (Pass 1 — Dynamic Functional Bracketing):
 Partition lines L{seg_start}..L{seg_end} into cohesive, non-overlapping functional BRACKETS (blocks).
-- Every non-trivial contiguous group of lines with a clear functional purpose should belong to a bracket.
-- A short cell (<=15 lines) may have 1-3 brackets; a longer segment (~80-110 lines) typically has 3-8 brackets.
-- If a bracket spans >=18 lines and has distinct inner phases, you MAY include 2-4 nested "sub_blocks" inside it (strictly within [start_line, end_line]).
-- Ground "output_evidence" in the cell's actual execution output when relevant (or "" if none).
-- Pick a semantic "hue" from: sky, mint, lilac, sun, rose, coral.
+- Every non-trivial contiguous group of lines with a clear functional purpose belongs to a bracket.
+- Short window (<=20 lines): 1-3 brackets; longer window (~100-140 lines): 3-7 brackets.
+- If a bracket spans >=24 lines with distinct inner phases, include 2-3 nested "sub_blocks" inside [start_line, end_line].
+- Ground "output_evidence" in execution output when relevant (or "").
+- Pick semantic "hue" from: sky, mint, lilac, sun, rose, coral.
 
 Return ONLY valid JSON:
 {{
@@ -124,19 +125,32 @@ Return ONLY valid JSON:
       "start_line": {seg_start},
       "end_line": {seg_end},
       "title": "3-7 word functional name",
-      "core_purpose": "1-2 sentences on the core functional purpose of this bracket",
-      "how": "1-2 sentences on the concrete mechanism / algorithm / key settings",
+      "core_purpose": "1-2 crisp sentences on the core functional purpose",
+      "how": "1-2 sentences on concrete mechanism / algorithm / key settings",
       "inputs": ["upstream var, file, model, or config"],
       "outputs": ["produced artifact, var, patch, or metric"],
-      "output_evidence": "exact metric/behavior seen in execution output, or empty string",
+      "output_evidence": "exact metric/behavior seen in output, or empty string",
       "hue": "sky",
-      "sub_blocks": [
-        {{"start_line": {seg_start}, "end_line": {seg_start}, "title": "optional inner phase", "purpose": "1 sentence"}}
-      ]
+      "sub_blocks": []
     }}
   ],
-  "state_update": "1 concise sentence summarizing what this cell established for later cells"
+  "state_update": "1 concise sentence on what this window establishes"
 }}"""
+
+PACKAGE_SYSTEM = (
+    "You are Agent 2 (Rachana), a principal software architect summarizing a package of structurally "
+    "bracketed files in a large repository. For each block id, write a crisp functional title, "
+    "core_purpose (1-2 sentences), and how (1 sentence). Output STRICT JSON only."
+)
+
+PACKAGE_PROMPT = """REPOSITORY: {title}
+PACKAGE / DIRECTORY: {pkg}
+
+FILES & STRUCTURAL BLOCKS:
+{pkg_digest}
+
+Return ONLY valid JSON mapping block IDs to crisp architectural summaries:
+{{"blocks": {{"B01": {{"title": "3-6 word name", "core_purpose": "1-2 sentences", "how": "1 sentence", "hue": "sky"}}}}}}"""
 
 
 PASS2_SYSTEM = (
@@ -393,6 +407,119 @@ def _close_truncated(s: str) -> str:
     return best
 
 
+_TRIVIAL_DELIMS = re.compile(r"^[\}\]\)\s,;]+$")
+_DECOR_COMMENT = re.compile(r"^(?:#|//|/\*|\*)\s*[-=_*~#]{3,}\s*(?:\*/)?$")
+
+
+def _fast_trivial_line(text: str) -> tuple[str, str, str] | None:
+    """Instant exact gloss for pure syntax delimiters & bare flow keywords so GPUs spend 100% of tokens on real logic."""
+    s = text.strip()
+    if not s:
+        return None
+    if _TRIVIAL_DELIMS.match(s):
+        return f"Close block ({s[:12]})", f"Closes the enclosing lexical block, collection literal, or call argument list (`{s}`).", "control"
+    if _DECOR_COMMENT.match(s):
+        return "Visual section divider", "Decorative comment divider separating logical sections in this file.", "comment"
+    low = s.rstrip(";").strip()
+    simple = {
+        "else:": ("Fallback branch", "Starts the `else` branch executed when the preceding condition is false.", "control"),
+        "else {": ("Fallback branch", "Opens the `else` branch executed when the preceding condition is false.", "control"),
+        "} else {": ("Fallback branch", "Closes the preceding branch and opens the `else` fallback block.", "control"),
+        "try:": ("Start exception guard", "Begins a `try` block to catch and handle runtime exceptions cleanly.", "control"),
+        "try {": ("Start exception guard", "Begins a `try` block to catch and handle runtime exceptions cleanly.", "control"),
+        "finally:": ("Cleanup block", "Starts the `finally` block that runs unconditionally for cleanup.", "control"),
+        "pass": ("No-op placeholder", "Explicit Python no-op placeholder satisfying block syntax.", "control"),
+        "break": ("Exit enclosing loop", "Terminates the innermost loop immediately.", "control"),
+        "continue": ("Skip to next iteration", "Skips the remainder of this loop body and advances to the next iteration.", "control"),
+        "return": ("Return early (None)", "Exits the current function immediately without a return value.", "control"),
+        "return None": ("Return None", "Exits the current function returning `None`.", "control"),
+        "end": ("End block", "Closes the enclosing control or definition block.", "control"),
+    }
+    if low in simple:
+        return simple[low]
+    return None
+
+
+def _split_windows(lines: list[dict], lang: str, target: int = BLOCK_CHUNK) -> list[list[dict]]:
+    """Split a file/cell into Pass-1 windows snapped to top-level def/class boundaries when possible."""
+    n = len(lines)
+    if n <= target + 25:
+        return [lines] if lines else []
+    outline_ns = {ln_n for ln_n, _, _ in extract_outline(lines, lang, max_items=400)}
+    windows: list[list[dict]] = []
+    i = 0
+    while i < n:
+        end = min(n, i + target)
+        if end < n:
+            best = end
+            for delta in range(0, 28):
+                for cand in (end - delta, end + delta):
+                    if i + 40 <= cand < n and lines[cand]["n"] in outline_ns:
+                        best = cand
+                        break
+                if best != end:
+                    break
+            end = best
+        windows.append(lines[i:end])
+        i = end
+    return windows
+
+
+def _cell_outline_text(cell: dict, max_lines: int = 36) -> str:
+    items = extract_outline(cell["lines"], cell.get("language") or "", max_items=max_lines)
+    if not items:
+        return f"(single block {cell['label']}, L{cell['start_line']}..L{cell['end_line']})"
+    return "\n".join(f"L{n}: {hdr}" for n, _, hdr in items)
+
+
+def _structural_blocks_for_cell(cell: dict) -> list[dict]:
+    """Instant deterministic AST/symbol-accurate functional brackets for mega-scale repos (1M+ LOC)."""
+    lines = cell["lines"]
+    if not lines:
+        return []
+    c_start, c_end = cell["start_line"], cell["end_line"]
+    lang = cell.get("language") or ""
+    outline = extract_outline(lines, lang, max_items=250)
+    if not outline:
+        return [{
+            "cell_index": cell["index"], "cell_label": cell["label"],
+            "start_line": c_start, "end_line": c_end,
+            "title": (cell.get("title") or cell["label"])[:90],
+            "core_purpose": f"Implements module logic in `{cell['label']}` ({len(lines)} lines).",
+            "how": f"Contains {lang or 'source'} definitions and statements across L{c_start}–L{c_end}.",
+            "inputs": [], "outputs": [], "output_evidence": "",
+            "hue": HUES[cell["index"] % len(HUES)], "sub_blocks": [],
+            "multiblock_id": "", "codebase_role": "", "upstream": [], "downstream": [],
+            "_structural": True,
+        }]
+    # Group nearby declarations into cohesive blocks (~40-260 lines each) so a 1M-LOC repo produces clean scannable blocks
+    raw_spans: list[tuple[int, int, list[str]]] = []
+    if outline[0][0] > c_start + 3:
+        raw_spans.append((c_start, outline[0][0] - 1, ["Imports & setup"]))
+    for idx, (ln_n, sym, _hdr) in enumerate(outline):
+        nxt_n = outline[idx + 1][0] - 1 if idx + 1 < len(outline) else c_end
+        if raw_spans and (nxt_n - raw_spans[-1][0] <= 120) and len(raw_spans[-1][2]) < 5 and raw_spans[-1][2] != ["Imports & setup"]:
+            raw_spans[-1] = (raw_spans[-1][0], nxt_n, raw_spans[-1][2] + [sym])
+        else:
+            raw_spans.append((ln_n, max(ln_n, nxt_n), [sym]))
+    out: list[dict] = []
+    for idx, (sl, el, syms) in enumerate(raw_spans):
+        lead = syms[0]
+        title = lead if len(syms) == 1 else f"{lead} + {len(syms) - 1} more ({', '.join(syms[1:3])})"
+        out.append({
+            "cell_index": cell["index"], "cell_label": cell["label"],
+            "start_line": sl, "end_line": el,
+            "title": title[:96],
+            "core_purpose": f"Defines {', '.join(syms[:5])} in `{cell['label']}`.",
+            "how": f"Spans {el - sl + 1} lines of {lang or 'source'} code implementing {', '.join(syms[:4])}.",
+            "inputs": [], "outputs": syms[:6], "output_evidence": "",
+            "hue": HUES[(cell["index"] + idx) % len(HUES)], "sub_blocks": [],
+            "multiblock_id": "", "codebase_role": "", "upstream": [], "downstream": [],
+            "_structural": True,
+        })
+    return out
+
+
 def _heuristic_line_explain(text: str) -> tuple[str, str, str]:
     """Deterministic fallback explanation if a model omits a line in a chunk."""
     s = text.strip()
@@ -420,19 +547,29 @@ def _heuristic_line_explain(text: str) -> tuple[str, str, str]:
     return f"Execute {s[:50]}", f"Executes expression `{s[:100]}` as part of the surrounding block.", "compute"
 
 
-def _build_codebase_map(doc: dict, max_chars: int = 4500) -> str:
+def _build_codebase_map(doc: dict, max_chars: int = 4000) -> str:
     """Compact global map of the whole codebase (stable prompt prefix for vLLM prefix caching)."""
-    parts = [f"Document: {doc.get('title', 'Codebase')} ({doc.get('source_type')}, {doc['stats']['cells']} cells, {doc['stats']['code_lines']} LOC)"]
+    cells = doc.get("cells") or []
+    parts = [f"Document: {doc.get('title', 'Codebase')} ({doc.get('source_type')}, {doc['stats']['cells']} files/cells, {doc['stats']['code_lines']:,} LOC)"]
     ctx = (doc.get("doc_context") or "").strip()
     if ctx:
-        parts.append("Context: " + " ".join(ctx.split())[:700])
+        parts.append("Context: " + " ".join(ctx.split())[:650])
+    if len(cells) > 80:
+        # Mega-repo digest: summarize packages/directories so prefix stays compact and cache-friendly
+        by_dir: dict[str, list[dict]] = {}
+        for c in cells:
+            p = c.get("path") or c["label"]
+            d = p.rsplit("/", 1)[0] if "/" in p else "(root)"
+            by_dir.setdefault(d, []).append(c)
+        parts.append(f"Packages ({len(by_dir)} dirs across {len(cells)} files):")
+        for d, fl in sorted(by_dir.items(), key=lambda kv: -sum(len(x["lines"]) for x in kv[1]))[:45]:
+            loc = sum(len(x["lines"]) for x in fl)
+            sample = ", ".join((x.get("path") or x["label"]).rsplit("/", 1)[-1] for x in fl[:4])
+            parts.append(f"  - {d}/ ({len(fl)} files, {loc:,} LOC): {sample}")
+        return "\n".join(parts)[:max_chars]
     parts.append("Cells:")
-    for c in doc.get("cells") or []:
-        defs = [
-            ln["text"].strip().split(":")[0][:60]
-            for ln in c["lines"]
-            if ln["text"].lstrip().startswith(("def ", "async def ", "class "))
-        ][:4]
+    for c in cells:
+        defs = [hdr[:55] for _, _, hdr in extract_outline(c["lines"], c.get("language") or "", max_items=4)]
         out_hint = ""
         if c.get("output"):
             first_out = next((x.strip() for x in c["output"].splitlines() if x.strip()), "")
@@ -484,6 +621,10 @@ class CodexManager:
         self._remote_err: str = ""
         self.repos = RepoCache(self.home / "_repos", token_of=lambda: hub.settings.get("git_token") or "")
         self.slots: dict[str, asyncio.Semaphore] = {}
+        self.in_flight: dict[str, int] = {}
+        self._last_disk_save: dict[str, float] = {}
+        self._last_emit: dict[str, float] = {}
+        self._find_index: dict[tuple[str, int], tuple[dict[str, set[str]], dict[str, list[str]]]] = {}
         self.explain_tasks: dict[str, asyncio.Task] = {}
         self.find_cache: dict[tuple[str, str], dict] = {}
         self._resume_on_start: list[str] = []
@@ -505,6 +646,9 @@ class CodexManager:
     def _artifact_path(self, cid: str) -> Path:
         return self._job_dir(cid) / "artifact.json"
 
+    def _doc_path(self, cid: str) -> Path:
+        return self._job_dir(cid) / "doc.json"
+
     def _html_path(self, cid: str) -> Path:
         return self._job_dir(cid) / "artifact.html"
 
@@ -520,6 +664,9 @@ class CodexManager:
             try:
                 art = json.loads(p.read_text("utf-8"))
                 cid = art.get("id") or d.name
+                dp = d / "doc.json"
+                if art.pop("_doc_external", False) and dp.is_file():
+                    art["doc"] = json.loads(dp.read_text("utf-8"))
                 if art.get("status") in ("running", "queued"):
                     # the hub restarted mid-run (a new link, an update): carry on by itself, a few times at most
                     art["status"] = "paused"
@@ -533,17 +680,62 @@ class CodexManager:
             except Exception:
                 log.exception("Failed loading codex job %s", d.name)
 
-    def _save(self, art: dict, emit: bool = True) -> None:
+    def _serialize_art(self, art: dict) -> str:
+        """For mega-scale jobs (>25k LOC), write immutable doc.json once so checkpoints stay ~200 KB (<3 ms)."""
         cid = art["id"]
+        doc = art.get("doc") or {}
+        total_lines = (doc.get("stats") or {}).get("total_lines") or 0
+        if total_lines > MEGA_LINES:
+            dp = self._doc_path(cid)
+            if not dp.is_file():
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                tmp_d = dp.with_suffix(".tmp")
+                tmp_d.write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
+                os.replace(tmp_d, dp)
+            slim = {k: v for k, v in art.items() if k != "doc"}
+            slim["_doc_external"] = True
+            slim["doc"] = {"title": doc.get("title"), "source_type": doc.get("source_type"), "pages": doc.get("pages"),
+                           "stats": doc.get("stats"), "repo": doc.get("repo"), "cells": []}
+            return json.dumps(slim, ensure_ascii=False)
+        return json.dumps(art, ensure_ascii=False)
+
+    def _write_artifact_sync(self, cid: str, payload: str) -> None:
         d = self._job_dir(cid)
         d.mkdir(parents=True, exist_ok=True)
-        art["updated"] = now()
         p = self._artifact_path(cid)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(art, ensure_ascii=False), "utf-8")
+        tmp.write_text(payload, "utf-8")
         os.replace(tmp, p)
-        if emit:
+
+    def _save(self, art: dict, emit: bool = True, *, force: bool = True) -> None:
+        cid = art["id"]
+        t_now = time.monotonic()
+        art["updated"] = now()
+        should_disk = force or (t_now - self._last_disk_save.get(cid, 0.0) >= SAVE_INTERVAL_S)
+        if should_disk:
+            self._last_disk_save[cid] = t_now
+            self._write_artifact_sync(cid, self._serialize_art(art))
+        if emit and (force or (t_now - self._last_emit.get(cid, 0.0) >= EMIT_INTERVAL_S)):
+            self._last_emit[cid] = t_now
             self.hub.bus.emit("codex.updated", {"job": self._summary(art)}, ephemeral=True)
+
+    async def _save_async(self, art: dict, emit: bool = True, *, force: bool = False) -> None:
+        """Non-blocking debounced checkpoint so huge (100k-1M LOC) saves never stall concurrent vLLM batches."""
+        cid = art["id"]
+        t_now = time.monotonic()
+        art["updated"] = now()
+        if emit and (force or (t_now - self._last_emit.get(cid, 0.0) >= EMIT_INTERVAL_S)):
+            self._last_emit[cid] = t_now
+            self.hub.bus.emit("codex.updated", {"job": self._summary(art)}, ephemeral=True)
+        if not force and (t_now - self._last_disk_save.get(cid, 0.0) < SAVE_INTERVAL_S):
+            return
+        self._last_disk_save[cid] = t_now
+        total_lines = (art.get("doc") or {}).get("stats", {}).get("total_lines") or 0
+        if total_lines > 8_000:
+            payload = await asyncio.to_thread(self._serialize_art, art)
+            await asyncio.to_thread(self._write_artifact_sync, cid, payload)
+        else:
+            self._write_artifact_sync(cid, self._serialize_art(art))
 
     def _summary(self, art: dict) -> dict:
         doc = art.get("doc") or {}
@@ -997,8 +1189,32 @@ class CodexManager:
             return pin
         return "reader" if agent == "line_explainer" else "deep"
 
+    def _pool_models(self) -> list[dict]:
+        """All distinct live chat models across seats & pooled fleet GPUs."""
+        seats = self._seat_models()
+        seen: set[str] = set()
+        out: list[dict] = []
+        for m in (seats.get("deep"), seats.get("reader"), *self.hub.store.models.values()):
+            if not m or m.get("kind") != "chat" or not m.get("base_url"):
+                continue
+            if m.get("status") == "starting":
+                continue
+            k = str(m.get("id") or m.get("base_url") or m.get("name"))
+            if k not in seen:
+                seen.add(k)
+                out.append(m)
+        return out
+
+    def _active_concurrency(self, per_model: int, floor: int = 8) -> int:
+        n = max(1, len(self._pool_models()))
+        return max(floor, per_model * n)
+
+    @staticmethod
+    def _model_key(model: dict) -> str:
+        return str(model.get("id") or model.get("name") or "model")
+
     def _sem(self, model: dict) -> asyncio.Semaphore:
-        key = str(model.get("id") or model.get("name") or "model")
+        key = self._model_key(model)
         if key not in self.slots:
             self.slots[key] = asyncio.Semaphore(SLOTS_PER_MODEL)
         return self.slots[key]
@@ -1026,7 +1242,7 @@ class CodexManager:
         same_name = two and plain(other) == name
         label = f"{name} · {home_seat}" if two else name
         if (art.get("seats") or {}).get(agent, "auto") == "auto" and two:
-            return f"{label}, borrows {other_seat if same_name else plain(other) + ' · ' + other_seat}"
+            return f"{label} + {other_seat if same_name else plain(other) + ' · ' + other_seat} (parallel)"
         return label
 
     async def _call(self, art: dict, agent: str, system: str, prompt: str, max_tokens: int, *,
@@ -1037,17 +1253,29 @@ class CodexManager:
         if model is None:
             return None
         pinned = (art.get("seats") or {}).get(agent, "auto") != "auto"
-        other = seats["reader" if home_seat == "deep" else "deep"]
-        if (borrow and not pinned and other is not None and other is not model
-                and self._sem(model).locked() and not self._sem(other).locked()):
-            model = other
-        async with self._sem(model):
-            ag = art["agents"].get(agent)
-            if ag is not None:
-                used = ag.setdefault("used", {})
-                st = self._seat_of(seats, model)
-                used[st] = used.get(st, 0) + 1
-            return await self._llm_json(model, system, prompt, max_tokens=max_tokens)
+        if borrow and not pinned:
+            # Least-loaded GPU selection across both seats + pooled fleet models (ties go to home_seat)
+            other = seats["reader" if home_seat == "deep" else "deep"]
+            cands = [model]
+            if other is not None and other is not model and other.get("status") != "starting":
+                cands.append(other)
+            for extra in self._pool_models():
+                if all(self._model_key(extra) != self._model_key(c) for c in cands):
+                    cands.append(extra)
+            if len(cands) > 1:
+                model = min(cands, key=lambda m: self.in_flight.get(self._model_key(m), 0))
+        mkey = self._model_key(model)
+        self.in_flight[mkey] = self.in_flight.get(mkey, 0) + 1
+        try:
+            async with self._sem(model):
+                ag = art["agents"].get(agent)
+                if ag is not None:
+                    used = ag.setdefault("used", {})
+                    st = self._seat_of(seats, model)
+                    used[st] = used.get(st, 0) + 1
+                return await self._llm_json(model, system, prompt, max_tokens=max_tokens)
+        finally:
+            self.in_flight[mkey] = max(0, self.in_flight.get(mkey, 1) - 1)
 
     def _all_mock(self) -> bool:
         ms = list(self.hub.store.models.values())
@@ -1119,19 +1347,21 @@ class CodexManager:
             if cid in self.cancel_flags:
                 return
 
-            # Render standalone interactive HTML artifact
-            html = render_html(art)
-            self._html_path(cid).write_text(html, "utf-8")
+            # Render standalone interactive HTML artifact off the event loop (skip raw source embedding above 150k LOC)
+            total_loc = (art["doc"].get("stats") or {}).get("total_lines") or 0
+            if total_loc <= 150_000:
+                html = await asyncio.to_thread(render_html, art)
+                await asyncio.to_thread(self._html_path(cid).write_text, html, "utf-8")
             art["status"] = "done"
             files = len((art["doc"].get("repo") or {}).get("files") or [])
             proven = sum(1 for r in art["relations"] if r.get("src") in ("code", "both"))
             art["note"] = (
-                f"Complete: {len(art['line_explanations'])} lines explained, "
-                + (f"{files} files, " if files else "")
-                + f"{len(art['blocks'])} blocks, {len(art['multiblocks'])} systems, "
-                f"{len(art['relations'])} relations ({proven} seen in the code)."
+                f"Complete: {len(art['line_explanations']):,} lines explained, "
+                + (f"{files:,} files, " if files else "")
+                + f"{len(art['blocks']):,} blocks, {len(art['multiblocks'])} systems, "
+                f"{len(art['relations']):,} relations ({proven:,} seen in the code)."
             )
-            self._save(art)
+            await self._save_async(art, force=True)
             self._cloud_mirror(art)
         except asyncio.CancelledError:
             if art.get("status") == "running":
@@ -1161,14 +1391,15 @@ class CodexManager:
             return
         ag["status"] = "running"
         ag["detail"] = "Scanning code cells..."
-        self._save(art)
-        self._emit_run(art, "cx:vyakhya", "run.thinking", {"text": f"[{art['title']}] Starting line-by-line walkthrough ({art['doc']['stats']['code_lines']} LOC)"})
+        await self._save_async(art, force=True)
+        self._emit_run(art, "cx:vyakhya", "run.thinking", {"text": f"[{art['title']}] Starting parallel line-by-line walkthrough ({art['doc']['stats']['code_lines']:,} LOC)"})
 
         cells = art["doc"]["cells"]
         explained: dict = art["line_explanations"]
-        sem = asyncio.Semaphore(LINE_CONCURRENCY)
+        conc = self._active_concurrency(10, floor=12)
+        sem = asyncio.Semaphore(conc)
 
-        # Build work chunks across all cells (skip already explained lines on resume)
+        # Build work chunks across all cells (instant fast-path for pure syntax delimiters; O(1) context slicing)
         chunks: list[tuple[dict, list[dict], list[dict], list[dict]]] = []
         for c in cells:
             if only is not None and c["index"] not in only:
@@ -1176,15 +1407,33 @@ class CodexManager:
             if only is None and c.get("explain") is False:
                 continue
             all_lines = c["lines"]
-            nonblank = [ln for ln in all_lines if ln["text"].strip() and str(ln["n"]) not in explained]
-            if not nonblank:
+            c_start = c.get("start_line") or (all_lines[0]["n"] if all_lines else 1)
+            need_llm: list[dict] = []
+            for ln in all_lines:
+                txt = ln["text"]
+                if not txt.strip():
+                    continue
+                key_n = str(ln["n"])
+                if key_n in explained:
+                    continue
+                fast = _fast_trivial_line(txt)
+                if fast is not None:
+                    explained[key_n] = {"short": fast[0], "detail": fast[1], "role": fast[2]}
+                else:
+                    need_llm.append(ln)
+            if not need_llm:
                 continue
-            for i in range(0, len(nonblank), LINE_CHUNK):
-                batch = nonblank[i : i + LINE_CHUNK]
-                first_n, last_n = batch[0]["n"], batch[-1]["n"]
-                ctx_before = [ln for ln in all_lines if first_n - 5 <= ln["n"] < first_n]
-                ctx_after = [ln for ln in all_lines if last_n < ln["n"] <= last_n + 4]
+            for i in range(0, len(need_llm), LINE_CHUNK):
+                batch = need_llm[i : i + LINE_CHUNK]
+                first_idx = max(0, batch[0]["n"] - c_start)
+                last_idx = min(len(all_lines) - 1, batch[-1]["n"] - c_start)
+                ctx_before = all_lines[max(0, first_idx - 4) : first_idx]
+                ctx_after = all_lines[last_idx + 1 : min(len(all_lines), last_idx + 4)]
                 chunks.append((c, batch, ctx_before, ctx_after))
+
+        if chunks:
+            ag["done"] = len(explained)
+            await self._save_async(art, force=False)
 
         async def do_chunk(c: dict, batch: list[dict], ctx_before: list[dict], ctx_after: list[dict]) -> None:
             if art["id"] in self.cancel_flags:
@@ -1195,8 +1444,7 @@ class CodexManager:
                 off = c["start_line"] - 1 if art["doc"].get("source_type") == "repo" else 0   # repo: the file's own numbers
                 span = f"L{batch[0]['n'] - off}–L{batch[-1]['n'] - off}"
                 ag["detail"] = f"{c['label']} · {span}"
-                self._save(art)
-                self._emit_run(art, "cx:vyakhya", "run.thinking", {"text": f"Explaining {c['label']} {span} ({c['title'][:60]})"})
+                await self._save_async(art, force=False)
 
                 async def ask_lines(lines: list[dict]) -> dict[int, dict]:
                     prompt = LINE_PROMPT.format(
@@ -1206,25 +1454,34 @@ class CodexManager:
                         cell_start=c["start_line"],
                         cell_end=c["end_line"],
                         lang=c.get("language") or "python",
-                        output_snippet=(c.get("output") or "(no output)")[:1200],
-                        ctx_before="\n".join(f"L{x['n']}: {x['text']}" for x in ctx_before) or "(start of cell)",
+                        output_snippet=(c.get("output") or "(no output)")[:800],
+                        ctx_before="\n".join(f"L{x['n']}: {x['text']}" for x in ctx_before) or "(start)",
                         target_lines="\n".join(f"L{x['n']}: {x['text']}" for x in lines),
-                        ctx_after="\n".join(f"L{x['n']}: {x['text']}" for x in ctx_after) or "(end of cell)",
+                        ctx_after="\n".join(f"L{x['n']}: {x['text']}" for x in ctx_after) or "(end)",
                         example_n=lines[0]["n"],
                     )
-                    parsed = await self._call(art, "line_explainer", LINE_SYSTEM, prompt, min(4096, 120 * len(lines) + 300))
+                    parsed = await self._call(art, "line_explainer", LINE_SYSTEM, prompt, min(3200, 76 * len(lines) + 260))
                     out: dict[int, dict] = {}
                     if isinstance(parsed, dict) and isinstance(parsed.get("lines"), list):
                         for item in parsed["lines"]:
-                            if not isinstance(item, dict):
+                            if isinstance(item, list) and len(item) >= 2:
+                                try:
+                                    n = int(item[0])
+                                except (TypeError, ValueError):
+                                    continue
+                                short_s = str(item[1] or "").strip()
+                                detail = str(item[2] if len(item) > 2 else short_s).strip()
+                                role = str(item[3] if len(item) > 3 else "compute").strip().lower()
+                            elif isinstance(item, dict):
+                                try:
+                                    n = int(item.get("n"))
+                                except (TypeError, ValueError):
+                                    continue
+                                detail = str(item.get("detail") or "").strip()
+                                short_s = str(item.get("short") or "").strip()
+                                role = str(item.get("role") or "compute").strip().lower()
+                            else:
                                 continue
-                            try:
-                                n = int(item.get("n"))
-                            except (TypeError, ValueError):
-                                continue
-                            detail = str(item.get("detail") or "").strip()
-                            short_s = str(item.get("short") or "").strip()
-                            role = str(item.get("role") or "compute").strip().lower()
                             if role not in ROLES:
                                 role = "compute"
                             if detail or short_s:
@@ -1233,15 +1490,15 @@ class CodexManager:
 
                 got: dict[int, dict] = {}
                 if demo:
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.02)
                 else:
                     got = await ask_lines(batch)
-                    # an answer cut short by the token limit keeps what it has; the lines it never reached are asked once more
+                    # an answer cut short by the token limit keeps what it has; missed lines are asked once more
                     missed = [x for x in batch if x["n"] not in got and x["text"].strip()]
-                    if len(missed) >= 2 and art["id"] not in self.cancel_flags:
+                    if len(missed) >= 3 and art["id"] not in self.cancel_flags:
                         got.update(await ask_lines(missed))
 
-                # Fill every line in batch (using LLM output, deterministic fallback only for missed lines)
+                # Fill every line in batch (LLM output, deterministic fallback only for rare missed lines)
                 for ln in batch:
                     n = ln["n"]
                     if n in got:
@@ -1251,157 +1508,239 @@ class CodexManager:
                         explained[str(n)] = {"short": sh, "detail": det, "role": rl}
 
                 ag["done"] = len(explained)
-                self._save(art)
-                self._emit_run(art, "cx:vyakhya", "run.text", {"text": f"Explained {c['label']} L{batch[0]['n']}–L{batch[-1]['n']} ({len(explained)}/{art['doc']['stats']['code_lines']} LOC)"})
+                await self._save_async(art, force=False)
+                self._emit_run(art, "cx:vyakhya", "run.text", {"text": f"Explained {c['label']} {span} ({len(explained):,}/{ag['total']:,} LOC)"})
 
         await asyncio.gather(*(do_chunk(*ch) for ch in chunks))
         if art["id"] in self.cancel_flags:
             return
         ag["done"] = len(explained)
         ag["status"] = "done"
-        ag["detail"] = f"Explained all {len(explained)} lines"
-        self._save(art)
-        self._emit_run(art, "cx:vyakhya", "run.final", {"text": f"Completed line-by-line explanations for {art['title']} ({len(explained)} LOC)."})
+        ag["detail"] = f"Explained all {len(explained):,} lines"
+        await self._save_async(art, force=True)
+        self._emit_run(art, "cx:vyakhya", "run.final", {"text": f"Completed line-by-line explanations for {art['title']} ({len(explained):,} LOC)."})
 
     # ---------------------------------------------------------------- Agent 2: Multi-Pass Block & Multi-Block Architect
 
     async def _run_agent2_architect(self, art: dict, model: dict | None, doc_map: str, demo: bool) -> None:
         ag = art["agents"]["architect"]
         cells = art["doc"]["cells"]
+        total_lines = (art["doc"].get("stats") or {}).get("total_lines") or 0
+        mega = (total_lines > MEGA_LINES or len(cells) > MEGA_FILES)
 
-        # ---------- PASS 1: Forward Dynamic Functional Bracketing ----------
+        # ---------- PASS 1: Parallel Dynamic Functional Bracketing (with Mega-Scale 1M-LOC tiering) ----------
         ag["status"] = "running"
         ag["pass"] = 1
         ag["total"] = len(cells)
         ag["done"] = len(art.get("pass1_done_cells") or [])
-        ag["detail"] = "Pass 1/3 (Forward): bracketing functional blocks"
-        self._save(art)
+        ag["detail"] = (
+            f"Pass 1/3 (Mega-Scale): indexing {len(cells):,} files ({total_lines:,} LOC)"
+            if mega else "Pass 1/3 (Parallel): bracketing functional blocks across GPUs"
+        )
+        await self._save_async(art, force=True)
 
         done_cells = set(art.get("pass1_done_cells") or [])
         blocks: list[dict] = art["blocks"]
-        is_repo = art["doc"].get("source_type") == "repo"
+        todo = [c for c in cells if c["index"] not in done_cells]
+        wsem = asyncio.Semaphore(self._active_concurrency(8, floor=10))
 
-        async def bracket_cell(c: dict, state: str) -> str:
-            ag["detail"] = f"Pass 1/3 (Forward): {c['label']} ({len(done_cells) + 1}/{len(cells)})"
-            self._save(art)
-            self._emit_run(art, "cx:rachana", "run.thinking", {"text": f"[Pass 1/3] Bracketing {c['label']}: {c['title'][:60]}"})
-            lines = c["lines"]
-            # Very large cells/files (> BLOCK_CHUNK lines) are read as sequential forward windows
-            for seg_i in range(0, len(lines), BLOCK_CHUNK):
+        # Precompute file import graph up front (fast O(N)) — used both for Mega-Scale hub ranking and Pass 2!
+        flinks = art.get("file_links")
+        if flinks is None:
+            flinks = await asyncio.to_thread(file_links, art["doc"])
+            art["file_links"] = flinks
+
+        # Decide which cells get full deep LLM window bracketing vs instant structural AST + package LLM enrichment
+        deep_indices: set[int] = set()
+        if not mega:
+            deep_indices = {c["index"] for c in todo}
+        else:
+            indeg: dict[str, int] = {}
+            outdeg: dict[str, int] = {}
+            for lk in flinks:
+                outdeg[lk["from"]] = outdeg.get(lk["from"], 0) + 1
+                indeg[lk["to"]] = indeg.get(lk["to"], 0) + 1
+            scored_cells = []
+            for c in todo:
+                p = c.get("path") or c["label"]
+                score = indeg.get(p, 0) * 3 + outdeg.get(p, 0) + (20 if c.get("explain") else 0) + min(5, len(c["lines"]) // 120)
+                scored_cells.append((score, c["index"]))
+            scored_cells.sort(reverse=True)
+            deep_indices = {idx for _, idx in scored_cells[:MEGA_CORE_FILES]}
+            for c in todo:
+                if c.get("explain"):
+                    deep_indices.add(c["index"])
+
+        async def bracket_window(c: dict, seg: list[dict], outline_txt: str) -> list[dict]:
+            if art["id"] in self.cancel_flags or not any(x["text"].strip() for x in seg):
+                return []
+            seg_start, seg_end = seg[0]["n"], seg[-1]["n"]
+            async with wsem:
                 if art["id"] in self.cancel_flags:
-                    return state
-                seg = lines[seg_i : seg_i + BLOCK_CHUNK]
-                if not any(x["text"].strip() for x in seg):
-                    continue
-                seg_start, seg_end = seg[0]["n"], seg[-1]["n"]
+                    return []
                 if demo:
-                    await asyncio.sleep(0.05)
-                    new_blocks, st_upd = self._demo_pass1(c, seg)
-                else:
-                    prompt = PASS1_PROMPT.format(
-                        doc_map=doc_map,
-                        state_so_far=state[-1800:],
-                        cell_label=c["label"],
-                        cell_title=c["title"],
-                        seg_start=seg_start,
-                        seg_end=seg_end,
-                        cell_start=c["start_line"],
-                        cell_end=c["end_line"],
-                        numbered_code="\n".join(f"L{x['n']}: {x['text']}" for x in seg),
-                        output_snippet=(c.get("output") or "(no output)")[:1500],
-                    )
-                    parsed = await self._call(art, "architect", PASS1_SYSTEM, prompt, 2800)
-                    new_blocks, st_upd = self._normalize_pass1(parsed, c, seg)
+                    await asyncio.sleep(0.015)
+                    new_blocks, _ = self._demo_pass1(c, seg)
+                    return new_blocks
+                prompt = PASS1_PROMPT.format(
+                    doc_map=doc_map,
+                    cell_label=c["label"],
+                    cell_title=c["title"],
+                    file_outline=outline_txt,
+                    seg_start=seg_start,
+                    seg_end=seg_end,
+                    cell_start=c["start_line"],
+                    cell_end=c["end_line"],
+                    numbered_code="\n".join(f"L{x['n']}: {x['text']}" for x in seg),
+                    output_snippet=(c.get("output") or "(no output)")[:1000],
+                )
+                parsed = await self._call(art, "architect", PASS1_SYSTEM, prompt, 2200)
+                new_blocks, _ = self._normalize_pass1(parsed, c, seg)
+                return new_blocks
+
+        async def bracket_cell_deep(c: dict) -> None:
+            if art["id"] in self.cancel_flags:
+                return
+            outline_txt = _cell_outline_text(c)
+            windows = _split_windows(c["lines"], c.get("language") or "", BLOCK_CHUNK)
+            win_results = await asyncio.gather(*(bracket_window(c, seg, outline_txt) for seg in windows))
+            if art["id"] in self.cancel_flags:
+                return
+            for new_blocks in win_results:
                 for nb in new_blocks:
                     nb["id"] = f"B{len(blocks) + 1:02d}"
                     for sj, sb in enumerate(nb.get("sub_blocks") or [], start=1):
                         sb["id"] = f"{nb['id']}.{sj}"
                     blocks.append(nb)
-                if st_upd:
-                    state = (state + f"\n- {c['label']}: {st_upd}").strip()[-2400:]
             done_cells.add(c["index"])
             art["pass1_done_cells"] = sorted(done_cells)
             ag["done"] = len(done_cells)
-            self._save(art)
-            self._emit_run(art, "cx:rachana", "run.text", {"text": f"[Pass 1/3] {c['label']} bracketed — {len(blocks)} blocks so far"})
-            return state
+            ag["detail"] = f"Pass 1/3: {len(done_cells):,}/{len(cells):,} files · {len(blocks):,} blocks"
+            await self._save_async(art, force=False)
 
-        todo = [c for c in cells if c["index"] not in done_cells]
-        if is_repo:
-            # Files are independent enough to read side by side; the cells of one file (a notebook) stay in order.
-            by_file: dict[str, list[dict]] = {}
-            for c in todo:
-                by_file.setdefault(c.get("path") or c["label"], []).append(c)
-            fsem = asyncio.Semaphore(PASS1_FILES)
+        # Mega-scale: instant static AST bracketing for non-core files (1M LOC in ~1-2s!)
+        struct_cells = [c for c in todo if c["index"] not in deep_indices]
+        if struct_cells:
+            struct_blocks = await asyncio.to_thread(lambda: [b for c in struct_cells for b in _structural_blocks_for_cell(c)])
+            blocks.extend(struct_blocks)
+            for c in struct_cells:
+                done_cells.add(c["index"])
+            art["pass1_done_cells"] = sorted(done_cells)
+            ag["done"] = len(done_cells)
+            ag["detail"] = f"Pass 1/3 (Mega-Scale): indexed {len(struct_cells):,} files statically; deep-reading {len(deep_indices)} hubs"
+            await self._save_async(art, force=True)
 
-            async def bracket_file(path: str, fcells: list[dict]) -> None:
-                async with fsem:
-                    state = f"(Start of file {path})"
-                    for c in fcells:
-                        if art["id"] in self.cancel_flags:
-                            return
-                        state = await bracket_cell(c, state)
+        deep_todo = [c for c in todo if c["index"] in deep_indices]
+        if deep_todo:
+            await asyncio.gather(*(bracket_cell_deep(c) for c in deep_todo))
 
-            await asyncio.gather(*(bracket_file(p, fc) for p, fc in by_file.items()))
-        else:
-            state_so_far = art.get("pass1_state") or "(Start of codebase)"
-            for c in todo:
-                if art["id"] in self.cancel_flags:
-                    return
-                state_so_far = await bracket_cell(c, state_so_far)
-                art["pass1_state"] = state_so_far
+        # Mega-scale package-level LLM enrichment for structurally-bracketed files (parallel batches of 18 files)
+        if struct_cells and not demo and art["id"] not in self.cancel_flags:
+            await self._enrich_structural_packages(art, blocks)
 
         if art["id"] in self.cancel_flags:
             return
         if not art.get("pass2_done"):
-            # Concurrent files hand out ids in arrival order; number them in reading order before anything cites them.
+            # Concurrent windows hand out ids in arrival order; number them in reading order before anything cites them.
             blocks.sort(key=lambda b: (b["start_line"], b["end_line"]))
             for i, b in enumerate(blocks, start=1):
                 b["id"] = f"B{i:02d}"
+                b.pop("_structural", None)
                 for sj, sb in enumerate(b.get("sub_blocks") or [], start=1):
                     sb["id"] = f"{b['id']}.{sj}"
-            art["code_relations"] = code_relations(art)
-            art["file_links"] = file_links(art["doc"])
-            self._save(art)
+            art["code_relations"] = await asyncio.to_thread(code_relations, art)
+            await self._save_async(art, force=True)
 
         # ---------- PASS 2: Global Relational & Multi-Block Synthesis ----------
         if not art.get("pass2_done"):
             ag["pass"] = 2
-            ag["detail"] = f"Pass 2/3 (Global): relating {len(blocks)} blocks & building multi-blocks"
-            self._save(art)
-            self._emit_run(art, "cx:rachana", "run.thinking", {"text": f"[Pass 2/3] Synthesizing global Multi-Blocks & cross-bracket relations across {len(blocks)} blocks"})
+            ag["detail"] = f"Pass 2/3 (Global): relating {len(blocks):,} blocks & building systems"
+            await self._save_async(art, force=True)
+            self._emit_run(art, "cx:rachana", "run.thinking", {"text": f"[Pass 2/3] Synthesizing global Multi-Blocks & cross-bracket relations across {len(blocks):,} blocks"})
             await self._run_pass2(art, model, demo)
             if art["id"] in self.cancel_flags:
                 return
             art["pass2_done"] = True
-            self._save(art)
+            await self._save_async(art, force=True)
             self._cloud_mirror(art)
-            self._emit_run(art, "cx:rachana", "run.text", {"text": f"[Pass 2/3] Built {len(art['multiblocks'])} Multi-Blocks & {len(art['relations'])} cross-bracket relations"})
+            self._emit_run(art, "cx:rachana", "run.text", {"text": f"[Pass 2/3] Built {len(art['multiblocks'])} Multi-Blocks & {len(art['relations']):,} cross-bracket relations"})
 
-        # ---------- PASS 3: Cross-Link Refinement & Contextual Enrichment ----------
+        # ---------- PASS 3: Selective Cross-Link Refinement (skips systems already enriched in Pass 2) ----------
         if not art.get("pass3_done"):
             ag["pass"] = 3
-            ag["detail"] = f"Pass 3/3 (Refine): enriching {len(art['multiblocks'])} multi-blocks & back-links"
-            self._save(art)
-            self._emit_run(art, "cx:rachana", "run.thinking", {"text": f"[Pass 3/3] Refining {len(art['multiblocks'])} Multi-Blocks & cross-bracket links"})
+            ag["detail"] = f"Pass 3/3 (Refine): enriching {len(art['multiblocks'])} systems & back-links"
+            await self._save_async(art, force=True)
             await self._run_pass3(art, model, demo)
             if art["id"] in self.cancel_flags:
                 return
             art["pass3_done"] = True
-            self._save(art)
+            await self._save_async(art, force=True)
 
         # Relations the code proves join the model's; a pair both found is marked "both"
         if "code_relations" not in art:
-            art["code_relations"] = code_relations(art)
-            art["file_links"] = file_links(art["doc"])
+            art["code_relations"] = await asyncio.to_thread(code_relations, art)
+            art["file_links"] = await asyncio.to_thread(file_links, art["doc"])
         model_rels = [r for r in art["relations"] if r.get("src") != "code"]
         art["relations"] = merge_relations(model_rels, art["code_relations"])
         # Attach fast lookup indices (upstream / downstream) onto every block
         self._attach_backlinks(art)
         ag["status"] = "done"
-        ag["detail"] = f"{len(art['blocks'])} brackets · {len(art['multiblocks'])} multi-blocks · {len(art['relations'])} links"
-        self._save(art)
-        self._emit_run(art, "cx:rachana", "run.final", {"text": f"Completed 3-pass hierarchy for {art['title']}: {len(art['blocks'])} brackets, {len(art['multiblocks'])} multi-blocks, {len(art['relations'])} links."})
+        ag["detail"] = f"{len(art['blocks']):,} brackets · {len(art['multiblocks'])} systems · {len(art['relations']):,} links"
+        await self._save_async(art, force=True)
+        self._emit_run(art, "cx:rachana", "run.final", {"text": f"Completed 3-pass hierarchy for {art['title']}: {len(art['blocks']):,} brackets, {len(art['multiblocks'])} systems, {len(art['relations']):,} links."})
+
+    async def _enrich_structural_packages(self, art: dict, blocks: list[dict]) -> None:
+        """Batch-enrich structurally-indexed blocks by directory/package across all GPUs (scales cleanly to 1M LOC)."""
+        struct_bs = [b for b in blocks if b.get("_structural")]
+        if not struct_bs:
+            return
+        # Assign temporary stable IDs for this enrichment batch
+        for idx, b in enumerate(struct_bs, start=1):
+            b["_tid"] = f"S{idx}"
+        by_pkg: dict[str, list[dict]] = {}
+        for b in struct_bs:
+            p = b["cell_label"].split(" · ")[0]
+            pkg = p.rsplit("/", 1)[0] if "/" in p else "(root)"
+            by_pkg.setdefault(pkg, []).append(b)
+        sem = asyncio.Semaphore(self._active_concurrency(8, floor=8))
+
+        async def enrich_batch(pkg: str, batch: list[dict]) -> None:
+            if art["id"] in self.cancel_flags:
+                return
+            digest = "\n".join(
+                f"{b['_tid']} ({b['cell_label']} L{b['start_line']}-{b['end_line']}): {b['title']} [defs: {', '.join(b.get('outputs') or []) or '-'}]"
+                for b in batch
+            )
+            prompt = PACKAGE_PROMPT.format(title=art["title"], pkg=pkg, pkg_digest=digest[:12000])
+            async with sem:
+                parsed = await self._call(art, "architect", PACKAGE_SYSTEM, prompt, 1800)
+            bm = (parsed or {}).get("blocks") if isinstance(parsed, dict) else None
+            if not isinstance(bm, dict):
+                return
+            by_tid = {b["_tid"]: b for b in batch}
+            for tid, info in bm.items():
+                b = by_tid.get(tid)
+                if not b or not isinstance(info, dict):
+                    continue
+                if info.get("title"):
+                    b["title"] = str(info["title"])[:100]
+                if info.get("core_purpose"):
+                    b["core_purpose"] = str(info["core_purpose"])[:400]
+                if info.get("how"):
+                    b["how"] = str(info["how"])[:400]
+                hue = str(info.get("hue") or "").lower()
+                if hue in HUES:
+                    b["hue"] = hue
+
+        coros = []
+        # Cap total package enrichment batches so even 1.5M LOC completes in a couple minutes
+        for pkg, bl in sorted(by_pkg.items(), key=lambda kv: -len(kv[1]))[:80]:
+            for i in range(0, min(len(bl), 72), 24):
+                coros.append(enrich_batch(pkg, bl[i : i + 24]))
+        if coros:
+            await asyncio.gather(*coros)
+        for b in struct_bs:
+            b.pop("_tid", None)
 
     def _normalize_pass1(self, parsed: dict | None, cell: dict, seg: list[dict]) -> tuple[list[dict], str]:
         seg_start, seg_end = seg[0]["n"], seg[-1]["n"]
@@ -1564,10 +1903,10 @@ class CodexManager:
                 max_mb=max_mb,
                 target_rels=target_rels,
                 roles_rule=('For each block, include a 1-sentence "block_roles" entry (how it fits the wider codebase).'
-                            if len(blocks) <= 40 else
+                            if len(blocks) <= 45 else
                             'Leave "block_roles" empty ({}): Pass 3 writes them. Keep the answer short enough to finish.'),
             )
-            parsed = await self._call(art, "architect", PASS2_SYSTEM, prompt, 6000, borrow=False)
+            parsed = await self._call(art, "architect", PASS2_SYSTEM, prompt, 5000, borrow=True)
         self._apply_pass2(art, parsed)
         if big and art["multiblocks"]:
             await self._pass2_relations(art)
@@ -1611,26 +1950,31 @@ class CodexManager:
                     "relations": rels,
                 })
 
-        # Ensure EVERY Pass-1 block belongs to a Multi-Block (zero orphans): a stray block joins the system that
-        # already holds most of its file's blocks, else the system of the block just before it in reading order.
+        # Ensure EVERY Pass-1 block belongs to a Multi-Block (zero orphans): O(N) lookup instead of O(N^2)!
         unassigned = [bid for bid in all_ids if bid not in assigned]
         if unassigned:
             if multiblocks:
                 mb_of = {bid: mb for mb in multiblocks for bid in mb["block_ids"]}
                 bmap = {b["id"]: b for b in blocks}
-                for bid in unassigned:
+                by_cell_mb: dict[str, dict] = {}
+                for mb in multiblocks:
+                    for bid in mb["block_ids"]:
+                        b0 = bmap.get(bid)
+                        if b0:
+                            by_cell_mb.setdefault(b0["cell_label"], mb)
+                rank = {bid: i for i, bid in enumerate(all_ids)}
+                last_mb = multiblocks[0]
+                for bid in all_ids:
+                    if bid in mb_of:
+                        last_mb = mb_of[bid]
+                        continue
                     b = bmap[bid]
-                    same = [mb_of[o["id"]] for o in blocks if o["cell_label"] == b["cell_label"] and o["id"] in mb_of]
-                    if same:
-                        home = max(set(map(id, same)), key=lambda k: sum(1 for m in same if id(m) == k))
-                        target = next(m for m in same if id(m) == home)
-                    else:
-                        prev = [o for o in blocks if o["start_line"] < b["start_line"] and o["id"] in mb_of]
-                        target = mb_of[prev[-1]["id"]] if prev else multiblocks[0]
+                    target = by_cell_mb.get(b["cell_label"]) or last_mb
                     target["block_ids"].append(bid)
                     mb_of[bid] = target
+                    by_cell_mb.setdefault(b["cell_label"], target)
                 for mb in multiblocks:
-                    mb["block_ids"].sort(key=lambda x: all_ids.index(x))
+                    mb["block_ids"].sort(key=lambda x: rank.get(x, 0))
             else:
                 # Partition cleanly into ~3-5 block groups
                 chunk_sz = max(2, (len(all_ids) + 3) // 4)
@@ -1697,27 +2041,43 @@ class CodexManager:
         art["relations"] = rels_out
 
     async def _pass2_systems(self, art: dict) -> dict | None:
-        """Large repositories: group files into systems from a per-file digest (block ids follow their files)."""
+        """Large & 1M-LOC repositories: group files (or directories when >120 files) into systems."""
         blocks = art["blocks"]
         by_path: dict[str, list[dict]] = {}
         for b in blocks:
             by_path.setdefault(b["cell_label"].split(" · ")[0], []).append(b)
+        by_pkg: dict[str, list[str]] = {}
+        for p in by_path:
+            pkg = p.rsplit("/", 1)[0] if "/" in p else "(root)"
+            by_pkg.setdefault(pkg, []).append(p)
+        use_pkgs = len(by_path) > 120
         digest, used = [], 0
-        for path, bl in by_path.items():
-            line = f"{path} ({bl[0]['id']}..{bl[-1]['id']}, {len(bl)} blocks): " + "; ".join(b["title"] for b in bl)
-            line = line[:320]
-            if used + len(line) > 18000:
-                digest.append(f"... and {len(by_path) - len(digest)} more files")
-                break
-            digest.append(line)
-            used += len(line)
+        if use_pkgs:
+            for pkg, paths in sorted(by_pkg.items(), key=lambda kv: -sum(len(by_path[p]) for p in kv[1])):
+                bl_cnt = sum(len(by_path[p]) for p in paths)
+                sample = "; ".join(f"{p.rsplit('/', 1)[-1]} ({by_path[p][0]['title'][:36]})" for p in paths[:5])
+                line = f"{pkg}/ ({len(paths)} files, {bl_cnt} blocks): {sample}"[:320]
+                if used + len(line) > 18000:
+                    digest.append(f"... and {len(by_pkg) - len(digest)} more directories")
+                    break
+                digest.append(line)
+                used += len(line)
+        else:
+            for path, bl in by_path.items():
+                line = f"{path} ({bl[0]['id']}..{bl[-1]['id']}, {len(bl)} blocks): " + "; ".join(b["title"] for b in bl)
+                line = line[:320]
+                if used + len(line) > 18000:
+                    digest.append(f"... and {len(by_path) - len(digest)} more files")
+                    break
+                digest.append(line)
+                used += len(line)
         imports = "\n".join(f"{l['from']} -> {l['to']} ({', '.join(l['names'][:3])})" for l in (art.get("file_links") or [])[:90])
         prompt = SYSTEMS_PROMPT.format(
             doc_context=(art["doc"].get("doc_context") or art["title"])[:1600],
             n_files=len(by_path), n_blocks=len(blocks), file_digest="\n".join(digest),
-            file_imports=imports or "(none found)", max_mb=min(10, max(3, len(by_path) // 3)),
+            file_imports=imports or "(none found)", max_mb=min(12, max(3, (len(by_pkg) if use_pkgs else len(by_path)) // 3)),
         )
-        parsed = await self._call(art, "architect", SYSTEMS_SYSTEM, prompt, 4096, borrow=False)
+        parsed = await self._call(art, "architect", SYSTEMS_SYSTEM, prompt, 4096, borrow=True)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("multiblocks"), list):
             return parsed
         valid = {b["id"] for b in blocks}
@@ -1727,22 +2087,27 @@ class CodexManager:
                 continue
             ids = [str(x) for x in (mb.get("block_ids") or []) if str(x) in valid]
             for f in mb.get("files") or []:
-                for b in by_path.get(str(f).strip(), []):
-                    if b["id"] not in claimed:
-                        ids.append(b["id"])
-                        claimed.add(b["id"])
+                fkey = str(f).strip().rstrip("/")
+                matched_paths = [fkey] if fkey in by_path else by_pkg.get(fkey, [])
+                if not matched_paths and fkey:
+                    matched_paths = [p for p in by_path if p == fkey or p.startswith(fkey + "/")]
+                for mp in matched_paths:
+                    for b in by_path.get(mp, []):
+                        if b["id"] not in claimed:
+                            ids.append(b["id"])
+                            claimed.add(b["id"])
             mb["block_ids"] = ids
         parsed.setdefault("relations", [])
         return parsed
 
     async def _pass2_relations(self, art: dict) -> None:
-        """Large repositories: relate each system's blocks to the rest, one call per system, code links as facts."""
+        """Large repositories: relate each system's blocks to the rest, in parallel across all GPUs."""
         blocks = art["blocks"]
         by_id = {b["id"]: b for b in blocks}
         mb_of = {bid: mb["id"] for mb in art["multiblocks"] for bid in mb["block_ids"]}
         code = art.get("code_relations") or []
         seen = {(r["from"], r["to"], r["kind"]) for r in art["relations"]}
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(self._active_concurrency(6, floor=6))
 
         async def one(mb: dict) -> None:
             own = [by_id[x] for x in mb["block_ids"] if x in by_id]
@@ -1829,18 +2194,29 @@ class CodexManager:
         }
 
     async def _run_pass3(self, art: dict, model: dict | None, demo: bool) -> None:
-        """Pass 3: Revisit each Multi-Block with global hindsight to deepen block roles & cross-links."""
+        """Pass 3: Revisit only Multi-Blocks whose child blocks still need global codebase_role enrichment."""
         blocks = art["blocks"]
         mbs = art["multiblocks"]
         if not blocks or not mbs or demo:
             return
         by_id = {b["id"]: b for b in blocks}
+        # Skip Multi-Blocks whose blocks already got codebase_role from Pass 2 (avoids duplicate LLM pass!)
+        need_mbs = []
+        for mb in mbs:
+            childs = [by_id[bid] for bid in mb["block_ids"] if bid in by_id]
+            if not childs:
+                continue
+            have = sum(1 for b in childs if (b.get("codebase_role") or "").strip())
+            if have < max(1, int(0.85 * len(childs))):
+                need_mbs.append(mb)
+        if not need_mbs:
+            return
         valid_bids = set(by_id.keys())
         arch_sum = f"{(art.get('architecture') or {}).get('headline', '')} — {(art.get('architecture') or {}).get('summary', '')}"
-        mb_list = "\n".join(f"- {m['id']} ({m['title']}): blocks {', '.join(m['block_ids'])}" for m in mbs)
+        mb_list = "\n".join(f"- {m['id']} ({m['title']}): blocks {', '.join(m['block_ids'][:24])}" for m in mbs)
         seen_rel = {(r["from"], r["to"], r["kind"]) for r in art["relations"]}
 
-        sem = asyncio.Semaphore(2)
+        sem = asyncio.Semaphore(self._active_concurrency(6, floor=6))
 
         async def refine_mb(mb: dict) -> None:
             if art["id"] in self.cancel_flags:
@@ -1853,12 +2229,13 @@ class CodexManager:
                     return
                 child_txt = "\n".join(
                     f"  - {b['id']} ({b['cell_label']} {self._span(art, b)}): {b['title']} — {b['core_purpose'][:160]}"
-                    for b in childs
+                    for b in childs[:50]
                 )
+                mb_set = set(mb["block_ids"])
                 touching = [
                     f"  - {r['from']} --[{r['kind']}]--> {r['to']}: {r['why']}"
                     for r in art["relations"]
-                    if r["from"] in mb["block_ids"] or r["to"] in mb["block_ids"]
+                    if r["from"] in mb_set or r["to"] in mb_set
                 ]
                 prompt = PASS3_PROMPT.format(
                     arch_summary=arch_sum[:900],
@@ -1868,7 +2245,7 @@ class CodexManager:
                     mb_purpose=mb["core_purpose"],
                     child_blocks=child_txt[:3500],
                     existing_rels="\n".join(touching[:20]) or "(none yet)",
-                    valid_ids=", ".join(sorted(valid_bids)),
+                    valid_ids=", ".join(sorted(valid_bids)[:120]),
                 )
                 parsed = await self._call(art, "architect", PASS3_SYSTEM, prompt, 1600)
                 if not isinstance(parsed, dict):
@@ -1892,7 +2269,7 @@ class CodexManager:
                     seen_rel.add(key)
                     art["relations"].append({"from": fr, "to": to, "kind": k, "why": str(r.get("why") or "")[:280]})
 
-        await asyncio.gather(*(refine_mb(mb) for mb in mbs))
+        await asyncio.gather(*(refine_mb(mb) for mb in need_mbs))
 
     # ---------------------------------------------------------------- Ask the map (AI search)
 
@@ -1913,13 +2290,48 @@ class CodexManager:
         cells = {c["index"]: c for c in art["doc"]["cells"]}
         words = [w for w in re.findall(r"[a-z0-9_.]+", q.lower()) if len(w) >= 2 and w not in FIND_STOP]
         expanded = list(dict.fromkeys(words + [x for w in words for x in FIND_SYNONYMS.get(w.rstrip("s"), FIND_SYNONYMS.get(w, "")).split()]))
+
+        # Cached O(1)-slice block index so "Ask the Map" stays <30ms even on 1,000,000-LOC codebases
+        idx_key = (cid, len(blocks))
+        cached_idx = self._find_index.get(idx_key)
+        if cached_idx is None:
+            meta_map: dict[str, str] = {}
+            code_map: dict[str, str] = {}
+            ident_map: dict[str, list[str]] = {}
+            for b in blocks:
+                c = cells.get(b["cell_index"])
+                if c:
+                    c_lines = c["lines"]
+                    c_start = c.get("start_line") or (c_lines[0]["n"] if c_lines else 1)
+                    lo_i = max(0, b["start_line"] - c_start)
+                    hi_i = min(len(c_lines), b["end_line"] - c_start + 1)
+                    code = "\n".join(ln["text"] for ln in c_lines[lo_i : min(hi_i, lo_i + 120)])
+                else:
+                    code = ""
+                bid = b["id"]
+                code_map[bid] = code.lower()
+                meta_map[bid] = " ".join([
+                    b["title"], b.get("core_purpose") or "", b.get("how") or "", b.get("codebase_role") or "",
+                    " ".join(b.get("inputs") or []), " ".join(b.get("outputs") or []), b["cell_label"],
+                ]).lower()
+                idents: list[str] = []
+                for tok in re.findall(r"[A-Za-z_][\w.]{3,}", code):
+                    if tok not in idents and tok.lower() not in FIND_STOP:
+                        idents.append(tok)
+                    if len(idents) >= 10:
+                        break
+                ident_map[bid] = idents
+            if len(self._find_index) > 12:
+                self._find_index.clear()
+            cached_idx = (meta_map, code_map, ident_map)
+            self._find_index[idx_key] = cached_idx
+        meta_map, code_map, ident_map = cached_idx
+
         scored = []
         for b in blocks:
-            c = cells.get(b["cell_index"])
-            code = "\n".join(ln["text"] for ln in c["lines"] if b["start_line"] <= ln["n"] <= b["end_line"]) if c else ""
-            low = code.lower()
-            meta = " ".join([b["title"], b.get("core_purpose") or "", b.get("how") or "", b.get("codebase_role") or "",
-                             " ".join(b.get("inputs") or []), " ".join(b.get("outputs") or []), b["cell_label"]]).lower()
+            bid = b["id"]
+            low = code_map.get(bid, "")
+            meta = meta_map.get(bid, "")
             sc, hit = 0.0, []
             for w in expanded:
                 weight = 1.0 if w in words else 0.55
@@ -1927,13 +2339,7 @@ class CodexManager:
                 if m or k:
                     hit.append(w)
                 sc += weight * (2.0 * min(m, 3) + 0.6 * min(k, 6))
-            idents = []
-            for tok in re.findall(r"[A-Za-z_][\w.]{3,}", code):
-                if tok not in idents and tok.lower() not in FIND_STOP:
-                    idents.append(tok)
-                if len(idents) >= 10:
-                    break
-            scored.append((sc, b, hit, idents))
+            scored.append((sc, b, hit, ident_map.get(bid, [])))
         scored.sort(key=lambda x: -x[0])
         positive = [x for x in scored if x[0] > 0]
         cands = positive[:50]

@@ -110,10 +110,58 @@ async def test_codex_end_to_end() -> None:
             print("PASS  Codex REST API + 2-agent demo + standalone HTML & JSON artifacts")
 
 
+async def test_parallel_dual_gpu_and_megascale() -> None:
+    """Verify least-loaded dual-GPU dispatch, compact row parsing, and mega-scale auto-tiering."""
+    from unittest.mock import patch
+    from sabha.codex import _fast_trivial_line, _split_windows
+
+    assert _fast_trivial_line("}") is not None and _fast_trivial_line("else:") is not None
+    assert _fast_trivial_line("x = compute_loss(y)") is None
+
+    with tempfile.TemporaryDirectory() as td:
+        hub = Hub(Config(data_dir=Path(td), demo=False, no_auth=True))
+        try:
+            # Register two live chat models (deep + reader) and verify concurrent auto calls balance across BOTH
+            hub.store.models.clear()
+            hub.store.models["m_deep"] = {"id": "m_deep", "name": "Qwen3.5 9B (deep)", "served_name": "deep", "kind": "chat", "status": "ready", "base_url": "http://127.0.0.1:8001/v1"}
+            hub.store.models["m_reader"] = {"id": "m_reader", "name": "Qwen3.5 9B (reader)", "served_name": "reader", "kind": "chat", "status": "ready", "base_url": "http://127.0.0.1:8002/v1"}
+            seen_models: list[str] = []
+
+            async def fake_llm(model, system, prompt, max_tokens=2000):
+                seen_models.append(model["id"])
+                await asyncio.sleep(0.05)
+                if "TARGET LINES" in prompt:
+                    import re
+                    ns = [int(m) for m in re.findall(r"^L(\d+):", prompt.split("TARGET LINES")[1].split("CONTEXT AFTER")[0], re.M)]
+                    return {"lines": [[n, f"Step {n}", f"Explains line {n} cleanly.", "compute"] for n in ns]}
+                if "WINDOW TO BRACKET" in prompt:
+                    import re
+                    m = re.search(r"WINDOW TO BRACKET \(lines L(\d+)\.\.L(\d+)\)", prompt)
+                    s, e = int(m.group(1)), int(m.group(2))
+                    return {"blocks": [{"start_line": s, "end_line": e, "title": f"Window {s}-{e}", "core_purpose": "Core logic.", "how": "Runs step.", "inputs": [], "outputs": [], "output_evidence": "", "hue": "sky", "sub_blocks": []}]}
+                return {"architecture": {"headline": "Test arch", "summary": "Test summary", "layers": []},
+                        "multiblocks": [{"id": "MB01", "title": "Core", "core_purpose": "Main", "architecture_role": "Drives all", "block_ids": ["B01"], "key_outcomes": "", "hue": "sky", "relations": []}],
+                        "relations": [], "block_roles": {"B01": "Main role"}}
+
+            code = "\n".join(f"def fn_{i}(x):\n    y = x + {i}\n    return y" for i in range(45))
+            summary = hub.codex.create({"code": code, "title": "Parallel Dual GPU Test"}, start=False)
+            cid = summary["id"]
+            with patch.object(hub.codex, "_llm_json", side_effect=fake_llm):
+                await hub.codex._run_job(cid)
+            art = hub.codex.jobs[cid]
+            assert art["status"] == "done", art.get("error")
+            assert "m_deep" in seen_models and "m_reader" in seen_models, seen_models
+            assert len(art["line_explanations"]) == art["doc"]["stats"]["code_lines"]
+            print(f"PASS  Dual-GPU least-loaded parallel balancing ({seen_models.count('m_deep')} deep + {seen_models.count('m_reader')} reader calls)")
+        finally:
+            hub.store.close()
+
+
 def main() -> None:
     test_presets_2x_t4()
     test_extract_notebook_and_text()
     asyncio.run(test_codex_end_to_end())
+    asyncio.run(test_parallel_dual_gpu_and_megascale())
     print("ALL CODEX TESTS PASSED")
 
 

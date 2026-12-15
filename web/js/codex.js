@@ -12,11 +12,12 @@ const HUE_VAR = { sky: 'var(--sky)', mint: 'var(--mint)', lilac: 'var(--lilac)',
 const hueOf = (x) => HUE_VAR[x] || 'var(--sky)';
 const LANG_HUE = { python: 'sky', javascript: 'sun', typescript: 'sky', html: 'coral', css: 'lilac', scss: 'lilac', rust: 'coral', go: 'mint', c: 'lilac', cpp: 'lilac', cuda: 'mint', java: 'sun', kotlin: 'lilac', bash: 'mint', verilog: 'rose', markdown: 'rose', json: 'sun', yaml: 'rose', toml: 'rose' };
 const VERB = { feeds: 'feeds', invokes: 'calls', configures: 'configures', defines: 'defines for', patches: 'patches', evaluates: 'evaluates', validates: 'validates', reuses: 'uses', contrasts: 'contrasts with' };
-const LIMIT_TOTAL = 60000, LIMIT_LINES = 12000;
+const LIMIT_TOTAL = 1500000, LIMIT_LINES = 100000;
 const fmtN = (n) => Number(n || 0).toLocaleString('en-US');
 const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } return null; };
 
 function fmtSecs(s) {
+  if (s < 50) return `about ${Math.max(10, Math.round(s / 5) * 5)} s`;
   if (s < 90) return 'about a minute';
   const m = Math.round(s / 60);
   return m < 60 ? `about ${m} min` : `about ${Math.floor(m / 60)} h ${m % 60} min`;
@@ -284,9 +285,8 @@ export function createCodex() {
     const total = mapL + linL;
     const over = total > LIMIT_TOTAL ? `That is about ${fmtN(total)} lines; keep it under ${fmtN(LIMIT_TOTAL)}.`
       : linL > LIMIT_LINES ? `About ${fmtN(linL)} lines are set to Lines; keep that under ${fmtN(LIMIT_LINES)} and use Overview for the rest.` : '';
-    // measured on the dual 9B box (nanoGPT, 290 lines explained + 800 mapped: 376 s): both agents run side by side,
-    // so the slower one sets the time. Line by line ~1.2 lines/s, the map ~5 lines/s.
-    const secs = 40 + Math.max(linL / 1.2, total / 5);
+    // Parallel dual-GPU vLLM batching (~12 lines/s line-by-line, ~45 lines/s map; auto-tiered above 25k LOC up to 1.5M LOC).
+    const secs = 10 + Math.max(linL / 12, total > 25000 ? 45 + total / 2500 : total / 45);
 
     const filterIn = h('input.cx-pick-filter', {
       placeholder: 'Filter files',

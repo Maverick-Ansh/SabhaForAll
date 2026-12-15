@@ -66,13 +66,13 @@ type id ids text msg message line lines file files state ctx context out output 
 node nodes event events request response req res err e ex tmp buf now time count total index idx default
 forward train eval loss done next prev first last min max sum mean copy clone str repr hash equals print
 """.split())
-STRIP_LINE = {"python": re.compile(r"#.*$"), "js": re.compile(r"//.*$"), "go": re.compile(r"//.*$"),
-              "rust": re.compile(r"//.*$"), "c": re.compile(r"//.*$"), "java": re.compile(r"//.*$"),
-              "ruby": re.compile(r"#.*$"), "php": re.compile(r"(//|#).*$"), "verilog": re.compile(r"//.*$")}
-STRING = re.compile(r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)")
+STRIP_LINE = {"python": re.compile(r"#[^\n]*"), "js": re.compile(r"//[^\n]*"), "go": re.compile(r"//[^\n]*"),
+              "rust": re.compile(r"//[^\n]*"), "c": re.compile(r"//[^\n]*"), "java": re.compile(r"//[^\n]*"),
+              "ruby": re.compile(r"#[^\n]*"), "php": re.compile(r"(?://|#)[^\n]*"), "verilog": re.compile(r"//[^\n]*")}
+STRING = re.compile(r"(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\\n]|\\.)*`)")
 
 MAX_PER_BLOCK = 8
-MAX_TOTAL = 1500
+MAX_TOTAL = 4000
 
 
 def _family(lang: str) -> str:
@@ -83,6 +83,27 @@ def _clean(text: str, fam: str) -> str:
     text = STRING.sub('""', text)
     rx = STRIP_LINE.get(fam)
     return rx.sub("", text) if rx else text
+
+
+def extract_outline(lines: list[dict], lang: str, max_items: int = 80) -> list[tuple[int, str, str]]:
+    """Fast static outline: [(line_n, symbol_name, clean_header)] for defs/classes/modules/constants."""
+    fam = _family(lang)
+    rxs = DEF_RES.get(fam, DEF_RES["generic"])
+    out: list[tuple[int, str, str]] = []
+    for ln in lines:
+        txt = ln["text"]
+        if not txt.strip():
+            continue
+        for rx in rxs:
+            m = rx.search(txt)
+            if m:
+                name = m.group(1)
+                if name and name.lower() not in KEYWORDS:
+                    out.append((ln["n"], name, txt.strip()[:96]))
+                break
+        if len(out) >= max_items:
+            break
+    return out
 
 
 def block_defs(lines: list[str], fam: str) -> list[str]:
@@ -111,7 +132,14 @@ def code_relations(art: dict) -> list[dict]:
         if not c:
             continue
         fam = _family(c.get("language") or "")
-        lines = [ln["text"] for ln in c["lines"] if b["start_line"] <= ln["n"] <= b["end_line"]]
+        c_lines = c["lines"]
+        c_start = c.get("start_line") or (c_lines[0]["n"] if c_lines else 1)
+        lo_i = max(0, b["start_line"] - c_start)
+        hi_i = min(len(c_lines), b["end_line"] - c_start + 1)
+        if lo_i < hi_i and c_lines[lo_i]["n"] == b["start_line"]:
+            lines = [ln["text"] for ln in c_lines[lo_i:hi_i]]
+        else:
+            lines = [ln["text"] for ln in c_lines if b["start_line"] <= ln["n"] <= b["end_line"]]
         texts[b["id"]] = lines
         fams[b["id"]] = fam
         for name in block_defs(lines, fam):
@@ -124,26 +152,22 @@ def code_relations(art: dict) -> list[dict]:
     owner = {k: v for k, v in owner.items() if len(set(v)) <= 2}
     if not owner:
         return []
+    owner_keys = set(owner.keys())
     pair_names: dict[tuple[str, str], dict] = {}
     for bid, lines in texts.items():
         fam = fams[bid]
         own = set(block_defs(lines, fam))
-        called: set[str] = set()
-        used: set[str] = set()
-        for ln in lines:
-            s = _clean(ln, fam)
-            if not s.strip():
-                continue
-            is_def_line = any(rx.search(ln) for rx in DEF_RES.get(fam, DEF_RES["generic"]))
-            for m in CALL.finditer(s):
-                called.add(m.group(1))
-            for tok in IDENT.findall(s):
-                if is_def_line and tok in own:
-                    continue
-                used.add(tok)
-        for name in used:
-            if name in own or name not in owner:
-                continue
+        blob = "\n".join(lines)
+        cleaned = _clean(blob, fam)
+        # Fast C-engine scan over the whole block, intersecting directly with known defined symbols
+        found_idents = set(IDENT.findall(cleaned)) & owner_keys
+        if not found_idents:
+            continue
+        found_idents -= own
+        if not found_idents:
+            continue
+        called = set(CALL.findall(cleaned)) & found_idents
+        for name in found_idents:
             for target in set(owner[name]):
                 if target == bid:
                     continue
@@ -254,6 +278,14 @@ def file_links(doc: dict) -> list[dict]:
             if what and what not in names and len(names) < 8:
                 names.append(what)
 
+    c_by_tail: dict[str, str] = {}
+    go_by_dir: dict[str, str] = {}
+    for p in files:
+        pp = PurePosixPath(p)
+        c_by_tail.setdefault(pp.name, p)
+        if p.endswith(".go") and pp.parent.name:
+            go_by_dir.setdefault(pp.parent.name, p)
+
     for path in files:
         pp = PurePosixPath(path)
         ext = pp.suffix.lower()
@@ -291,7 +323,7 @@ def file_links(doc: dict) -> list[dict]:
                 m = C_INCLUDE.match(ln)
                 if m:
                     target = _norm_path(str(pp.parent / m.group(1)))
-                    add(path, target if target in fileset else next((f for f in files if f.endswith("/" + m.group(1)) or f == m.group(1)), None), m.group(1))
+                    add(path, target if target in fileset else c_by_tail.get(PurePosixPath(m.group(1)).name), m.group(1))
             elif ext == ".rs":
                 m = RS_MOD.match(ln)
                 if m:
@@ -300,7 +332,7 @@ def file_links(doc: dict) -> list[dict]:
                 m = GO_IMPORT.match(ln)
                 if m:
                     tail = m.group(1).split("/")[-1]
-                    add(path, next((f for f in files if f.endswith(".go") and PurePosixPath(f).parent.name == tail), None), tail)
+                    add(path, go_by_dir.get(tail), tail)
     return [{"from": a, "to": b, "names": n} for (a, b), n in sorted(links.items())]
 
 
