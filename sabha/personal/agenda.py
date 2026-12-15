@@ -22,13 +22,15 @@ _cache: dict[str, tuple[float, str]] = {}
 
 def fetch(url: str, max_age: float = 300) -> str:
     import time
-    hit = _cache.get(url)
-    if hit and time.time() - hit[0] < max_age:
-        return hit[1]
     url = url.replace("webcal://", "https://", 1)
+    hit = _cache.get(url)
+    if max_age > 0 and hit and time.time() - hit[0] < max_age:
+        return hit[1]
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Sabha calendar)"})
     with urllib.request.urlopen(req, timeout=25) as r:
         text = r.read().decode("utf-8", "replace")
+    if "BEGIN:VCALENDAR" not in text:
+        raise ValueError("URL did not return a valid iCal (.ics) feed — use Google Calendar's Secret address in iCal format.")
     _cache[url] = (time.time(), text)
     return text
 
@@ -152,14 +154,15 @@ def _occurrences(ev: dict, lo: dt.datetime, hi: dt.datetime) -> list[dt.datetime
     return out
 
 
-def upcoming(url: str, tz_name: str = "Asia/Kolkata", days: float = 1.0, start: dt.datetime | None = None) -> list[dict]:
+def upcoming(url: str, tz_name: str = "Asia/Kolkata", days: float = 1.0, start: dt.datetime | None = None,
+             fresh: bool = False) -> list[dict]:
     tz = ZoneInfo(tz_name)
     lo = start or dt.datetime.now(tz)
     if start is None and days >= 1:  # "today" means from midnight, not from now
         lo = lo.replace(hour=0, minute=0, second=0, microsecond=0)
     hi = lo + dt.timedelta(days=days)
     rows = []
-    for ev in parse(fetch(url), tz):
+    for ev in parse(fetch(url, max_age=0 if fresh else 300), tz):
         if ev.get("status") == "cancelled":
             continue
         length = (ev.get("end") or ev["start"] + dt.timedelta(hours=0 if ev.get("all_day") else 1)) - ev["start"]

@@ -147,6 +147,43 @@ async def run() -> None:
             assert r.status == 200
             print("PASS  Ira task cancel & delete")
 
+            # Clean slate, session history, recurring routines, pause/resume & clear-done
+            st_sess = await (await cli.get("/api/ira")).json()
+            assert st_sess["active_session_id"] and len(st_sess["sessions"]) >= 1 and len(st_sess["chat"]) >= 2
+            first_sid = st_sess["active_session_id"]
+            clean_st = await (await cli.post("/api/ira/sessions/clean", json={})).json()
+            assert clean_st["active_session_id"] == "" and clean_st["chat"] == []
+            assert any(s["id"] == first_sid for s in clean_st["sessions"])
+            # New chat after clean slate spawns a second session
+            r = await cli.post("/api/ira/chat", json={"text": "Fresh topic on a clean slate"})
+            assert r.status == 200
+            st_after = await (await cli.get("/api/ira")).json()
+            second_sid = st_after["active_session_id"]
+            assert second_sid and second_sid != first_sid and len(st_after["sessions"]) >= 2
+            # Re-open first session and verify its transcript returns
+            reopened = await (await cli.post(f"/api/ira/sessions/{first_sid}/open", json={})).json()
+            assert reopened["active_session_id"] == first_sid and len(reopened["chat"]) >= 2
+            # Delete second session
+            after_del = await (await cli.delete(f"/api/ira/sessions/{second_sid}")).json()
+            assert all(s["id"] != second_sid for s in after_del["sessions"])
+            # Recurring routine pause/resume + clear-done preserves scheduled routines
+            reg_res = await cli.post("/api/ira/tasks", json={
+                "title": "Daily arXiv scan", "kind": "research", "recur": "daily", "delay_minutes": 60,
+            })
+            assert reg_res.status == 201
+            reg = await reg_res.json()
+            assert reg["status"] == "scheduled" and reg["recur"] == "daily"
+            paused = await (await cli.post(f"/api/ira/tasks/{reg['id']}/pause", json={})).json()
+            assert paused["status"] == "paused"
+            resumed = await (await cli.post(f"/api/ira/tasks/{reg['id']}/resume", json={})).json()
+            assert resumed["status"] == "scheduled"
+            cleared = await (await cli.post("/api/ira/tasks/clear-done", json={})).json()
+            assert cleared["ok"] and cleared["removed"] >= 1
+            st_final = await (await cli.get("/api/ira")).json()
+            assert any(t["id"] == reg["id"] and t["status"] == "scheduled" for t in st_final["tasks"])
+            assert st_final["counts"]["regular"] >= 1
+            print("PASS  Clean slate, session history, recurring pause/resume & clear-done")
+
             # 3. Precision Lip-Sync & WordBoundary Viseme Timeline Tests
             clean, cues = parse_acted_text("[warm] Hey Mom! [think] Look at the moon, [excited] awesome voice!")
             assert "[" not in clean and "Hey Mom!" in clean, clean
@@ -265,11 +302,47 @@ async def run() -> None:
                 summary = await (await cli.post("/api/ira/chat", json={"context": "inbox"})).json()
                 assert "1 unread out of 2" in summary["message"]["text"]
                 for name in ("gmail", "calendar", "twilio"):
-                    assert (await (await cli.post("/api/ira/connectors/test", json={"channel": name})).json())["ok"]
+                    res_t = await (await cli.post("/api/ira/connectors/test", json={"channel": name})).json()
+                    assert res_t["ok"], res_t
+                    if name == "calendar":
+                        assert "1 upcoming event" in res_t["message"] and "Review" in res_t["message"], res_t
+            # webcal:// URLs normalize to https://, and non-iCal HTML pages fail clearly instead of silently returning empty
+            res_wc = await cli.put("/api/ira/connectors", json={"calendar": {"ics_url": "webcal://example.invalid/cal.ics"}})
+            assert res_wc.status == 200 and hub.personal.cfg["calendar"]["ics_url"] == "https://example.invalid/cal.ics"
+            with patch("sabha.personal.agenda.upcoming", side_effect=ValueError("URL did not return a valid iCal (.ics) feed")):
+                bad_cal = await (await cli.post("/api/ira/connectors/test", json={"channel": "calendar"})).json()
+                assert not bad_cal["ok"] and "iCal" in bad_cal["message"], bad_cal
+            # Portable Vault export & import restores Calendar + connections onto a fresh box with zero Kaggle secrets
+            v_res = await cli.get("/api/ira/vault/export")
+            assert v_res.status == 200
+            vault_bundle = await v_res.json()
+            assert vault_bundle["personal"]["calendar"]["ics_url"] == "https://example.invalid/cal.ics"
+            fresh_cfg = Config(data_dir=base / "fresh_box_data", demo=True, no_auth=True)
+            fresh_hub = Hub(fresh_cfg)
+            try:
+                assert not fresh_hub.ira.channels_status()["calendar"]["ok"]
+                restored_snap = fresh_hub.ira.import_vault(vault_bundle)
+                assert restored_snap["channels"]["calendar"]["ok"]
+                assert fresh_hub.personal.cfg["calendar"]["ics_url"] == "https://example.invalid/cal.ics"
+                assert restored_snap["owner"]["name"] == "Owner"
+                assert restored_snap["contacts"] == body["contacts"]
+            finally:
+                fresh_hub.store.close()
+            print("PASS  Portable Vault export/import restores Calendar & connections with zero Kaggle secrets")
             with patch("sabha.personal.mail.inbox", side_effect=OSError(secret)):
                 res = await cli.post("/api/ira/connectors/test", json={"channel": "gmail"})
                 assert not (await res.json())["ok"] and secret not in await res.text()
             print("PASS  Connector updates, Gmail defaults, masked snapshot, sync and offline failures")
+
+        # Rebooting Hub starts on a clean slate while preserving saved sessions in sidebar
+        hub2 = Hub(cfg)
+        try:
+            snap2 = hub2.ira.snapshot()
+            assert snap2["active_session_id"] == "" and snap2["chat"] == []
+            assert any(s["id"] == first_sid for s in snap2["sessions"])
+            print("PASS  Fresh hub boot opens on clean slate with saved sessions intact")
+        finally:
+            hub2.store.close()
 
     print("ALL IRA TESTS PASSED")
 

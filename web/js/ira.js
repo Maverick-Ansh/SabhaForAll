@@ -38,6 +38,57 @@ const rates = [
 ];
 const date = (ts) =>
   new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const relTime = (ts) => {
+  if (!ts) return '';
+  const diff = Math.round(ts - Date.now() / 1000);
+  const abs = Math.abs(diff);
+  if (abs < 45) return diff >= 0 ? 'now' : 'just now';
+  if (abs < 3600) {
+    const m = Math.round(abs / 60);
+    return diff >= 0 ? `in ${m}m` : `${m}m ago`;
+  }
+  if (abs < 86400) {
+    const hVal = Math.round(abs / 3600);
+    return diff >= 0 ? `in ${hVal}h` : `${hVal}h ago`;
+  }
+  return date(ts);
+};
+const fmtDur = (s) => {
+  if (!s || s <= 0) return '';
+  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  return rem ? `${m}m ${rem}s` : `${m}m`;
+};
+const dayGroup = (ts) => {
+  if (!ts) return 'Earlier';
+  const d0 = new Date();
+  d0.setHours(0, 0, 0, 0);
+  const ms = ts * 1000;
+  if (ms >= d0.getTime()) return 'Today';
+  if (ms >= d0.getTime() - 86400000) return 'Yesterday';
+  if (ms >= d0.getTime() - 6 * 86400000) return 'Last 7 days';
+  return 'Earlier';
+};
+const SIDE_KEY = 'sabha.ira.side';
+const MUTE_KEY = 'sabha.ira.muted';
+const TAB_INIT_KEY = 'sabha.ira.tab_initialized';
+const sideNarrow = () => matchMedia('(max-width: 1040px)').matches;
+const SCHEDULE_KINDS = [
+  ['reminder', 'Reminder'],
+  ['calendar', 'Calendar event'],
+  ['errand', 'Web scout errand'],
+  ['research', 'Research brief'],
+  ['code', 'Code audit'],
+  ['workflow', 'Nirmana workflow'],
+];
+const RECURRENCE_OPTIONS = [
+  ['once', 'One-time'],
+  ['hourly', 'Every hour'],
+  ['daily', 'Daily'],
+  ['weekly', 'Weekly'],
+];
+const RECUR_LABEL = { hourly: 'Hourly', daily: 'Daily', weekly: 'Weekly', once: 'Timed' };
 const row = (...children) => h('div.is-row', null, children);
 const small = (text) => h('span.is-note', null, text);
 const title = (text) => h('h3', null, text);
@@ -122,7 +173,20 @@ export function createIra() {
     chatKey = '',
     taskKey = '',
     approvalKey = '',
+    sideKey = '',
+    inspectorKey = '',
     captionTimer;
+  let sideFilter = 'all',
+    sideQuery = '',
+    selectedTaskId = null,
+    sideAddOpen = false,
+    sideCollapsed = false,
+    muted = false;
+  try {
+    sideCollapsed = localStorage.getItem(SIDE_KEY) === 'closed';
+    muted = localStorage.getItem(MUTE_KEY) === '1';
+  } catch {}
+  let tabCleanChecked = false;
   let avatar = AVATAR_LIST.find((a) => a.id === savedAvatarId());
   let voiceEpoch = 0,
     pendingConfig = 0,
@@ -180,7 +244,33 @@ export function createIra() {
       saveConfig({ voice_autoplay: auto.checked });
     },
   });
-  const stop = button('Stop voice', silence, 'is-stop');
+  const mutePill = button('', () => setMuted(!muted), 'is-mute-pill');
+  const stageMute = button('', () => setMuted(!muted), 'is-stage-mute');
+  function syncMuteUI() {
+    mutePill.replaceChildren(icon(muted ? 'speaker-off' : 'speaker', 13), muted ? 'Muted' : 'Mute');
+    mutePill.title = muted ? 'Voice muted (text-only mode) — tap to unmute' : 'Mute Ira voice (text-only mode)';
+    mutePill.setAttribute('aria-label', mutePill.title);
+    mark(mutePill, muted);
+    stageMute.replaceChildren(icon(muted ? 'speaker-off' : 'speaker', 15));
+    stageMute.title = mutePill.title;
+    stageMute.setAttribute('aria-label', mutePill.title);
+    mark(stageMute, muted);
+    stage.el.dataset.muted = muted ? '1' : '0';
+    full?.sync();
+  }
+  function setMuted(next) {
+    muted = Boolean(next);
+    try {
+      localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+    } catch {}
+    if (muted) {
+      silence();
+      show('Muted — text only', 2400);
+    } else {
+      show('Voice unmuted', 2000);
+    }
+    syncMuteUI();
+  }
   const call = button('', () => (micActive && handsFree ? closeMic() : startMic(true)), 'is-primary is-call');
   const meter = h(
     'div.is-meter',
@@ -230,7 +320,7 @@ export function createIra() {
   const fullOpen = button(icon('expand', 15), () => enterFull(), 'is-full-open');
   fullOpen.title = 'Talk full screen';
   fullOpen.setAttribute('aria-label', 'Talk full screen');
-  stage.el.append(fullOpen);
+  stage.el.append(stageMute, fullOpen);
   function enterFull() {
     if (full || !active) return;
     const home = stage.el.parentNode,
@@ -254,6 +344,7 @@ export function createIra() {
     });
     const talk = button('', () => (micActive && handsFree ? closeMic() : startMic(true)), 'is-primary ira-full-talk');
     const hush = button([icon('stop', 14), 'Stop'], silence, 'ira-full-hush');
+    const fmMute = button('', () => setMuted(!muted), 'ira-full-mute');
     const close = button(icon('shrink', 18), () => exitFull(), 'ira-full-close');
     close.title = 'Leave full screen (Esc)';
     close.setAttribute('aria-label', 'Leave full screen');
@@ -270,7 +361,7 @@ export function createIra() {
       'div.ira-full',
       { role: 'dialog', 'aria-modal': 'true' },
       h('div.ira-full-sky', { 'aria-hidden': 'true' }),
-      h('header.ira-full-top', null, h('div.ira-full-who', null, fname, frole), fstate, close),
+      h('header.ira-full-top', null, h('div.ira-full-who', null, fname, frole), fstate, fmMute, close),
       place,
       bottom,
     );
@@ -302,6 +393,10 @@ export function createIra() {
         typed.placeholder = 'Type to ' + avatar.name + '…';
         talk.replaceChildren(icon('mic', 18), micActive && handsFree ? 'End call' : 'Talk');
         mark(talk, micActive && handsFree);
+        fmMute.replaceChildren(icon(muted ? 'speaker-off' : 'speaker', 17));
+        fmMute.title = muted ? 'Muted (text only) — tap to unmute' : 'Mute voice (text only)';
+        fmMute.setAttribute('aria-label', fmMute.title);
+        mark(fmMute, muted);
         hush.hidden = !speaking;
       },
       teardown() {
@@ -333,7 +428,7 @@ export function createIra() {
   const left = h(
     'aside.is-presence',
     null,
-    h('div.is-identity', null, name, role, row(mood, emotion, stop)),
+    h('div.is-identity', null, name, role, row(mood, emotion, mutePill)),
     stage.el,
     caption,
     cast,
@@ -348,18 +443,563 @@ export function createIra() {
     ),
     services,
   );
+  // ---- Collapsible Ira Sidebar (Clean Slate, Timed & Regular, Jobs Run, Past Sessions) ----
+  const sideSearch = h('input.is-rail-search-in', {
+    type: 'search',
+    placeholder: 'Search routines, jobs, chats…',
+    'aria-label': 'Filter Ira sidebar',
+    autocomplete: 'off',
+    oninput: () => {
+      sideQuery = sideSearch.value;
+      sideKey = '';
+      renderSidebar();
+    },
+    onkeydown: (e) => {
+      if (e.key === 'Escape' && sideQuery) {
+        e.stopPropagation();
+        sideQuery = '';
+        sideSearch.value = '';
+        sideKey = '';
+        renderSidebar();
+      }
+    },
+  });
+  const sideSegs = h('div.is-rail-segs', { role: 'tablist', 'aria-label': 'Sidebar filter' });
+  const sideAddTitle = h('input', { placeholder: 'e.g. Check arXiv papers or take a walk', 'aria-label': 'Routine or reminder title' });
+  const sideAddKind = select('Job type', SCHEDULE_KINDS);
+  const sideAddRecur = select('Repeat', RECURRENCE_OPTIONS);
+  const sideAddWhen = h('input', { type: 'datetime-local', 'aria-label': 'Scheduled time' });
+  const setQuickTime = (minutes) => {
+    const dt = new Date(Date.now() + minutes * 60000);
+    dt.setMinutes(dt.getMinutes() - dt.getTimezoneOffset());
+    sideAddWhen.value = dt.toISOString().slice(0, 16);
+  };
+  const setTomorrowMorning = () => {
+    const dt = new Date();
+    dt.setDate(dt.getDate() + 1);
+    dt.setHours(9, 0, 0, 0);
+    dt.setMinutes(dt.getMinutes() - dt.getTimezoneOffset());
+    sideAddWhen.value = dt.toISOString().slice(0, 16);
+  };
+  const sideAddForm = h(
+    'div.is-rail-add',
+    { hidden: true },
+    sideAddTitle,
+    h('div.is-rail-add-row', null, sideAddKind, sideAddRecur),
+    sideAddWhen,
+    h(
+      'div.is-rail-chips',
+      null,
+      button('+15m', () => setQuickTime(15)),
+      button('+1h', () => setQuickTime(60)),
+      button('9am tmw', setTomorrowMorning),
+    ),
+    h(
+      'div.is-rail-add-actions',
+      null,
+      button(
+        'Schedule',
+        async () => {
+          const titleTxt = sideAddTitle.value.trim();
+          if (!titleTxt) {
+            sideAddTitle.focus();
+            return toast('Enter a title for this schedule or routine.');
+          }
+          const payload = {
+            title: titleTxt,
+            prompt: titleTxt,
+            kind: sideAddKind.value,
+            recur: sideAddRecur.value,
+          };
+          if (sideAddWhen.value) {
+            const run_at = new Date(sideAddWhen.value).getTime() / 1000;
+            if (Number.isFinite(run_at) && run_at > Date.now() / 1000) payload.run_at = run_at;
+            else if (payload.recur === 'once') return toast('Choose a future time or pick a repeating cadence.');
+          }
+          await post(base + '/tasks', payload);
+          sideAddTitle.value = '';
+          sideAddWhen.value = '';
+          sideAddOpen = false;
+          sideAddForm.hidden = true;
+          sideKey = '';
+          taskKey = '';
+          await refresh();
+          toast(payload.recur !== 'once' ? `Scheduled (${RECUR_LABEL[payload.recur]})` : 'Scheduled');
+        },
+        'is-primary',
+      ),
+      button('Cancel', () => {
+        sideAddOpen = false;
+        sideAddForm.hidden = true;
+      }),
+    ),
+  );
+  const sideList = h('div.is-rail-list', { role: 'list' });
+  const sideFoot = h('div.is-rail-foot');
+  const sideLiveDot = h('span.is-rail-dot', { 'aria-hidden': 'true' });
+  const sideToggleBadge = h('span.is-rail-badge', { hidden: true });
+  const sideToggle = button(
+    [icon('panel', 15), h('span', null, 'Activity'), sideToggleBadge],
+    () => (sideNarrow() ? openSideDrawer() : setSideCollapsed(false)),
+    'is-rail-open',
+  );
+  sideToggle.title = 'Show Ira sidebar (Timed, Jobs & Sessions)';
+  const sideCleanHead = button([icon('plus', 14), 'Clean slate'], () => startCleanSlate(), 'is-clean-pill');
+  sideCleanHead.title = 'Start a fresh empty Ira conversation (past chats stay in the sidebar)';
+  const sideScrim = h('div.is-rail-scrim', { onclick: () => closeSideDrawer() });
+  const sideRail = h(
+    'aside.is-rail',
+    { 'aria-label': 'Ira schedules, jobs and sessions' },
+    h(
+      'div.is-rail-head',
+      null,
+      h('div.is-rail-brand', null, sideLiveDot, h('span', null, 'Ira Rail')),
+      button(icon('panel', 15), () => (sideNarrow() ? closeSideDrawer() : setSideCollapsed(true)), 'is-rail-fold'),
+    ),
+    button([icon('plus', 15), 'Clean slate'], () => startCleanSlate(), 'is-rail-clean'),
+    h('label.is-rail-search', null, icon('search', 14), sideSearch),
+    sideSegs,
+    sideAddForm,
+    sideList,
+    sideFoot,
+  );
+  function applySide() {
+    el.classList.toggle('is-side-closed', sideCollapsed && !sideNarrow());
+    if (!sideNarrow()) el.classList.remove('is-side-drawer');
+  }
+  function setSideCollapsed(v) {
+    if (sideNarrow()) {
+      if (v) closeSideDrawer();
+      return;
+    }
+    sideCollapsed = v;
+    try {
+      localStorage.setItem(SIDE_KEY, v ? 'closed' : 'open');
+    } catch {}
+    applySide();
+  }
+  function openSideDrawer() {
+    el.classList.add('is-side-drawer');
+  }
+  function closeSideDrawer() {
+    el.classList.remove('is-side-drawer');
+  }
+  addEventListener('resize', applySide);
+  applySide();
+
   const navBar = h(
     'nav.is-tabs',
     { 'aria-label': 'Ira workspace' },
-    tabs.map((t, i) => button(t, () => open(i))),
+    tabs.map((t, i) =>
+      button(t, () => {
+        if (i === 0 && tab === 0 && !selectedTaskId) {
+          if (sideNarrow()) el.classList.contains('is-side-drawer') ? closeSideDrawer() : openSideDrawer();
+          else setSideCollapsed(!sideCollapsed);
+          return;
+        }
+        open(i);
+      }),
+    ),
   );
+  navBar.children[0].title = 'Assistant (click again to toggle sidebar)';
+  const workHead = h('div.is-work-head', null, sideToggle, navBar, sideCleanHead);
   const pulse = h('div.is-pulse'),
     approvals = h('div.is-approvals'),
     thread = h('div.is-thread', { role: 'log' });
+  const inspector = h('div.is-scroll.is-inspector');
   const body = h('div.is-body'),
-    workspace = h('section.is-work', null, navBar, body);
-  el.append(h('div.is-studio', null, left, workspace));
+    workspace = h('section.is-work', null, workHead, body);
+  el.append(h('div.is-studio', null, sideScrim, sideRail, left, workspace));
   stage.attachParallax(el);
+
+  async function startCleanSlate({ silent = false } = {}) {
+    closeSideDrawer();
+    selectedTaskId = null;
+    inspectorKey = '';
+    if (data && (data.active_session_id || data.chat?.length)) {
+      data = await post(base + '/sessions/clean', {});
+      chatKey = '';
+      sideKey = '';
+    }
+    open(0);
+    renderSidebar();
+    if (!silent) {
+      input.focus();
+      toast('Clean slate ready', { sub: 'Past sessions and routines stay saved in the sidebar.' });
+    }
+  }
+  async function openSessionById(sid) {
+    closeSideDrawer();
+    selectedTaskId = null;
+    inspectorKey = '';
+    data = await post(base + '/sessions/' + encodeURIComponent(sid) + '/open', {});
+    chatKey = '';
+    sideKey = '';
+    open(0);
+    renderSidebar();
+  }
+  function inspectTask(tid) {
+    closeSideDrawer();
+    selectedTaskId = tid;
+    inspectorKey = '';
+    sideKey = '';
+    Array.from(navBar.children).forEach((b) => mark(b, false));
+    body.replaceChildren(inspector);
+    renderInspector();
+    renderSidebar();
+    if (matchMedia('(max-width: 820px)').matches) workspace.scrollIntoView({ block: 'start' });
+  }
+  function renderInspector() {
+    if (!selectedTaskId || !data) return;
+    const t = data.tasks.find((x) => x.id === selectedTaskId);
+    if (!t) {
+      selectedTaskId = null;
+      open(0);
+      return;
+    }
+    const key = JSON.stringify(t);
+    if (key === inspectorKey) return;
+    inspectorKey = key;
+    const running = ['running', 'queued'].includes(t.status);
+    const paused = t.status === 'paused';
+    const path = base + '/tasks/' + t.id;
+    const runAction = async (verb) => {
+      if (verb === 'remove') {
+        if (!confirm('Remove this item?')) return;
+        await del(path);
+        selectedTaskId = null;
+        await refresh();
+        open(0);
+        return;
+      }
+      await post(path + '/' + verb);
+      inspectorKey = '';
+      sideKey = '';
+      taskKey = '';
+      await refresh();
+      renderInspector();
+    };
+    const isRegular = t.recur && t.recur !== 'once';
+    const metaParts = [
+      isRegular ? `Repeats ${t.recur}` : 'One-time',
+      t.run_at ? (t.status === 'scheduled' || paused ? `Next: ${date(t.run_at)} (${relTime(t.run_at)})` : `Scheduled: ${date(t.run_at)}`) : '',
+      t.duration_s ? `Ran in ${fmtDur(t.duration_s)}` : '',
+      t.finished_ts ? `Finished ${relTime(t.finished_ts)}` : '',
+    ].filter(Boolean);
+    inspector.replaceChildren(
+      row(
+        button([icon('chev-left', 14), 'Back to chat'], () => {
+          selectedTaskId = null;
+          open(0);
+          renderSidebar();
+        }),
+        button([icon('plus', 14), 'Clean slate'], () => startCleanSlate()),
+      ),
+      card(
+        row(
+          title(t.title),
+          h('span.is-tag', null, t.kind),
+          isRegular ? h('span.is-tag.is-recur-tag', null, RECUR_LABEL[t.recur] || t.recur) : null,
+          h('span.is-state' + (t.status === 'failed' ? '.is-bad' : paused ? '.is-paused' : ''), null, t.status),
+        ),
+        small(metaParts.join(' · ')),
+        row(
+          ['scheduled', 'paused', 'failed', 'draft', 'done', 'cancelled'].includes(t.status) &&
+            button([icon('play', 13), t.status === 'done' ? 'Run again' : 'Run now'], () => runAction('run'), 'is-primary'),
+          (t.status === 'scheduled' || running) && button('Pause', () => runAction('pause')),
+          paused && button('Resume', () => runAction('resume'), 'is-primary'),
+          (running || t.status === 'scheduled') && button('Cancel', () => runAction('cancel')),
+          t.ref_tab &&
+            button('Open in ' + t.ref_tab + ' →', () =>
+              t.ref_tab === 'codex' && t.ref_id ? nav.openCodex(t.ref_id) : nav.go(t.ref_tab),
+            ),
+          t.result && button('Read aloud', () => speak(t.result, { manual: true })),
+          button('.ics', () => download(path)),
+          button('Remove', () => runAction('remove')),
+        ),
+      ),
+      t.error ? card(title('Error'), h('div.is-error-box', null, t.error)) : null,
+      t.steps?.length
+        ? card(
+            title('Execution steps'),
+            h(
+              'div.is-steps',
+              null,
+              t.steps.map((s) => h('div.is-step', null, small(date(s.ts)), h('span', null, s.text))),
+            ),
+          )
+        : null,
+      t.result
+        ? card(title('Result'), md(t.result))
+        : card(title('Instructions'), h('div.is-note', null, t.prompt || t.title)),
+    );
+  }
+
+  function renderSidebar() {
+    if (!data) return;
+    const allTasks = data.tasks || [];
+    const sessions = data.sessions || [];
+    const timed = allTasks
+      .filter((t) => ['scheduled', 'paused'].includes(t.status) || (t.recur && t.recur !== 'once' && ['running', 'queued'].includes(t.status)))
+      .sort((a, b) => {
+        const ra = a.recur && a.recur !== 'once' ? 0 : 1;
+        const rb = b.recur && b.recur !== 'once' ? 0 : 1;
+        if (ra !== rb) return ra - rb;
+        return (a.run_at || 0) - (b.run_at || 0);
+      });
+    const jobs = allTasks
+      .filter((t) => !['scheduled', 'paused'].includes(t.status))
+      .sort((a, b) => {
+        const actA = ['running', 'queued'].includes(a.status) ? 0 : 1;
+        const actB = ['running', 'queued'].includes(b.status) ? 0 : 1;
+        if (actA !== actB) return actA - actB;
+        return (b.updated_ts || b.created_ts || 0) - (a.updated_ts || a.created_ts || 0);
+      });
+
+    const runningN = data.counts?.running || 0;
+    const activeN = (data.counts?.running || 0) + (data.counts?.scheduled || 0);
+    sideLiveDot.classList.toggle('is-live', runningN > 0);
+    sideToggleBadge.hidden = activeN === 0;
+    sideToggleBadge.textContent = String(activeN);
+    sideCleanHead.classList.toggle('is-quiet', !selectedTaskId && !data.active_session_id && !data.chat?.length);
+
+    const key = JSON.stringify([sideFilter, sideQuery, selectedTaskId, data.active_session_id, sideAddOpen, timed.map((t) => [t.id, t.status, t.run_at, t.updated_ts]), jobs.map((t) => [t.id, t.status, t.updated_ts, t.steps?.length]), sessions]);
+    if (key === sideKey) return;
+    sideKey = key;
+
+    const segDefs = [
+      ['all', 'All', null],
+      ['timed', 'Timed', timed.length || null],
+      ['jobs', 'Jobs', jobs.length || null],
+      ['chats', 'Chats', sessions.length || null],
+    ];
+    sideSegs.replaceChildren(
+      ...segDefs.map(([id, lbl, count]) => {
+        const b = button(count ? [lbl, h('em', null, String(count))] : lbl, () => {
+          sideFilter = id;
+          sideKey = '';
+          renderSidebar();
+        });
+        mark(b, sideFilter === id);
+        return b;
+      }),
+    );
+
+    const q = sideQuery.trim().toLowerCase();
+    const matchTask = (t) => !q || `${t.title} ${t.kind} ${t.recur} ${t.prompt} ${t.status}`.toLowerCase().includes(q);
+    const matchSess = (s) => !q || `${s.title} ${s.preview}`.toLowerCase().includes(q);
+
+    const timedVis = timed.filter(matchTask);
+    const jobsVis = jobs.filter(matchTask);
+    const sessVis = sessions.filter(matchSess);
+
+    sideList.replaceChildren();
+
+    const makeTaskRow = (t, isTimed) => {
+      const running = ['running', 'queued'].includes(t.status);
+      const paused = t.status === 'paused';
+      const regular = t.recur && t.recur !== 'once';
+      const dotCls = running
+        ? 'running'
+        : paused
+          ? 'paused'
+          : t.status === 'failed'
+            ? 'failed'
+            : t.status === 'done'
+              ? 'done'
+              : regular
+                ? 'regular'
+                : 'timed';
+      const meta = isTimed
+        ? [
+            regular ? RECUR_LABEL[t.recur] || t.recur : t.kind,
+            paused ? 'Paused' : running ? 'Running now' : relTime(t.run_at),
+          ].filter(Boolean).join(' · ')
+        : [
+            t.kind,
+            running ? (t.steps?.at(-1)?.text || t.status) : t.status === 'failed' ? 'Failed' : fmtDur(t.duration_s) || t.status,
+            !running ? relTime(t.finished_ts || t.updated_ts || t.created_ts) : '',
+          ].filter(Boolean).join(' · ');
+
+      const rowActions = h('div.is-rail-actions');
+      if (isTimed) {
+        rowActions.append(
+          h(
+            'button.is-rail-act',
+            {
+              type: 'button',
+              title: paused ? 'Resume schedule' : 'Pause schedule',
+              onclick: async (e) => {
+                e.stopPropagation();
+                await post(base + '/tasks/' + t.id + '/' + (paused ? 'resume' : 'pause'));
+                sideKey = '';
+                taskKey = '';
+                await refresh();
+              },
+            },
+            paused ? 'Resume' : 'Pause',
+          ),
+        );
+      } else if (!running) {
+        rowActions.append(
+          h(
+            'button.is-rail-act',
+            {
+              type: 'button',
+              title: 'Run again',
+              onclick: async (e) => {
+                e.stopPropagation();
+                await post(base + '/tasks/' + t.id + '/run');
+                sideKey = '';
+                taskKey = '';
+                await refresh();
+                toast('Queued: ' + t.title);
+              },
+            },
+            icon('play', 11),
+          ),
+        );
+      }
+      return h(
+        'div.is-rail-item' + (selectedTaskId === t.id ? '.on' : '') + (running ? '.is-running' : ''),
+        {
+          role: 'listitem',
+          tabindex: 0,
+          title: t.title + (t.prompt && t.prompt !== t.title ? '\n' + t.prompt : ''),
+          onclick: () => inspectTask(t.id),
+          onkeydown: (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              inspectTask(t.id);
+            }
+          },
+        },
+        h('i.is-dot.' + dotCls, { 'aria-hidden': 'true' }),
+        h('div.is-rail-copy', null, h('div.is-rail-title', null, t.title), h('div.is-rail-meta', null, meta)),
+        rowActions,
+      );
+    };
+
+    if (sideFilter === 'all' || sideFilter === 'timed') {
+      const addToggle = h(
+        'button.is-rail-mini',
+        {
+          type: 'button',
+          title: 'Add timed reminder or regular recurring job',
+          onclick: () => {
+            sideAddOpen = !sideAddOpen;
+            sideAddForm.hidden = !sideAddOpen;
+            if (sideAddOpen) {
+              if (!sideAddWhen.value) setQuickTime(30);
+              sideAddTitle.focus();
+            }
+            sideKey = '';
+            renderSidebar();
+          },
+        },
+        sideAddOpen ? 'Close' : '+ Add',
+      );
+      sideList.append(h('div.is-rail-group', null, h('span', null, 'Timed & regular'), addToggle));
+      if (timedVis.length) {
+        timedVis.forEach((t) => sideList.append(makeTaskRow(t, true)));
+      } else {
+        sideList.append(h('div.is-rail-empty', null, q ? 'No matching schedules.' : 'No timed or regular routines yet.'));
+      }
+    }
+
+    if (sideFilter === 'all' || sideFilter === 'jobs') {
+      const doneCount = jobs.filter((t) => ['done', 'failed', 'cancelled'].includes(t.status)).length;
+      const clearBtn = doneCount
+        ? h(
+            'button.is-rail-mini',
+            {
+              type: 'button',
+              title: 'Clear finished job runs (keeps recurring schedules)',
+              onclick: async () => {
+                await post(base + '/tasks/clear-done', {});
+                if (selectedTaskId && !data.tasks.find((x) => x.id === selectedTaskId)) selectedTaskId = null;
+                sideKey = '';
+                taskKey = '';
+                await refresh();
+                toast('Cleared finished runs');
+              },
+            },
+            'Clear',
+          )
+        : null;
+      sideList.append(h('div.is-rail-group', null, h('span', null, 'Jobs run'), clearBtn));
+      if (jobsVis.length) {
+        jobsVis.slice(0, sideFilter === 'all' ? 12 : 40).forEach((t) => sideList.append(makeTaskRow(t, false)));
+      } else {
+        sideList.append(h('div.is-rail-empty', null, q ? 'No matching jobs.' : 'Jobs Ira runs appear here with logs & results.'));
+      }
+    }
+
+    if (sideFilter === 'all' || sideFilter === 'chats') {
+      sideList.append(h('div.is-rail-group', null, h('span', null, 'Sessions')));
+      if (sessVis.length) {
+        let lastGrp = '';
+        for (const s of sessVis.slice(0, sideFilter === 'all' ? 10 : 40)) {
+          const grp = dayGroup(s.updated_ts || s.created_ts);
+          if (sideFilter === 'chats' && grp !== lastGrp) {
+            lastGrp = grp;
+            sideList.append(h('div.is-rail-subgrp', null, grp));
+          }
+          const isCur = !selectedTaskId && data.active_session_id === s.id;
+          sideList.append(
+            h(
+              'div.is-rail-item' + (isCur ? '.on' : ''),
+              {
+                role: 'listitem',
+                tabindex: 0,
+                title: s.title,
+                onclick: () => openSessionById(s.id).catch(fail),
+                onkeydown: (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openSessionById(s.id).catch(fail);
+                  }
+                },
+              },
+              icon('chat', 13),
+              h(
+                'div.is-rail-copy',
+                null,
+                h('div.is-rail-title', null, s.title),
+                h('div.is-rail-meta', null, `${s.count} msg${s.count === 1 ? '' : 's'} · ${relTime(s.updated_ts || s.created_ts)}`),
+              ),
+              h(
+                'button.is-rail-act.is-rail-del',
+                {
+                  type: 'button',
+                  title: 'Delete session',
+                  'aria-label': 'Delete session',
+                  onclick: async (e) => {
+                    e.stopPropagation();
+                    data = await del(base + '/sessions/' + encodeURIComponent(s.id));
+                    chatKey = '';
+                    sideKey = '';
+                    renderAssistant();
+                    renderSidebar();
+                  },
+                },
+                icon('x', 12),
+              ),
+            ),
+          );
+        }
+      } else {
+        sideList.append(h('div.is-rail-empty', null, q ? 'No matching sessions.' : 'Your chats save here whenever you start a clean slate.'));
+      }
+    }
+
+    const parts = [];
+    if (runningN) parts.push(`${runningN} running`);
+    if (data.counts?.regular) parts.push(`${data.counts.regular} regular`);
+    if (timed.length) parts.push(`${timed.length} timed`);
+    if (jobs.length) parts.push(`${jobs.length} job${jobs.length === 1 ? '' : 's'}`);
+    sideFoot.textContent = parts.length ? parts.join(' · ') : 'Clean slate · ready';
+  }
 
   function status() {
     const state = speaking
@@ -380,7 +1020,6 @@ export function createIra() {
             ? 'transcribing'
             : state;
     stage.setState(state);
-    stop.hidden = !speaking;
     full?.sync();
     send.disabled = busy;
     call.textContent = micActive && handsFree ? 'End hands-free call' : 'Hands-free voice call';
@@ -411,8 +1050,14 @@ export function createIra() {
     status();
     if (micActive && handsFree) resumeCallAfterTurn();
   }
-  function speak(raw) {
+  function speak(raw, opts = {}) {
     if (!active || !raw) return;
+    if (muted) {
+      show(raw, 6000);
+      if (opts.manual) toast('Ira is muted — tap Unmute to hear voice');
+      if (micActive && handsFree) resumeCallAfterTurn();
+      return;
+    }
     const text = raw
       .replace(/https?:\/\/\S+/g, '')
       .replace(/[#*_`>]/g, '')
@@ -875,7 +1520,7 @@ export function createIra() {
         context: isInbox ? 'inbox' : undefined,
       });
       const reply = res.message?.text || res.greeting || res.reply;
-      if (active && epoch === voiceEpoch && (handsFree || auto.checked || full)) speak(reply);
+      if (active && epoch === voiceEpoch && !muted && (handsFree || auto.checked || full)) speak(reply);
       else {
         if (active && epoch === voiceEpoch) show(reply);
         resumeCallAfterTurn();
@@ -899,14 +1544,14 @@ export function createIra() {
     show('Preparing your brief…');
     const b = await get(base + '/brief');
     if (!active || epoch !== voiceEpoch) return;
-    if (aloud || auto.checked) speak(b.spoken_script);
+    if (!muted && (aloud || auto.checked)) speak(b.spoken_script);
     else show(b.spoken_script, 15000);
-    if (!aloud) {
+    if (!aloud || muted) {
       thread.append(
         card(
           title(b.greeting),
           stripEmotionTags(b.spoken_script).slice(b.greeting.length + 1),
-          button('Speak', () => speak(b.spoken_script)),
+          button('Speak', () => speak(b.spoken_script, { manual: true })),
         ),
       );
       thread.scrollTop = thread.scrollHeight;
@@ -1014,7 +1659,7 @@ export function createIra() {
             md(m.text.replace(/\[(warm|excited|think|focused|idle|happy|curious)\]/gi, '')),
             row(
               small(date(m.ts)),
-              button('Speak', () => speak(m.text)),
+              button('Speak', () => speak(m.text, { manual: true })),
             ),
           ),
         ),
@@ -1027,33 +1672,39 @@ export function createIra() {
     inbox = h('div'),
     tasks = h('div.is-list'),
     filters = row();
-  const kind = select('Schedule type', [
-    ['reminder', 'Reminder'],
-    ['calendar', 'Event'],
-  ]);
-  const subject = h('input', { placeholder: 'Title', 'aria-label': 'Title', required: true });
-  const when = h('input', { type: 'datetime-local', 'aria-label': 'Local date and time', required: true });
+  const kind = select('Schedule type', SCHEDULE_KINDS);
+  const recurSel = select('Repeat cadence', RECURRENCE_OPTIONS);
+  const subject = h('input', { placeholder: 'Title or routine prompt', 'aria-label': 'Title', required: true });
+  const when = h('input', { type: 'datetime-local', 'aria-label': 'Local date and time' });
   const scheduleForm = h(
     'details',
     null,
-    h('summary', null, '＋ Schedule reminder or event'),
-    kind,
+    h('summary', null, '＋ Schedule reminder, event, or recurring routine'),
+    row(kind, recurSel),
     subject,
     when,
-    small('Uses this device’s time zone. Export an .ics file to add it to your calendar.'),
+    small('Uses this device’s time zone. Leave time blank on a recurring routine to run immediately and repeat.'),
     button(
       'Schedule',
       async () => {
-        if (!subject.reportValidity() || !when.reportValidity()) return;
-        const run_at = new Date(when.value).getTime() / 1000;
-        if (run_at <= Date.now() / 1000) return toast('Choose a future time.');
-        await post(base + '/tasks', { title: subject.value, kind: kind.value, run_at });
+        if (!subject.reportValidity()) return;
+        const payload = { title: subject.value, prompt: subject.value, kind: kind.value, recur: recurSel.value };
+        if (when.value) {
+          const run_at = new Date(when.value).getTime() / 1000;
+          if (run_at <= Date.now() / 1000) return toast('Choose a future time.');
+          payload.run_at = run_at;
+        } else if (payload.recur === 'once') {
+          return toast('Choose a future time or set a repeat cadence.');
+        }
+        await post(base + '/tasks', payload);
         subject.value = when.value = '';
+        recurSel.value = 'once';
         scheduleForm.open = false;
         filter = 'All';
         taskKey = '';
+        sideKey = '';
         await refresh();
-        toast('Scheduled');
+        toast(payload.recur !== 'once' ? `Scheduled (${RECUR_LABEL[payload.recur]})` : 'Scheduled');
       },
       'is-primary',
     ),
@@ -1080,7 +1731,7 @@ export function createIra() {
       node.replaceChildren();
       if (!data.channels[channel].ok) node.append(button('Connect ' + label + ' →', () => open(3, key)));
       else if (!f) node.append(small('Syncing…'));
-      else if (!f.ok) node.append(button('Sync failed · Retry', loadFeeds));
+      else if (!f.ok) node.append(f.message ? small(f.message) : null, button('Sync failed · Retry', loadFeeds));
       else if (key === 'agenda') {
         for (const e of f.events)
           node.append(
@@ -1140,7 +1791,7 @@ export function createIra() {
     if (key === taskKey) return;
     taskKey = key;
     filters.replaceChildren(
-      ...['All', 'Active', 'Scheduled', 'Done'].map((label) => {
+      ...['All', 'Active', 'Regular', 'Scheduled', 'Paused', 'Done'].map((label) => {
         const b = button(label, () => {
           filter = label;
           renderTasks();
@@ -1152,20 +1803,32 @@ export function createIra() {
     tasks.replaceChildren();
     for (const t of data.tasks) {
       const running = ['running', 'queued'].includes(t.status);
-      if (filter !== 'All' && !(filter === 'Active' ? running : filter.toLowerCase() === t.status)) continue;
+      const regular = t.recur && t.recur !== 'once';
+      if (
+        filter !== 'All' &&
+        !(filter === 'Active' ? running : filter === 'Regular' ? regular : filter.toLowerCase() === t.status)
+      )
+        continue;
       const path = base + '/tasks/' + t.id;
       const action = async (verb) => {
         if (verb === 'remove') {
           if (!confirm('Remove this task?')) return;
           await del(path);
         } else await post(path + '/' + verb);
+        sideKey = '';
+        taskKey = '';
         await refresh();
       };
       tasks.append(
         card(
-          row(title(t.title), h('span.is-tag', null, t.kind), h('span.is-state', null, t.status)),
+          row(
+            title(t.title),
+            h('span.is-tag', null, t.kind),
+            regular ? h('span.is-tag.is-recur-tag', null, RECUR_LABEL[t.recur] || t.recur) : null,
+            h('span.is-state' + (t.status === 'paused' ? '.is-paused' : t.status === 'failed' ? '.is-bad' : ''), null, t.status),
+          ),
           small(
-            [date(t.run_at), t.recur !== 'once' && t.recur, t.steps?.at(-1)?.text].filter(Boolean).join(' · '),
+            [date(t.run_at), t.duration_s && fmtDur(t.duration_s), t.steps?.at(-1)?.text].filter(Boolean).join(' · '),
           ),
           t.error || null,
           t.result ? md(t.result) : t.prompt,
@@ -1174,9 +1837,12 @@ export function createIra() {
               button('Open in ' + t.ref_tab + ' →', () =>
                 t.ref_tab === 'codex' && t.ref_id ? nav.openCodex(t.ref_id) : nav.go(t.ref_tab),
               ),
-            ['scheduled', 'failed', 'draft'].includes(t.status) && button('Run now', () => action('run')),
+            ['scheduled', 'paused', 'failed', 'draft', 'done', 'cancelled'].includes(t.status) &&
+              button(t.status === 'done' ? 'Run again' : 'Run now', () => action('run')),
+            (t.status === 'scheduled' || running) && button('Pause', () => action('pause')),
+            t.status === 'paused' && button('Resume', () => action('resume')),
             (running || t.status === 'scheduled') && button('Cancel', () => action('cancel')),
-            t.result && button('Read', () => speak(t.result)),
+            t.result && button('Read', () => speak(t.result, { manual: true })),
             button('.ics', () => download(path)),
             button('Remove', () => action('remove')),
           ),
@@ -1275,7 +1941,7 @@ export function createIra() {
     [
       'calendar',
       'Google Calendar & profile',
-      'Copy the secret iCal address from Google Calendar settings.',
+      'Paste the Secret address in iCal format (.ics or webcal://) from Google Calendar Settings. Auto-saved to your private HF Drive / Colab Drive, or export your vault file above — no Kaggle Secrets needed.',
       [
         ['owner.name', 'Your name'],
         ['owner.email', 'Your email', 'email'],
@@ -1519,7 +2185,57 @@ export function createIra() {
         }),
       ),
     );
+    const v = data.vault || {};
+    const vaultStatusText = v.cloud_sync
+      ? `Auto-synced to your private HF Drive${v.cloud_repo ? ' (' + v.cloud_repo + ')' : ''} — restores automatically on every new box.`
+      : v.colab_drive
+        ? 'Auto-synced to your mounted Google Drive (Sabha/ira-vault.json) — restores automatically on every new box.'
+        : 'No Kaggle or Colab Secrets needed: download your vault file once and restore it in 1 click on any new box (or add HF_TOKEN once for automatic private cloud sync).';
+    const fileInput = h('input', {
+      type: 'file',
+      accept: '.json,application/json',
+      hidden: true,
+      onchange: async () => {
+        const f = fileInput.files?.[0];
+        fileInput.value = '';
+        if (!f) return;
+        try {
+          const parsed = JSON.parse(await f.text());
+          data = await post(base + '/vault/import', parsed);
+          lastFeed = 0;
+          connectionsHub();
+          await refresh();
+          toast('Connections & Calendar restored!', { tone: 'mint' });
+        } catch (err) {
+          fail(err.message ? err : new Error('Could not read vault file'));
+        }
+      },
+    });
+    const vaultCard = card(
+      row(
+        title('Save & restore without Kaggle Secrets'),
+        h('span.is-tag' + (v.cloud_sync || v.colab_drive ? '.is-good' : ''), null, v.cloud_sync ? 'Private HF Sync On' : v.colab_drive ? 'Google Drive Sync On' : 'Portable Vault'),
+      ),
+      small(vaultStatusText),
+      row(
+        button(
+          'Download vault file',
+          async () => {
+            const res = await fetch(base + '/vault/export', { headers: auth() });
+            if (!res.ok) throw Error('Could not export vault');
+            const url = URL.createObjectURL(await res.blob());
+            h('a', { href: url, download: 'sabha-ira-vault.json' }).click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            toast('Saved sabha-ira-vault.json (keep private)');
+          },
+          'is-primary',
+        ),
+        button('Restore from file', () => fileInput.click()),
+        fileInput,
+      ),
+    );
     connections.replaceChildren(
+      vaultCard,
       small('Blank credentials keep their saved values. Tests use saved settings.'),
       grid,
     );
@@ -1681,6 +2397,8 @@ export function createIra() {
 
   function open(i, target) {
     if (!data) return;
+    selectedTaskId = null;
+    inspectorKey = '';
     tab = i;
     Array.from(navBar.children).forEach((b, j) => mark(b, j === i));
     let anchor;
@@ -1703,6 +2421,7 @@ export function createIra() {
       body.replaceChildren(studio);
       loadOrchestrate();
     }
+    renderSidebar();
     if (anchor) anchor.scrollIntoView({ block: 'nearest' });
     else if (matchMedia('(max-width: 820px)').matches) workspace.scrollIntoView({ block: 'start' });
   }
@@ -1722,6 +2441,20 @@ export function createIra() {
       if (!active || poll !== seq) return;
       const first = !data;
       data = next;
+      // Brand-new browser tab opens on a clean slate while preserving past chats in the sidebar.
+      if (!tabCleanChecked) {
+        tabCleanChecked = true;
+        let seen = false;
+        try {
+          seen = sessionStorage.getItem(TAB_INIT_KEY) === '1';
+          sessionStorage.setItem(TAB_INIT_KEY, '1');
+        } catch {}
+        if (!seen && !deepLink.get('task') && (data.active_session_id || data.chat?.length)) {
+          try {
+            data = await post(base + '/sessions/clean', {});
+          } catch {}
+        }
+      }
       if (first) voice.replaceChildren(...data.voices.map((v) => h('option', { value: v.id }, v.label)));
       if (!pendingConfig) {
         if (first || avatar.id !== data.config.avatar) {
@@ -1756,8 +2489,10 @@ export function createIra() {
         mark(navBar.children[0], true);
         fit();
       }
-      if (tab === 0) renderAssistant();
-      if (tab === 1) renderTasks();
+      if (selectedTaskId) renderInspector();
+      else if (tab === 0) renderAssistant();
+      else if (tab === 1) renderTasks();
+      renderSidebar();
       if (Date.now() - lastFeed > 90000) loadFeeds();
       status();
       if (answer) {
@@ -1772,6 +2507,7 @@ export function createIra() {
   }
   setCast(avatar.id);
   setMode(mode);
+  syncMuteUI();
   status();
   body.append(small('Opening your studio…'));
   return {

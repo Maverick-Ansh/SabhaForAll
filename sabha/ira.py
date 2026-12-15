@@ -480,10 +480,14 @@ class IraManager:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.tasks_path = self.dir / "tasks.json"
         self.chat_path = self.dir / "chat.json"
+        self.sessions_path = self.dir / "sessions.json"
         self.cfg_path = self.dir / "config.json"
         self.memory = IraMemory(self.dir)
         self.tasks: dict[str, dict] = self._load_tasks()
-        self.chat: list[dict] = self._load_chat()
+        self.sessions: list[dict] = self._load_sessions()
+        # Clean slate on every fresh hub boot: past conversations live in the sidebar.
+        self.active_session_id: str = ""
+        self.chat: list[dict] = []
         self._speech_cache = OrderedDict()
         self.cfg: dict = self._load_cfg()
         self.state_mood: str = "idle"  # idle | listening | thinking | speaking | dreaming
@@ -535,6 +539,118 @@ class IraManager:
         tmp.write_text(json.dumps(self.chat[-120:], indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.chat_path)
         self.backup_soon()
+
+    def _load_sessions(self) -> list[dict]:
+        try:
+            raw = json.loads(self.sessions_path.read_text("utf-8"))
+            if isinstance(raw, list):
+                out = []
+                for s in raw[-60:]:
+                    if isinstance(s, dict) and s.get("id") and isinstance(s.get("messages"), list):
+                        out.append({
+                            "id": str(s["id"]),
+                            "title": short(str(s.get("title") or "Session").strip(), 68),
+                            "created_ts": float(s.get("created_ts") or now()),
+                            "updated_ts": float(s.get("updated_ts") or s.get("created_ts") or now()),
+                            "messages": s["messages"][-120:],
+                        })
+                return out
+        except (OSError, ValueError):
+            pass
+        # Migrate legacy chat.json into a saved session so prior history stays in the sidebar.
+        legacy = self._load_chat()
+        if legacy:
+            first_user = next((m.get("text", "") for m in legacy if m.get("role") == "user" and m.get("text")), "")
+            title = short(re.sub(r"\s+", " ", first_user).strip() or "Previous session", 68)
+            first_ts = float(legacy[0].get("ts") or now())
+            last_ts = float(legacy[-1].get("ts") or first_ts)
+            migrated = [{"id": new_id("is"), "title": title, "created_ts": first_ts, "updated_ts": last_ts, "messages": legacy[-120:]}]
+            try:
+                tmp = self.sessions_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(migrated, indent=1, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(self.sessions_path)
+            except OSError:
+                pass
+            return migrated
+        return []
+
+    def _save_sessions(self) -> None:
+        keep = sorted(self.sessions, key=lambda s: float(s.get("updated_ts") or 0))[-60:]
+        self.sessions = keep
+        tmp = self.sessions_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.sessions_path)
+        self._save_chat()
+
+    def _active_session(self) -> dict | None:
+        if not self.active_session_id:
+            return None
+        return next((s for s in self.sessions if s.get("id") == self.active_session_id), None)
+
+    def _ensure_session(self, seed_text: str = "") -> dict:
+        cur = self._active_session()
+        if cur is not None:
+            return cur
+        title = short(re.sub(r"\s+", " ", str(seed_text or "")).strip() or "New session", 68)
+        ts = now()
+        sess = {"id": new_id("is"), "title": title, "created_ts": ts, "updated_ts": ts, "messages": []}
+        self.sessions.append(sess)
+        self.active_session_id = sess["id"]
+        self.chat = sess["messages"]
+        return sess
+
+    def _append_chat(self, *msgs: dict, seed: str = "") -> dict:
+        first_u = seed or next((str(m.get("text") or "") for m in msgs if m.get("role") == "user"), "")
+        sess = self._ensure_session(first_u)
+        sess["messages"].extend(msgs)
+        if len(sess["messages"]) > 120:
+            sess["messages"] = sess["messages"][-120:]
+        sess["updated_ts"] = now()
+        self.chat = sess["messages"]
+        self._save_sessions()
+        return sess
+
+    def clean_slate(self) -> dict:
+        """Start a fresh empty Ira conversation without losing previous sessions or schedules."""
+        self.active_session_id = ""
+        self.chat = []
+        return self.snapshot()
+
+    def open_session(self, sid: str) -> dict:
+        sess = next((s for s in self.sessions if s.get("id") == sid), None)
+        if not sess:
+            raise ApiError(404, "session not found")
+        self.active_session_id = sess["id"]
+        self.chat = sess["messages"]
+        return self.snapshot()
+
+    def delete_session(self, sid: str) -> dict:
+        idx = next((i for i, s in enumerate(self.sessions) if s.get("id") == sid), -1)
+        if idx < 0:
+            raise ApiError(404, "session not found")
+        self.sessions.pop(idx)
+        if self.active_session_id == sid:
+            self.active_session_id = ""
+            self.chat = []
+        self._save_sessions()
+        return self.snapshot()
+
+    def sessions_summary(self) -> list[dict]:
+        ordered = sorted(self.sessions, key=lambda s: float(s.get("updated_ts") or 0), reverse=True)
+        out = []
+        for s in ordered[:40]:
+            msgs = s.get("messages") or []
+            last_txt = str(msgs[-1].get("text") or "") if msgs else ""
+            last_clean = re.sub(r"\[[a-z]+\]\s*", "", last_txt, flags=re.I)
+            out.append({
+                "id": s["id"],
+                "title": s.get("title") or "Session",
+                "created_ts": s.get("created_ts", 0),
+                "updated_ts": s.get("updated_ts", 0),
+                "count": len(msgs),
+                "preview": short(re.sub(r"\s+", " ", last_clean).strip(), 90),
+            })
+        return out
 
     def _load_cfg(self) -> dict:
         base = {
@@ -589,16 +705,143 @@ class IraManager:
         items: dict[str, Path] = {}
         for p in sorted(self.memory.mem_dir.glob("*.md")):
             items[f"ira/memories/{p.name}"] = p
-        for fname in ("episodes.jsonl", "dream_log.jsonl", "memory_meta.json", "tasks.json", "chat.json"):
+        for fname in ("episodes.jsonl", "dream_log.jsonl", "memory_meta.json", "tasks.json", "chat.json", "sessions.json", "config.json"):
             p = self.dir / fname
             if p.exists():
                 items[f"ira/{fname}"] = p
+        if getattr(self.hub, "personal", None) and self.hub.personal.path.exists():
+            items["personal/personal.json"] = self.hub.personal.path
+        if getattr(self.hub, "notifier", None) and self.hub.notifier.path.exists():
+            items["notify.json"] = self.hub.notifier.path
         home = getattr(self.hub, "longmem_home", "")
         if home and os.path.isdir(home):
             for p in sorted(Path(home).glob("*.md")):
                 items[f"memory/{p.name}"] = p
         if items:
             sync.mirror_later(items, f"sabha memory: {self.memory.summary()['total_facts']} facts, {len(self.tasks)} tasks")
+
+    @staticmethod
+    def _colab_vault_path() -> Path | None:
+        gd = Path("/content/drive/MyDrive")
+        if gd.is_dir():
+            return gd / "Sabha" / "ira-vault.json"
+        return None
+
+    def _mirror_colab_vault(self) -> None:
+        if self.hub.cfg.demo:
+            return
+        vp = self._colab_vault_path()
+        if not vp:
+            return
+        try:
+            vp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = vp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.export_vault(), indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(vp)
+        except OSError as e:
+            log.debug("colab drive vault mirror skipped: %s", e)
+
+    def _restore_colab_vault(self) -> bool:
+        if self.hub.cfg.demo:
+            return False
+        vp = self._colab_vault_path()
+        if not vp or not vp.is_file():
+            return False
+        try:
+            bundle = json.loads(vp.read_text("utf-8"))
+            if isinstance(bundle, dict):
+                self.import_vault(bundle, only_empty=True, mirror=False)
+                log.info("ira restored connections vault from %s", vp)
+                return True
+        except Exception as e:
+            log.debug("colab drive vault restore skipped: %s", e)
+        return False
+
+    def vault_status(self) -> dict:
+        drive = getattr(self.hub, "drive", None)
+        sync = getattr(drive, "sync", None) if drive else None
+        has_hf = bool(sync and sync.token() and not self.hub.cfg.demo)
+        repo = (sync.state.get("repo") or "") if sync else ""
+        ch = self.channels_status()
+        connected = sum(1 for k in ("calendar", "email", "ntfy_ring", "telegram", "discord", "slack", "webhook", "call")
+                        if ch.get(k, {}).get("ok"))
+        return {
+            "cloud_sync": has_hf,
+            "cloud_repo": repo,
+            "colab_drive": self._colab_vault_path() is not None,
+            "connected_count": connected,
+        }
+
+    def export_vault(self) -> dict:
+        """Portable JSON bundle of Ira's connections, calendar, contacts, rules & voice config."""
+        personal_cfg = json.loads(json.dumps(self.hub.personal.cfg)) if getattr(self.hub, "personal", None) else {}
+        notify_cfg = json.loads(json.dumps(self.hub.notifier.cfg)) if getattr(self.hub, "notifier", None) else {}
+        return {
+            "version": 1,
+            "exported_ts": now(),
+            "ira_config": dict(self.cfg),
+            "personal": personal_cfg,
+            "notify": notify_cfg,
+        }
+
+    def import_vault(self, bundle: dict, *, only_empty: bool = False, mirror: bool = True) -> dict:
+        """Restore connections, calendar, contacts, rules & Ira config from a portable vault JSON."""
+        if not isinstance(bundle, dict) or not any(k in bundle for k in ("ira_config", "personal", "notify")):
+            raise ApiError(400, "Invalid Sabha vault file")
+
+        personal = bundle.get("personal")
+        if isinstance(personal, dict) and getattr(self.hub, "personal", None):
+            cur = self.hub.personal.cfg
+            for sec in ("owner", "calendar", "mail", "voice"):
+                src = personal.get(sec)
+                if isinstance(src, dict) and isinstance(cur.get(sec), dict):
+                    for k, v in src.items():
+                        if k not in cur[sec] or v in (None, "", "(set)"):
+                            continue
+                        if only_empty and cur[sec].get(k):
+                            continue
+                        cur[sec][k] = v if isinstance(v, (int, float)) else str(v).strip()
+            if isinstance(personal.get("rules"), str) and (not only_empty or not cur.get("rules")):
+                cur["rules"] = personal["rules"].strip()[:3000]
+            if isinstance(personal.get("contacts"), list) and (not only_empty or not cur.get("contacts")):
+                cur["contacts"] = [c for c in personal["contacts"] if isinstance(c, dict) and c.get("name")][:500]
+            self.hub.personal._write()
+
+        notify = bundle.get("notify")
+        if isinstance(notify, dict) and getattr(self.hub, "notifier", None):
+            n = self.hub.notifier
+            with n.lock:
+                for sec, src in notify.items():
+                    if not isinstance(src, dict) or sec not in n.cfg:
+                        continue
+                    dst = dict(n.cfg.get(sec) or {})
+                    for k, v in src.items():
+                        if v in (None, "", "(set)"):
+                            continue
+                        if only_empty and dst.get(k):
+                            continue
+                        dst[k] = v
+                    n.cfg[sec] = dst
+                n._write()
+
+        icfg = bundle.get("ira_config")
+        if isinstance(icfg, dict):
+            for k, v in icfg.items():
+                if k not in self.cfg or v in (None, "(set)"):
+                    continue
+                if only_empty and self.cfg.get(k) not in ("", None):
+                    continue
+                if k == "avatar" and v not in VALID_AVATAR_IDS:
+                    continue
+                if k == "voice" and v not in VALID_VOICE_IDS:
+                    continue
+                self.cfg[k] = v
+            self._save_cfg()
+
+        if mirror:
+            self._mirror_colab_vault()
+            self.backup_soon(3.0)
+        return self.snapshot()
 
     def restore_from_cloud(self) -> int:
         """Restore durable Ira memories, tasks & Research longmem from HF sabha-drive on a fresh box."""
@@ -622,9 +865,17 @@ class IraManager:
                     target = self.memory.mem_dir / Path(f).name
                     if has_local_facts and target.exists():
                         continue
-                elif f in ("ira/episodes.jsonl", "ira/dream_log.jsonl", "ira/memory_meta.json", "ira/tasks.json", "ira/chat.json"):
+                elif f in ("ira/episodes.jsonl", "ira/dream_log.jsonl", "ira/memory_meta.json", "ira/tasks.json", "ira/chat.json", "ira/sessions.json", "ira/config.json"):
                     target = self.dir / Path(f).name
                     if target.exists() and target.stat().st_size > 4:
+                        continue
+                elif f == "personal/personal.json" and getattr(self.hub, "personal", None):
+                    target = self.hub.personal.path
+                    if self.hub.personal.cfg.get("calendar", {}).get("ics_url"):
+                        continue
+                elif f == "notify.json" and getattr(self.hub, "notifier", None):
+                    target = self.hub.notifier.path
+                    if target.exists() and target.stat().st_size > 40:
                         continue
                 elif f.startswith("memory/") and f.endswith(".md"):
                     home = getattr(self.hub, "longmem_home", "")
@@ -643,7 +894,16 @@ class IraManager:
             if restored:
                 self.memory.meta = self.memory._load_meta()
                 self.tasks = self._load_tasks()
-                self.chat = self._load_chat()
+                self.sessions = self._load_sessions()
+                self.cfg = self._load_cfg()
+                if getattr(self.hub, "personal", None):
+                    self.hub.personal.cfg = self.hub.personal._load()
+                if getattr(self.hub, "notifier", None):
+                    with self.hub.notifier.lock:
+                        self.hub.notifier.cfg = self.hub.notifier._read()
+                if self.active_session_id:
+                    cur = self._active_session()
+                    self.chat = cur["messages"] if cur else []
                 log.info("ira restored %d memory/state files from %s", restored, repo)
         except Exception as e:
             log.debug("ira cloud restore skipped: %s", e)
@@ -655,6 +915,7 @@ class IraManager:
         if self._sched_task is None or self._sched_task.done():
             self._sched_task = asyncio.create_task(self._scheduler_loop())
         if not self.hub.cfg.demo:
+            self._restore_colab_vault()
             asyncio.create_task(asyncio.to_thread(self.restore_from_cloud))
 
     async def close(self) -> None:
@@ -803,19 +1064,26 @@ class IraManager:
             "owner": personal_pub.get("owner") or {},
             "channels": self.channels_status(),
             "approvals": [a for a in (personal_pub.get("approvals") or []) if a.get("status") == "pending"],
-            "tasks": tasks[:80],
+            "tasks": tasks[:100],
             "counts": {
                 "active": sum(1 for t in tasks if t.get("status") in ("running", "queued", "scheduled")),
                 "running": sum(1 for t in tasks if t.get("status") == "running"),
                 "scheduled": sum(1 for t in tasks if t.get("status") == "scheduled"),
+                "paused": sum(1 for t in tasks if t.get("status") == "paused"),
+                "regular": sum(1 for t in tasks if t.get("recur", "once") != "once" and t.get("status") in ("scheduled", "paused", "queued", "running")),
                 "done": sum(1 for t in tasks if t.get("status") == "done"),
+                "failed": sum(1 for t in tasks if t.get("status") == "failed"),
+                "sessions": len(self.sessions),
             },
+            "active_session_id": self.active_session_id,
+            "sessions": self.sessions_summary(),
             "chat": self.chat[-40:],
             "memory": self.memory.summary(),
+            "vault": self.vault_status(),
             "stt": self.stt_status(),
         }
 
-    async def feed(self, name: str) -> dict:
+    async def feed(self, name: str, fresh: bool = False) -> dict:
         from .personal import agenda, mail
 
         calendar = name == "agenda"
@@ -828,12 +1096,17 @@ class IraManager:
         try:
             if calendar:
                 tz = self.owner_tz()
-                job = asyncio.to_thread(agenda.upcoming, ps.cfg["calendar"]["ics_url"], tz, 7,
-                                        dt.datetime.now(ZoneInfo(tz)))
+                now_tz = dt.datetime.now(ZoneInfo(tz))
+                if fresh:
+                    job = asyncio.to_thread(agenda.upcoming, ps.cfg["calendar"]["ics_url"], tz, 7, now_tz, True)
+                else:
+                    job = asyncio.to_thread(agenda.upcoming, ps.cfg["calendar"]["ics_url"], tz, 7, now_tz)
             else:
                 job = asyncio.to_thread(mail.inbox, self.hub.notifier.ch("email"), ps.cfg["mail"])
             out[key] = (await asyncio.wait_for(job, 15))[:12]
             out["ok"] = True
+        except ValueError as e:
+            out["message"] = str(e)[:180]
         except Exception:
             out["message"] = "Sync failed. Check the connection and try again."
         return out
@@ -908,6 +1181,9 @@ class IraManager:
         if cfg.get("webhook_url") and cfg["webhook_url"] != self.cfg.get("webhook_url"):
             # Never forward an old bearer token to a replacement automation.
             cfg.setdefault("webhook_token", "")
+        cal_url = personal["calendar"].get("ics_url")
+        if cal_url and cal_url.startswith("webcal://"):
+            personal["calendar"]["ics_url"] = cal_url.replace("webcal://", "https://", 1)
         urls = {k: cfg.get(k) for k in ("discord_webhook", "slack_webhook", "webhook_url")}
         urls.update(calendar=personal["calendar"].get("ics_url"), ntfy=channels["ntfy"].get("server"))
         for key, url in urls.items():
@@ -926,8 +1202,17 @@ class IraManager:
         if not self.channels_status().get(key, {}).get("ok"):
             return out
         try:
-            if key in ("email", "calendar"):
-                ok = (await self.feed("agenda" if key == "calendar" else "inbox"))["ok"]
+            if key == "calendar":
+                res = await self.feed("agenda", fresh=True)
+                ok = res["ok"]
+                if ok:
+                    evs = res["events"]
+                    nxt = f" Next: {evs[0]['title']} ({evs[0]['start'][:16].replace('T', ' ')})." if evs else ""
+                    return dict(out, ok=True, count=len(evs),
+                                message=f"Calendar synced · {len(evs)} upcoming event(s) in the next 7 days.{nxt}")
+                return dict(out, ok=False, message=res.get("message") or "Calendar sync failed. Check your secret iCal (.ics) URL.")
+            elif key == "email":
+                ok = (await self.feed("inbox"))["ok"]
             elif key == "twilio":
                 return dict(out, ok=True, message="Twilio credentials configured. No call placed.")
             elif key == "telegram":
@@ -1025,6 +1310,9 @@ class IraManager:
                 "notify_on_done": bool(item.get("notify_on_done", True)),
                 "created_ts": now(),
                 "updated_ts": now(),
+                "started_ts": 0,
+                "finished_ts": 0,
+                "duration_s": 0,
                 "ref_id": "",
                 "ref_tab": "",
                 "result": "",
@@ -1035,13 +1323,15 @@ class IraManager:
             created.append(t)
 
         self._save_tasks()
-        # Append to Ira's conversation log
-        self.chat.append({"id": new_id("im"), "role": "user", "text": raw, "kind": "dump", "ts": now()})
+        # Append to Ira's active conversation session
         task_bullets = "\n".join(f"- **{t['kind'].upper()}** · {t['title']}" for t in created)
         reply_text = (greeting or f"Queued {len(created)} task(s).") + ("\n\n" + task_bullets if created else "")
-        self.chat.append({"id": new_id("im"), "role": "ira", "text": reply_text, "kind": "dump_reply",
-                          "task_ids": [t["id"] for t in created], "ts": now()})
-        self._save_chat()
+        self._append_chat(
+            {"id": new_id("im"), "role": "user", "text": raw, "kind": "dump", "ts": now()},
+            {"id": new_id("im"), "role": "ira", "text": reply_text, "kind": "dump_reply",
+             "task_ids": [t["id"] for t in created], "ts": now()},
+            seed=raw,
+        )
         self.state_mood = "idle"
 
         # Immediately nudge scheduler for queued items
@@ -1068,9 +1358,11 @@ class IraManager:
                 f"- {'Unread · ' if m['unread'] else ''}{m['subject']} — {m['from']}" for m in headers[:5]
             )
         msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "inbox", "ts": now()}
-        self.chat.extend([{"id": new_id("im"), "role": "user", "text": "Summarize my inbox", "kind": "chat",
-                           "ts": now()}, msg])
-        self._save_chat()
+        self._append_chat(
+            {"id": new_id("im"), "role": "user", "text": "Summarize my inbox", "kind": "chat", "ts": now()},
+            msg,
+            seed="Inbox summary",
+        )
         return {"ok": True, "message": msg}
 
     def owner_guidance(self) -> str:
@@ -1085,6 +1377,7 @@ class IraManager:
         self.last_interaction_ts = now()
         self.state_mood = "thinking"
         self.memory.record_episode("chat", raw)
+        self._ensure_session(raw)
         self.chat.append({"id": new_id("im"), "role": "user", "text": raw, "kind": "chat", "ts": now()})
 
         # Immediate memory reaction if user says "remember ..." or "forget ..."
@@ -1106,8 +1399,7 @@ class IraManager:
             reply = action["reply"] + mem_note
             self.memory.record_episode("ira_action", short(reply, 400))
             msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "action", "action": action, "ts": now()}
-            self.chat.append(msg)
-            self._save_chat()
+            self._append_chat(msg)
             self.state_mood = "idle"
             return {"ok": True, "message": msg, "action": action, "memory": self.memory.summary()}
 
@@ -1146,8 +1438,7 @@ class IraManager:
 
         self.memory.record_episode("ira_reply", short(reply, 400))
         msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "chat", "ts": now()}
-        self.chat.append(msg)
-        self._save_chat()
+        self._append_chat(msg)
         self.state_mood = "idle"
         return {"ok": True, "message": msg, "memory": self.memory.summary()}
 
@@ -1503,6 +1794,9 @@ class IraManager:
             "notify_on_done": bool(body.get("notify_on_done", True)),
             "created_ts": now(),
             "updated_ts": now(),
+            "started_ts": 0,
+            "finished_ts": 0,
+            "duration_s": 0,
             "ref_id": "",
             "ref_tab": "",
             "result": "",
@@ -1525,6 +1819,47 @@ class IraManager:
         self._save_tasks()
         self._kick_due_tasks()
         return t
+
+    def pause_task(self, tid: str) -> dict:
+        t = self.tasks.get(tid)
+        if not t:
+            raise ApiError(404, "task not found")
+        bg = self._running.pop(tid, None)
+        if bg and not bg.done():
+            bg.cancel()
+        t["status"] = "paused"
+        t["updated_ts"] = now()
+        self._save_tasks()
+        return t
+
+    def resume_task(self, tid: str) -> dict:
+        t = self.tasks.get(tid)
+        if not t:
+            raise ApiError(404, "task not found")
+        cur = now()
+        run_at = float(t.get("run_at") or cur)
+        if run_at <= cur + 8 and t.get("recur", "once") != "once":
+            nxt = _next_recur_ts(cur, t["recur"])
+            if nxt:
+                run_at = round(nxt, 1)
+                t["run_at"] = run_at
+        t["status"] = "scheduled" if run_at > cur + 8 else "queued"
+        t["error"] = ""
+        t["updated_ts"] = cur
+        self._save_tasks()
+        self._kick_due_tasks()
+        return t
+
+    def clear_done_tasks(self) -> dict:
+        drop = [
+            tid for tid, t in self.tasks.items()
+            if t.get("status") in ("done", "cancelled", "failed")
+        ]
+        for tid in drop:
+            self.tasks.pop(tid, None)
+        if drop:
+            self._save_tasks()
+        return {"ok": True, "removed": len(drop)}
 
     def cancel_task(self, tid: str) -> dict:
         t = self.tasks.get(tid)
@@ -1629,6 +1964,9 @@ class IraManager:
         t = self.tasks.get(tid)
         if not t:
             return
+        t["started_ts"] = now()
+        t["finished_ts"] = 0
+        t["duration_s"] = 0
 
         def step(msg: str) -> None:
             t["steps"] = (t.get("steps") or [])[-12:] + [{"ts": now(), "text": msg}]
@@ -1659,7 +1997,9 @@ class IraManager:
                 await self._exec_errand(t, step)
 
             t["status"] = "done"
-            t["updated_ts"] = now()
+            t["finished_ts"] = now()
+            t["duration_s"] = round(max(0.0, t["finished_ts"] - float(t.get("started_ts") or t["finished_ts"])), 1)
+            t["updated_ts"] = t["finished_ts"]
             self._save_tasks()
             self.memory.record_episode("task_done", f"[{t['kind']}] {t['title']}: {short(t.get('result', ''), 240)}")
 
@@ -1670,7 +2010,8 @@ class IraManager:
                     nxt = dict(t)
                     nxt.update(
                         id=new_id("ira"), status="scheduled", run_at=round(nxt_ts, 1),
-                        created_ts=now(), updated_ts=now(), result="", error="", steps=[], ref_id="",
+                        created_ts=now(), updated_ts=now(), started_ts=0, finished_ts=0, duration_s=0,
+                        result="", error="", steps=[], ref_id="",
                     )
                     self.tasks[nxt["id"]] = nxt
                     self._save_tasks()
@@ -1683,15 +2024,20 @@ class IraManager:
                     urgent=(kind == "reminder"),
                 )
         except asyncio.CancelledError:
-            t["status"] = "cancelled"
-            t["updated_ts"] = now()
+            if t.get("status") != "paused":
+                t["status"] = "cancelled"
+            t["finished_ts"] = now()
+            t["duration_s"] = round(max(0.0, t["finished_ts"] - float(t.get("started_ts") or t["finished_ts"])), 1)
+            t["updated_ts"] = t["finished_ts"]
             self._save_tasks()
             raise
         except Exception as e:
             log.warning("ira task %s failed: %s", tid, e)
             t["status"] = "failed"
             t["error"] = str(e)[:300]
-            t["updated_ts"] = now()
+            t["finished_ts"] = now()
+            t["duration_s"] = round(max(0.0, t["finished_ts"] - float(t.get("started_ts") or t["finished_ts"])), 1)
+            t["updated_ts"] = t["finished_ts"]
             self._save_tasks()
 
     async def _exec_paper(self, t: dict, step) -> None:
@@ -2014,6 +2360,8 @@ class IraManager:
             if isinstance(body.get(k), str) and body[k] != "(set)":
                 self.cfg[k] = body[k].strip()
         self._save_cfg()
+        self._mirror_colab_vault()
+        self.backup_soon(3.0)
         return self.snapshot()
 
     async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%") -> dict:
@@ -2213,12 +2561,30 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     async def post_task_run(request):
         return web.json_response(ira(request).run_now(request.match_info["id"]))
 
+    async def post_task_pause(request):
+        return web.json_response(ira(request).pause_task(request.match_info["id"]))
+
+    async def post_task_resume(request):
+        return web.json_response(ira(request).resume_task(request.match_info["id"]))
+
+    async def post_task_clear_done(request):
+        return web.json_response(ira(request).clear_done_tasks())
+
     async def post_task_cancel(request):
         return web.json_response(ira(request).cancel_task(request.match_info["id"]))
 
     async def del_task(request):
         ira(request).delete_task(request.match_info["id"])
         return web.json_response({"ok": True})
+
+    async def post_session_clean(request):
+        return web.json_response(ira(request).clean_slate())
+
+    async def post_session_open(request):
+        return web.json_response(ira(request).open_session(request.match_info["id"]))
+
+    async def del_session(request):
+        return web.json_response(ira(request).delete_session(request.match_info["id"]))
 
     async def get_task_ics(request):
         ics = ira(request).task_ics(request.match_info["id"])
@@ -2292,6 +2658,23 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     router.add_get("/api/ira/brief", get_brief)
     router.add_get("/api/ira/agenda", read_feed)
     router.add_get("/api/ira/inbox", read_feed)
+    async def get_vault_export(request):
+        bundle = ira(request).export_vault()
+        return web.Response(
+            text=json.dumps(bundle, indent=2, ensure_ascii=False),
+            content_type="application/json",
+            headers={
+                "Content-Disposition": 'attachment; filename="sabha-ira-vault.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def post_vault_import(request):
+        b = await body_of(request)
+        return web.json_response(ira(request).import_vault(b))
+
+    router.add_get("/api/ira/vault/export", get_vault_export)
+    router.add_post("/api/ira/vault/import", post_vault_import)
     router.add_put("/api/ira/connectors", connectors)
     router.add_post("/api/ira/connectors/test", test_connector)
     router.add_get("/api/ira", get_state)
@@ -2299,10 +2682,16 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     router.add_post("/api/ira/dump", post_dump)
     router.add_post("/api/ira/chat", post_chat)
     router.add_post("/api/ira/tasks", post_task)
+    router.add_post("/api/ira/tasks/clear-done", post_task_clear_done)
     router.add_post("/api/ira/tasks/{id}/run", post_task_run)
+    router.add_post("/api/ira/tasks/{id}/pause", post_task_pause)
+    router.add_post("/api/ira/tasks/{id}/resume", post_task_resume)
     router.add_post("/api/ira/tasks/{id}/cancel", post_task_cancel)
     router.add_delete("/api/ira/tasks/{id}", del_task)
     router.add_get("/api/ira/tasks/{id}/ics", get_task_ics)
+    router.add_post("/api/ira/sessions/clean", post_session_clean)
+    router.add_post("/api/ira/sessions/{id}/open", post_session_open)
+    router.add_delete("/api/ira/sessions/{id}", del_session)
     router.add_get("/api/ira/memory", get_memory)
     router.add_put("/api/ira/memory/{name}", put_memory)
     router.add_delete("/api/ira/memory/{name}", del_memory)
