@@ -83,11 +83,11 @@ CONTEXT AFTER:
 {ctx_after}
 
 For EVERY numbered line in TARGET LINES, return a compact 4-element array:
-[line_number_int, "4-8 word gloss", "1-2 crisp sentences: exact mechanics, WHY written this way (types/shapes/flags/gotchas), and link to surrounding vars/output", "role"]
+[line_number_int, "3-6 word gloss", "1 crisp technical sentence: exact mechanics, WHY here (types/shapes/flags), and link to surrounding vars", "role"]
 Allowed roles: setup | io | data | model | patch | compute | control | metric | eval | output | comment
 
 Return ONLY valid JSON:
-{{"lines": [[{example_n}, "short gloss", "crisp 1-2 sentence explanation", "setup"]]}}"""
+{{"lines": [[{example_n}, "short gloss", "crisp 1-sentence technical explanation", "setup"]]}}"""
 
 
 PASS1_SYSTEM = (
@@ -177,17 +177,17 @@ LINKS FOUND IN THE CODE ITSELF (calls and shared names; these are certain, build
 Task (Pass 2 — Multi-Block Hierarchy & Cross-Bracket Relations):
 1. Group ALL {n_blocks} block IDs ({all_block_ids}) into 2 to {max_mb} coherent Multi-Blocks (MB01, MB02, ...).
    - Every Pass-1 block ID MUST appear in exactly ONE Multi-Block's "block_ids" array (no block left out).
-   - Multi-Blocks can span multiple cells (e.g., "Environment & Model Provisioning", "Quantization Streaming Patch", "Benchmark Suite & Evaluation Loop", "Training & RL Verification").
-2. List the most insightful cross-block relationships in "relations" (aim for {target_rels} concrete edges connecting brackets across cells/stages).
+   - Keep each Multi-Block's "core_purpose" and "architecture_role" to 1 crisp sentence.
+2. Static code links above are ALREADY attached automatically. In "relations", add ONLY up to {target_rels} high-level conceptual edges not already obvious from code links.
    - Allowed "kind": feeds | patches | configures | defines | invokes | evaluates | validates | reuses | contrasts
-3. List inter-Multi-Block relationships inside each Multi-Block's "relations" array.
+3. List 1-2 key inter-Multi-Block edges in each Multi-Block's "relations" array.
 4. {roles_rule}
 
 Return ONLY valid JSON:
 {{
   "architecture": {{
     "headline": "One crisp sentence capturing the entire codebase",
-    "summary": "3-5 sentences explaining the full end-to-end architecture, core design patterns, and key empirical outcomes.",
+    "summary": "2-3 dense sentences explaining the end-to-end architecture and core design patterns.",
     "layers": [
       {{"id": "L1", "title": "High-level phase name", "multiblock_ids": ["MB01"]}}
     ]
@@ -196,10 +196,10 @@ Return ONLY valid JSON:
     {{
       "id": "MB01",
       "title": "Subsystem / Stage name",
-      "core_purpose": "2 sentences explaining this Multi-Block's architectural purpose",
-      "architecture_role": "How this Multi-Block drives or supports the rest of the codebase",
+      "core_purpose": "1 crisp sentence on this Multi-Block's purpose",
+      "architecture_role": "1 crisp sentence on how it drives/supports the codebase",
       "block_ids": ["B01", "B02"],
-      "key_outcomes": "Concrete results/artifacts/numbers from execution outputs",
+      "key_outcomes": "Brief key result/artifact or empty string",
       "hue": "sky",
       "relations": [{{"target": "MB02", "kind": "feeds", "why": "passes loaded model & tokenizer"}}]
     }}
@@ -207,9 +207,7 @@ Return ONLY valid JSON:
   "relations": [
     {{"from": "B01", "to": "B04", "kind": "configures", "why": "sets directories and env used by the script writer"}}
   ],
-  "block_roles": {{
-    "B01": "One sentence linking B01 to the wider codebase"
-  }}
+  "block_roles": {{}}
 }}"""
 
 
@@ -234,12 +232,12 @@ Child Blocks:
 Existing relations touching this Multi-Block:
 {existing_rels}
 
-Refine each child block's `codebase_role` (1-2 crisp sentences explaining how this bracket relates to sibling brackets and other Multi-Blocks across the codebase), and optionally add up to 4 newly noticed cross-bracket `extra_relations` (only between valid block IDs: {valid_ids}).
+Refine each child block's `codebase_role` (1 crisp sentence on how this bracket relates to sibling brackets and other Multi-Blocks), and optionally add up to 2 newly noticed cross-bracket `extra_relations` (only between valid block IDs: {valid_ids}).
 
 Return ONLY valid JSON:
 {{
   "block_roles": {{"B01": "..."}},
-  "extra_relations": [{{"from": "B01", "to": "B08", "kind": "feeds", "why": "..."}}]
+  "extra_relations": []
 }}"""
 
 
@@ -1884,7 +1882,7 @@ class CodexManager:
         inventory = "\n".join(inv_lines)
         all_ids = [b["id"] for b in blocks]
         max_mb = max(2, min(10, (len(blocks) + 2) // 3))
-        target_rels = max(4, min(30, len(blocks)))
+        target_rels = max(3, min(10, len(blocks) // 3 + 2))
 
         big = not demo and (len(blocks) > BIG_PASS2_BLOCKS or len(inventory) > 18000)
         if demo:
@@ -2247,7 +2245,7 @@ class CodexManager:
                     existing_rels="\n".join(touching[:20]) or "(none yet)",
                     valid_ids=", ".join(sorted(valid_bids)[:120]),
                 )
-                parsed = await self._call(art, "architect", PASS3_SYSTEM, prompt, 1600)
+                parsed = await self._call(art, "architect", PASS3_SYSTEM, prompt, 900)
                 if not isinstance(parsed, dict):
                     return
                 if isinstance(parsed.get("block_roles"), dict):
