@@ -306,6 +306,15 @@ async def run() -> None:
                     assert res_t["ok"], res_t
                     if name == "calendar":
                         assert "1 upcoming event" in res_t["message"] and "Review" in res_t["message"], res_t
+                # Verify Ira chat injects live calendar events into the LLM prompt so she never hallucinates
+                captured_prompts = []
+                async def fake_llm(sys_p, usr_p, **_kw):
+                    captured_prompts.append(usr_p)
+                    return "[focused] You have Review on your calendar."
+                with patch.object(hub.ira, "_llm", side_effect=fake_llm):
+                    chat_cal = await (await cli.post("/api/ira/chat", json={"text": "give me today's schedule"})).json()
+                    assert chat_cal["ok"] and captured_prompts and "Review" in captured_prompts[0], captured_prompts
+                    assert "CALENDAR AGENDA (LIVE" in captured_prompts[0]
             # webcal:// URLs normalize to https://, and non-iCal HTML pages fail clearly instead of silently returning empty
             res_wc = await cli.put("/api/ira/connectors", json={"calendar": {"ics_url": "webcal://example.invalid/cal.ics"}})
             assert res_wc.status == 200 and hub.personal.cfg["calendar"]["ics_url"] == "https://example.invalid/cal.ics"
