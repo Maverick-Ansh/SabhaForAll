@@ -22,7 +22,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import heapq
 import io
+import itertools
 import logging
 import re
 import threading
@@ -80,6 +82,43 @@ def to_mp3_or_wav(audio) -> tuple[bytes, str]:
     return bio.getvalue(), "audio/wav"
 
 
+class Gate:
+    """One synthesis on the GPU at a time, most urgent first (0 = the clause someone is waiting on).
+
+    A caller that gives up while waiting (the page moved on) is skipped, never served late.
+    """
+
+    def __init__(self) -> None:
+        self.busy = False
+        self.waiters: list[tuple[int, int, asyncio.Future]] = []
+        self.seq = itertools.count()
+
+    async def acquire(self, priority: int) -> None:
+        if not self.busy and not self.waiters:
+            self.busy = True
+            return
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self.waiters, (priority, next(self.seq), fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                self.release()  # granted at the moment we left: pass it on
+            raise
+
+    def release(self) -> None:
+        while self.waiters:
+            _, _, fut = heapq.heappop(self.waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self.busy = False
+
+    @property
+    def depth(self) -> int:
+        return sum(1 for *_, f in self.waiters if not f.done())
+
+
 class Engine:
     def __init__(self, device: str | None = None):
         import torch
@@ -133,18 +172,30 @@ def make_app(engine: Engine) -> web.Application:
         except (TypeError, ValueError):
             speed = 1.0
         t0 = time.perf_counter()
-        audio, words = await asyncio.to_thread(engine.synth, text, str(b.get("voice") or ""), speed)
+        try:
+            prio = max(0, min(3, int(b.get("priority", 1))))
+        except (TypeError, ValueError):
+            prio = 1
+        await gate.acquire(prio)
+        try:
+            queued_ms = round((time.perf_counter() - t0) * 1000)
+            audio, words = await asyncio.to_thread(engine.synth, text, str(b.get("voice") or ""), speed)
+        finally:
+            gate.release()  # encoding below runs on the CPU while the next clause uses the GPU
         if not len(audio):
             return web.json_response({"error": "empty audio"}, status=502)
         data, mime = await asyncio.to_thread(to_mp3_or_wav, audio)
         ms = round((time.perf_counter() - t0) * 1000)
         return web.json_response({"audio_b64": base64.b64encode(data).decode("ascii"), "mime": mime,
-                                  "words": words, "ms": ms, "voice": kokoro_voice(str(b.get("voice") or "")),
+                                  "words": words, "ms": ms, "queued_ms": queued_ms,
+                                  "voice": kokoro_voice(str(b.get("voice") or "")),
                                   "duration_ms": round(len(audio) / SR * 1000)})
 
     async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "device": engine.device, "voices": sorted(set(EDGE_TO_KOKORO.values()))})
+        return web.json_response({"ok": True, "device": engine.device, "queue": gate.depth,
+                                  "voices": sorted(set(EDGE_TO_KOKORO.values()))})
 
+    gate = Gate()
     app = web.Application(client_max_size=1 << 20)
     app.router.add_post("/tts", tts)
     app.router.add_get("/health", health)

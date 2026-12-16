@@ -27,7 +27,7 @@ from aiohttp.test_utils import TestServer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sabha.ira import IRA_AVATARS  # noqa: E402
 from sabha.server import Config, Hub  # noqa: E402
-from sabha.tts_kokoro import EDGE_TO_KOKORO, kokoro_voice  # noqa: E402
+from sabha.tts_kokoro import EDGE_TO_KOKORO, Gate, kokoro_voice  # noqa: E402
 
 CALLS: list[dict] = []
 
@@ -74,6 +74,10 @@ async def scenario() -> None:
                     assert [w["text"] for w in out["words"]] == ["Hello", "there", "friend"], out["words"]
                     assert out["visemes"] and out["emotions"][0]["emo"] == "warm"
                     assert abs(CALLS[-1]["speed"] - 1.10) < 1e-9 and CALLS[-1]["text"] == "Hello there friend"
+                    assert CALLS[-1]["priority"] == 1
+                    await ira.synthesize_speech_sync("The clause they wait on", priority=0)
+                    assert CALLS[-1]["priority"] == 0
+                    del CALLS[-1]
                     assert edge.calls == 0
                     again = await ira.synthesize_speech_sync("[focused] Hello there friend", rate="+10%")
                     assert len(CALLS) == 1 and again["emotions"][0]["emo"] == "focused", "cached audio, fresh acting cue"
@@ -107,8 +111,31 @@ async def scenario() -> None:
     print("PASS  every companion has a local voice")
 
 
+async def gate_order() -> None:
+    g, served = Gate(), []
+    await g.acquire(1)  # a clause already on the GPU
+
+    async def want(name, prio):
+        await g.acquire(prio)
+        served.append(name)
+        await asyncio.sleep(0.01)
+        g.release()
+
+    tasks = {n: asyncio.create_task(want(n, p)) for n, p in [("late3", 3), ("next1", 1), ("first0", 0), ("gone", 0), ("mid2", 2)]}
+    await asyncio.sleep(0.01)
+    assert g.depth == 5
+    tasks["gone"].cancel()  # the page moved on while waiting
+    await asyncio.sleep(0.01)
+    g.release()
+    await asyncio.gather(*(t for n, t in tasks.items() if n != "gone"))
+    assert served == ["first0", "next1", "mid2", "late3"], served
+    assert not g.busy and g.depth == 0
+    print("PASS  voice gate serves the waited-on clause first and skips abandoned ones")
+
+
 def test_local_voice() -> None:
     asyncio.run(scenario())
+    asyncio.run(gate_order())
 
 
 if __name__ == "__main__":

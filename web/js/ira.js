@@ -1107,12 +1107,12 @@ export function createIra() {
   }
   // One clause of neural voice with its viseme/emotion timeline (POST /api/ira/speak).
   function clauseFetcher(selected, rate) {
-    return async (chunk, signal) => {
+    return async (chunk, signal, { index = 1 } = {}) => {
       const res = await fetch(base + '/speak', {
         method: 'POST',
         signal,
         headers: { ...auth(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: chunk, voice: selected, rate, sync: true }),
+        body: JSON.stringify({ text: chunk, voice: selected, rate, sync: true, priority: Math.min(index, 3) }),
       });
       if (!res.ok) throw Error('Speech service offline');
       return res.json();

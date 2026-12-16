@@ -3050,7 +3050,7 @@ class IraManager:
         self.backup_soon(3.0)
         return self.snapshot()
 
-    async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%") -> dict:
+    async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%", *, priority: int = 1) -> dict:
         """Synthesize free neural TTS (edge-tts) WITH exact millisecond WordBoundary visemes & emotions."""
         clean, cues = parse_acted_text(text)
         if not clean:
@@ -3063,7 +3063,7 @@ class IraManager:
             self._speech_cache.move_to_end(key)
             audio, words, sentences = self._speech_cache[key]
             return {**audio, **build_timeline(clean, cues, words, sentences)}
-        local = await self._local_speech(clean, v, rate)
+        local = await self._local_speech(clean, v, rate, priority)
         if local is not None:
             audio, word_bounds = local
             self._speech_cache[key] = (audio, word_bounds, [])
@@ -3118,7 +3118,7 @@ class IraManager:
             self._speech_cache.popitem(last=False)
         return {**audio, **build_timeline(clean, cues, word_bounds, sent_bounds)}
 
-    async def _local_speech(self, clean: str, voice: str, rate: str) -> tuple[dict, list[dict]] | None:
+    async def _local_speech(self, clean: str, voice: str, rate: str, priority: int = 1) -> tuple[dict, list[dict]] | None:
         """The GPU voice next to the model, or None (not configured, down, slow): the caller uses edge-tts.
 
         A failure parks the local voice for 30 s so a dead sidecar never adds a timeout to every clause.
@@ -3132,7 +3132,8 @@ class IraManager:
             self._tts_http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, sock_connect=1.5))
         try:
             speed = 1.0 + int(rate.rstrip("%")) / 100.0
-            async with self._tts_http.post(url + "/tts", json={"text": clean, "voice": voice, "speed": speed}) as r:
+            body = {"text": clean, "voice": voice, "speed": speed, "priority": priority}
+            async with self._tts_http.post(url + "/tts", json=body) as r:
                 body = await r.json()
                 if r.status != 200 or not body.get("audio_b64"):
                     raise RuntimeError(f"HTTP {r.status}: {short(str(body.get('error') or ''), 80)}")
@@ -3344,7 +3345,11 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         b = await body_of(request)
         args = (str(b.get("text") or ""), str(b.get("voice") or ""), str(b.get("rate") or "+2%"))
         if b.get("sync") or "application/json" in (request.headers.get("Accept") or ""):
-            out = await ira(request).synthesize_speech_sync(*args)
+            try:
+                prio = max(0, min(3, int(b.get("priority", 1))))
+            except (TypeError, ValueError):
+                prio = 1
+            out = await ira(request).synthesize_speech_sync(*args, priority=prio)
             return web.json_response(out, headers={"Cache-Control": "no-store"})
         audio, ctype = await ira(request).synthesize_speech(*args)
         return web.Response(body=audio, content_type=ctype, headers={"Cache-Control": "no-store"})

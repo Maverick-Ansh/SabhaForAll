@@ -1145,9 +1145,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       wake = null;
       w?.();
     };
-    async function decode(chunk) {
+    async function decode(chunk, index) {
       try {
-        const payload = await fetchClause(chunk, q.abort.signal);
+        // index 0 is the clause the listener is waiting on: the voice server serves it first
+        const payload = await fetchClause(chunk, q.abort.signal, { index });
         if (!live()) return null;
         const buffer = await ac.decodeAudioData(base64ToArrayBuffer(payload.audio_b64));
         return { payload, buffer, text: chunk, ...buildRmsEnvelope(buffer) };
@@ -1157,7 +1158,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     }
     // Keep up to three decodes in flight, in clause order.
     function pump() {
-      while (!browserMode && q.pending.length < 3 && q.next < q.texts.length) q.pending.push(decode(q.texts[q.next++]));
+      while (!browserMode && q.pending.length < 3 && q.next < q.texts.length) q.pending.push(decode(q.texts[q.next], q.next++));
     }
     // ---- browser voice for the unplayed remainder
     function browserSpeak() {
