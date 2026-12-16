@@ -296,7 +296,12 @@ def _fold_math_tex(tex: str) -> str:
             tex,
         )
         tex = tex.replace("√", r"\sqrt{}")
-    # 4. Clean whitespace, balance braces, strip trailing lone backslash
+    # 4. Collapse consecutive subscripts/superscripts (e.g. `_{t}_{-}_{1}` -> `_{t-1}` — avoids KaTeX double-script error)
+    while re.search(r"_\{([^{}]*)\}\s*_\{([^{}]*)\}", tex):
+        tex = re.sub(r"_\{([^{}]*)\}\s*_\{([^{}]*)\}", r"_{\1\2}", tex)
+    while re.search(r"\^\{([^{}]*)\}\s*\^\{([^{}]*)\}", tex):
+        tex = re.sub(r"\^\{([^{}]*)\}\s*\^\{([^{}]*)\}", r"^{\1\2}", tex)
+    # 5. Clean whitespace, balance braces, strip trailing lone backslash
     tex = re.sub(r"\s+", " ", tex).strip()
     tex = _balance_tex_braces(tex)
     while tex.endswith("\\") and not tex.endswith("\\\\"):

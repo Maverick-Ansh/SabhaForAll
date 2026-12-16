@@ -237,6 +237,7 @@ def unit_tests() -> None:
         ("negated $\\tilde{a}_{t}\u0338 = a_{t}$ check", r"\neq"),
         ("cot \\[ L = \\sum_{k=1}^n \\sqrt{a_k} + \\ lambda \\] end", r"\[L = \sum_{k=1}^n \sqrt{a_k} + \lambda\]"),
         ("outer paren $(\\bar{\\theta} \\leftarrow \\theta$, as in I-JEPA)", "($\\bar{\\theta} \\leftarrow \\theta$, as in I-JEPA)"),
+        ("double sub $\\bar{\\alpha}_{t}_{-}_{1}$ ok", r"\bar{\alpha}_{t-1}"),
     ]
     for raw_s, expected_sub in san_cases:
         got_s = study_docs._sanitize_para_math(raw_s)
