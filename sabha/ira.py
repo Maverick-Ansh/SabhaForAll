@@ -23,6 +23,7 @@ import importlib.util
 import json
 import logging
 import os
+import random
 import re
 import subprocess
 import threading
@@ -157,6 +158,18 @@ IRA_CHAT_SYSTEM = (
 )
 
 # Added to the system prompt when the answer is streamed to speech as it is written.
+# Said the instant a tool turn starts, while the model is still deciding what to look up: on a T4 the
+# first hop takes ~1.7 s, and silence that long reads as "did she hear me?". Short, in her voice,
+# never the same twice in a row; the model is told it already said it, so it does not say it again.
+ACKS = {
+    "default": ("On it.", "Sure, one sec.", "Okay, let me check.", "Got it, looking now."),
+    "diya": ("Haan, one sec.", "Okay, checking.", "Got it, looking now."),
+    "chloe": ("Right, one moment.", "Let me look.", "On it."),
+    "sora": ("On it!", "Checking now.", "Okay, one sec."),
+    "meera": ("Understood. Checking.", "One moment.", "On it."),
+    "tara": ("On it.", "Give me a sec.", "Let me pull that up."),
+}
+
 LIVE_RULES = (
     "\nLIVE VOICE: Your words are spoken aloud as you write them. Open with the key point in a short first "
     "sentence. If you need a tool, call it FIRST with no lead-in text, and never say something is done, saved, "
@@ -987,6 +1000,7 @@ class IraManager:
             self._sched_task = asyncio.create_task(self._scheduler_loop())
         if not self.hub.cfg.demo:
             self.polls.start()
+            self._warm_task = asyncio.create_task(self._warm_acks())
             self._restore_colab_vault()
             asyncio.create_task(asyncio.to_thread(self.restore_from_cloud))
 
@@ -1002,6 +1016,8 @@ class IraManager:
                 pass
         await self.turns.close()
         await self.polls.close()
+        if getattr(self, "_warm_task", None):
+            self._warm_task.cancel()
         if self._tts_http is not None:
             await self._tts_http.close()
             self._tts_http = None
@@ -1513,6 +1529,10 @@ class IraManager:
             if fast is not None:
                 return fast
 
+        ack = self._ack_line() if turn is not None else ""
+        if ack:
+            turn.acknowledge(ack)
+
         mem_ctx = self.memory.context_for(raw, max_chars=2200)
         active = [t for t in self.tasks.values() if t.get("status") in ("running", "queued", "scheduled")][:8]
         task_ctx = "\n".join(f"- [{t['status']}] ({t['kind']}) {t['title']}" for t in active) or "(none active)"
@@ -1590,6 +1610,8 @@ class IraManager:
         sys_p = IRA_CHAT_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + persona + self.owner_guidance()
         if turn is not None:
             sys_p += LIVE_RULES
+            if ack:
+                sys_p += f'\nYou have already said aloud: "{ack}" Continue straight on from it; do not acknowledge again.'
             turn.mark("context_ready")
         reply, tool_trace = await run_ira_agent_loop(
             self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4, turn=turn,
@@ -1641,6 +1663,28 @@ class IraManager:
             "approvals": pending_appr,
             "memory": self.memory.summary(),
         }
+
+    def _ack_line(self) -> str:
+        options = ACKS.get(self.cfg.get("avatar") or "", ACKS["default"])
+        pick = [a for a in options if a != getattr(self, "_last_ack", "")] or list(options)
+        self._last_ack = random.choice(pick)
+        return self._last_ack
+
+    def _speech_rate_key(self) -> str:
+        r = self.cfg.get("speech_rate") or "+2%"
+        return "+0%" if r == "+2%" else r  # what the page sends (web/js/ira.js maps +2% to +0%)
+
+    async def _warm_acks(self, delay: float = 25.0) -> None:
+        """Put the acknowledgements in the speech cache, so the first thing she says costs no synthesis."""
+        await asyncio.sleep(delay)  # let the GPU voice come up first
+        if not os.environ.get("SABHA_TTS_URL"):
+            return  # the cloud voice is too slow to spend on warming; it fills on first use instead
+        voice = self.cfg.get("voice") or ""
+        for ack in ACKS.get(self.cfg.get("avatar") or "", ACKS["default"]):
+            try:
+                await self.synthesize_speech_sync(ack, voice, self._speech_rate_key(), priority=3)
+            except Exception:
+                return
 
     async def _fast_reply(self, raw: str, turn) -> dict | None:
         """Conversational turn without tools: lean, cache-friendly prompt, streamed from the first token.

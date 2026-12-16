@@ -26,6 +26,15 @@ from sabha.server import Config, Hub, create_app  # noqa: E402
 SEEN: list[dict] = []
 
 
+
+def no_ack(text: str) -> str:
+    """Agent-lane turns open with an instant acknowledgement; strip it to compare the model's own words."""
+    from sabha.ira import ACKS
+    for a in sorted({x for v in ACKS.values() for x in v}, key=len, reverse=True):
+        if text.startswith(a):
+            return text[len(a):].lstrip()
+    return text
+
 def _chunk(delta: dict) -> bytes:
     return f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n".encode()
 
@@ -133,7 +142,11 @@ async def scenario() -> None:
                 assert tool_states[:1] == ["running"] and tool_states[-1] == "succeeded", steps
                 assert any("Searching memory" in s["label"] for s in steps), steps
                 text = "".join(e["payload"]["text"] for e in evs if e["type"] == "ira.delta")
-                assert text.startswith("Let me check.") and "INR" in text, text
+                from sabha.ira import ACKS
+                ack = next((a for a in ACKS["default"] if text.startswith(a)), "")
+                assert ack, f"an instant acknowledgement comes first: {text!r}"
+                assert "INR" in text and text.lower().count("let me check") <= 1, text
+                assert text[len(ack):].strip().startswith("You told me"), "the model's own lead-in echo is dropped"
                 first_delta = next(e for e in evs if e["type"] == "ira.delta")
                 tool_running = next(e for e in evs if e["type"] == "ira.step" and e["payload"].get("kind") == "tool")
                 assert first_delta["n"] < tool_running["n"], "lead-in text must be visible before the tool runs"
@@ -173,7 +186,7 @@ async def scenario() -> None:
                 assert ns == list(range(1, len(ns) + 1)), ns
                 assert rest[-1]["type"] == "ira.end" and rest[-1]["payload"]["state"] == "done"
                 snap = await (await cli.get(f"/api/ira/turns/{tid}?snapshot=1")).json()
-                assert snap["state"] == "done" and snap["text"].startswith("word0")
+                assert snap["state"] == "done" and no_ack(snap["text"]).startswith("word0")
                 print("PASS  reconnect replays from the cursor with no gaps or repeats")
 
                 # 6. Cancel mid-answer: ends once as cancelled, keeps what was said, mood resets.
@@ -188,7 +201,7 @@ async def scenario() -> None:
                 assert len(ends) == 1 and ends[0]["payload"]["state"] == "cancelled", ends
                 assert time.perf_counter() - t0 < 1.0
                 said = [x for x in hub.ira.chat if x.get("stopped")]
-                assert said and said[-1]["text"].startswith("word0"), hub.ira.chat[-1]
+                assert said and no_ack(said[-1]["text"]).startswith("word0"), hub.ira.chat[-1]
                 assert hub.ira.state_mood == "idle"
                 print("PASS  cancel ends the turn once, keeps the spoken part, frees the mood")
 
@@ -254,6 +267,35 @@ def test_lanes() -> None:
         assert choose_lane(t) == "agent", t
 
 
+def test_ack_echo_guard() -> None:
+    """After "On it.", a lead-in that only acknowledges again is dropped; real first sentences are kept."""
+    from sabha.ira_turns import Turn
+    rnd = random.Random(5)
+    cases = [
+        ("Let me check. You prefer INR.", "You prefer INR."),
+        ("Okay, let me look that up. Found it.", "Found it."),
+        ("Sure! One sec. Here.", "One sec. Here."),          # only the first sentence is a candidate
+        ("Got it, checking now... The run is at 40%.", "The run is at 40%."),
+        ("Your flight is at 6.", "Your flight is at 6."),
+        ("Let me tell you a story about a fox who could not sleep.", "Let me tell you a story about a fox who could not sleep."),
+        ("word0 word1 word2", "word0 word1 word2"),
+        ("Checking.", ""),
+    ]
+
+    async def run() -> None:
+        for raw, want in cases:
+            for _ in range(60):
+                t = Turn("t", text="x", source="text")
+                t.acknowledge("On it.")
+                cuts = sorted(rnd.sample(range(1, len(raw)), min(len(raw) - 1, rnd.randint(1, 6))))
+                for a, b in zip([0, *cuts], [*cuts, len(raw)]):
+                    t.publish(raw[a:b])
+                t.end_hop()
+                got = t.answer_text()
+                assert got == ("On it. " + want).strip(), (raw, cuts, got)
+    asyncio.run(run())
+
+
 def test_live_turns() -> None:
     asyncio.run(scenario())
 
@@ -263,5 +305,7 @@ if __name__ == "__main__":
     print("PASS  SafeText across 2000 random partitions")
     test_lanes()
     print("PASS  lane routing")
+    test_ack_echo_guard()
+    print("PASS  acknowledgement echo guard across random splits")
     test_live_turns()
     print("ALL TURN TESTS PASSED")

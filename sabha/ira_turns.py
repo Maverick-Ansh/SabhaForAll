@@ -137,6 +137,16 @@ _FAST_OK = re.compile(
 )
 
 
+# After an instant acknowledgement ("On it."), a model lead-in that only acknowledges again is dropped,
+# so she never says "Okay, let me check. Let me check."
+ACK_ECHO = re.compile(
+    r"^\s*(?:(?:okay|ok|sure|alright|right|got it|on it|haan|understood|hmm)[\s,!.]*)*"
+    r"(?:let me (?:check|look|see|pull|find|search|take a look)|one (?:sec|second|moment)|checking|looking|"
+    r"give me a (?:sec|second|moment)|on it|sure|okay|ok|got it)\b[^.!?\n]{0,28}[.!?\u2026]+\s*$",
+    re.I,
+)
+
+
 def choose_lane(text: str) -> str:
     """'fast' (no tools, lean prompt) or 'agent' (full ReAct loop). Deterministic and conservative."""
     t = (text or "").strip()
@@ -178,6 +188,7 @@ class Turn:
         self._flush_handle: asyncio.TimerHandle | None = None
         self._delta_index = 0
         self._hop_has_text = False
+        self._echo: str | None = None    # held first sentence after an ack, while it may be an echo
 
     # ---- timing
     def ms(self) -> int:
@@ -229,17 +240,39 @@ class Turn:
         self.emit("ira.step", dict(cur))
 
     # ---- answer text
+    def acknowledge(self, text: str) -> None:
+        """Say a short acknowledgement now, and drop the model's own lead-in if it only repeats one."""
+        self._queue(text.strip() + " ")
+        self._flush_now()
+        self._echo = ""
+
     def publish(self, piece: str) -> None:
         """Feed raw model text; publishes only safe text, coalesced into ~30 ms batches."""
         safe = self._safe.feed(piece)
         if safe:
+            self._release(safe)
+
+    def _release(self, safe: str, final: bool = False) -> None:
+        if self._echo is None:
             self._queue(safe)
+            return
+        self._echo += safe
+        m = re.search(r"[.!?\u2026]+\s", self._echo)
+        if not m and len(self._echo) < 90 and not final:
+            return  # first sentence still open
+        held, self._echo = self._echo, None
+        cut = m.end() if m else len(held)
+        first, rest = held[:cut], held[cut:]
+        if ACK_ECHO.match(first):
+            first, rest = "", rest.lstrip()
+        if first or rest:
+            self._queue(first + rest)
 
     def end_hop(self) -> None:
         """A model call finished: release any held fragment and separate the next hop's text."""
         tail = self._safe.flush()
-        if tail:
-            self._queue(tail)
+        if tail or self._echo is not None:
+            self._release(tail, final=True)
         self._flush_now()
         self._safe = SafeText()
         self._hop_has_text = False
