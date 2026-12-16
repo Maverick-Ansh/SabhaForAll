@@ -4,15 +4,60 @@ copes with very long lines, process-tree control, and path checks."""
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Callable
 
 IS_WINDOWS = os.name == "nt"
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, fsync: bool = False) -> None:
+    """Atomically write bytes to `path` using a unique temp file so concurrent writers never collide."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            if fsync:
+                f.flush()
+                os.fsync(f.fileno())
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if not IS_WINDOWS or attempt == 5:
+                    raise
+                time.sleep(0.04 * (attempt + 1))
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8", fsync: bool = False) -> None:
+    atomic_write_bytes(path, text.encode(encoding), fsync=fsync)
+
+
+def atomic_write_json(path: Path, obj, *, ensure_ascii: bool = False, indent: int | None = None,
+                      separators: tuple[str, str] | None = None, default=None, fsync: bool = False) -> None:
+    kw: dict = {"ensure_ascii": ensure_ascii}
+    if indent is not None:
+        kw["indent"] = indent
+    if separators is not None:
+        kw["separators"] = separators
+    if default is not None:
+        kw["default"] = default
+    atomic_write_text(path, json.dumps(obj, **kw), fsync=fsync)
 
 
 class ApiError(Exception):

@@ -9,6 +9,7 @@ both behind the shared token.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hmac
 import json
 import logging
@@ -370,7 +371,35 @@ def _token_ok(request: web.Request, hub: Hub) -> bool:
     return scoped and hmac.compare_digest(supplied.encode(), agent_token(cfg.token).encode())
 
 
-_LINK_PATHS = re.compile(r"^/api/(drive/file/[^/]+|desk/jobs/[^/]+/(export|file)|voice/listen/[^/]+/audio|specialists/[^/]+/export)$")
+_LINK_PATHS = re.compile(
+    r"^/api/(drive/file/[^/]+"
+    r"|desk/jobs/[^/]+/(export|file)"
+    r"|voice/listen/[^/]+/audio"
+    r"|specialists/[^/]+/export"
+    r"|studies/[^/]+/(export\.(md|html)|original|asset/[^/]+|page/\d+\.png)"
+    r"|codex/[^/]+/ideas\.md)$"
+)
+_COMPRESSIBLE_CT = ("application/json", "application/javascript", "text/", "image/svg+xml")
+
+
+@web.middleware
+async def security_and_compression_middleware(request: web.Request, handler):
+    resp = await handler(request)
+    if isinstance(resp, web.StreamResponse) and not resp.prepared:
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        if (isinstance(resp, web.Response)
+                and not isinstance(resp, web.FileResponse)
+                and "Content-Encoding" not in resp.headers
+                and "gzip" in request.headers.get("Accept-Encoding", "").lower()):
+            body = resp.body
+            ctype = (resp.content_type or "").lower()
+            if body and len(body) >= 1024 and any(ctype.startswith(p) for p in _COMPRESSIBLE_CT):
+                resp.body = gzip.compress(body, compresslevel=5)
+                resp.headers["Content-Encoding"] = "gzip"
+                resp.headers["Vary"] = "Accept-Encoding"
+    return resp
 
 
 @web.middleware
@@ -922,6 +951,17 @@ async def ws_handler(request):
 # ---------------------------------------------------------------- static
 
 
+def _static_file_response(request: web.Request, target: Path) -> web.StreamResponse:
+    try:
+        st = target.stat()
+    except OSError:
+        raise web.HTTPNotFound()
+    etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    if request.headers.get("If-None-Match") == etag:
+        return web.Response(status=304, headers={**NO_CACHE, "ETag": etag})
+    return web.FileResponse(target, headers={**NO_CACHE, "ETag": etag})
+
+
 async def static_handler(request):
     hub = _hub(request)
     rel = request.match_info.get("tail", "")
@@ -932,12 +972,12 @@ async def static_handler(request):
     if rel not in ("", "index.html"):
         target = web_dir / rel
         if inside(web_dir, target) and target.is_file():
-            return web.FileResponse(target, headers=NO_CACHE)
+            return _static_file_response(request, target)
         if "." in rel.rsplit("/", 1)[-1]:
             raise web.HTTPNotFound()
         # an extension-less path: let the single-page UI route it
     if index.is_file():
-        return web.FileResponse(index, headers=NO_CACHE)
+        return _static_file_response(request, index)
     return web.Response(text=PLACEHOLDER, content_type="text/html", headers=NO_CACHE)
 
 
@@ -992,13 +1032,19 @@ def _xpath(request) -> str:
 
 async def get_exchanges(request):
     q = request.query
-    out = await asyncio.to_thread(exchanges.listing, _xpath(request), int(q.get("before") or 0), int(q.get("limit") or 150),
+    before = _int_query(request, "before", 0, 0, 2**31)
+    limit = _int_query(request, "limit", 150, 1, 1000)
+    out = await asyncio.to_thread(exchanges.listing, _xpath(request), before, limit,
                                   q.get("track", ""), q.get("step", ""), q.get("endpoint", ""), q.get("q", ""), q.get("errors") == "1")
     return web.json_response(out)
 
 
 async def get_exchange(request):
-    rec = await asyncio.to_thread(exchanges.full, _xpath(request), int(request.match_info["n"]))
+    try:
+        n = int(request.match_info["n"])
+    except ValueError:
+        raise ApiError(400, "exchange number must be an integer") from None
+    rec = await asyncio.to_thread(exchanges.full, _xpath(request), n)
     if rec is None:
         raise ApiError(404, "no such exchange")
     return web.json_response(rec)
@@ -1008,7 +1054,7 @@ async def get_exchange(request):
 
 
 def create_app(hub: Hub) -> web.Application:
-    app = web.Application(middlewares=[error_middleware, auth_middleware], client_max_size=64 * 2**20)
+    app = web.Application(middlewares=[security_and_compression_middleware, error_middleware, auth_middleware], client_max_size=64 * 2**20)
     app[HUB_KEY] = hub
     r = app.router
     r.add_get("/api/state", get_state)

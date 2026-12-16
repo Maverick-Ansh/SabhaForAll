@@ -32,7 +32,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .util import ApiError
+from .util import ApiError, atomic_write_json
 
 log = logging.getLogger("sabha.drive")
 _HF_IMPORT_LOCK = threading.Lock()
@@ -120,9 +120,7 @@ class Drive:
     def _save(self) -> None:
         with self.lock:
             files = sorted(self.index.values(), key=lambda e: -float(e.get("added") or 0))
-            tmp = self.home / "index.json.tmp"
-            tmp.write_text(json.dumps({"files": files}, ensure_ascii=False, indent=1), "utf-8")
-            os.replace(tmp, self.home / "index.json")
+            atomic_write_json(self.home / "index.json", {"files": files}, indent=1)
             cat = {"drive": str(self.home), "tables": [], "docs": []}
             for e in files:
                 if e.get("status") != "ready":
@@ -133,9 +131,7 @@ class Drive:
                                           "columns": [c["name"] for c in t.get("columns", [])]})
                 if e.get("pages"):
                     cat["docs"].append({"file": e["name"], "pages": e["pages"], "text": e.get("text_path", "")})
-            tmp = self.home / "catalog.json.tmp"
-            tmp.write_text(json.dumps(cat, ensure_ascii=False), "utf-8")
-            os.replace(tmp, self.home / "catalog.json")
+            atomic_write_json(self.home / "catalog.json", cat)
 
     def _changed(self, e: dict) -> None:
         self._save()

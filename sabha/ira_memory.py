@@ -442,10 +442,9 @@ class IraMemory:
         text = str(content or "")
         if len(text) > 40_000:
             raise ApiError(400, "memory file too large (max 40 KB)")
+        from .util import atomic_write_text
         p = self.mem_dir / fn
-        tmp = p.with_suffix(".md.tmp")
-        tmp.write_text(text.rstrip() + "\n", encoding="utf-8")
-        tmp.replace(p)
+        atomic_write_text(p, text.rstrip() + "\n")
         return {"name": fn, "content": p.read_text("utf-8"), "updated_ts": now()}
 
     def str_replace(self, name: str, old_str: str, new_str: str) -> bool:

@@ -175,10 +175,8 @@ class WebResearchManager:
                 continue
 
     def _save(self, rec: dict) -> None:
-        p = self.home / f"{rec['id']}.json"
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(rec, indent=1, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(p)
+        from .util import atomic_write_json
+        atomic_write_json(self.home / f"{rec['id']}.json", rec, indent=1)
 
     def _summary(self, r: dict) -> dict:
         return {

@@ -17,6 +17,8 @@ import os
 import time
 from pathlib import Path
 
+from .util import atomic_write_json
+
 log = logging.getLogger("sabha.store")
 
 SAVE_DELAY_S = 0.5
@@ -244,19 +246,10 @@ class Store:
             "threads": list(self.threads.values()),
             "councils": list(self.councils.values()),
         }
-        text = json.dumps(data, separators=(",", ":"), default=str)
-        tmp = self.state_path.with_name("state.json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(tmp, self.state_path)
-                return
-            except PermissionError:  # Windows: target briefly open elsewhere
-                time.sleep(0.05 * (attempt + 1))
-        log.error("could not replace state.json (file locked?)")
+        try:
+            atomic_write_json(self.state_path, data, separators=(",", ":"), default=str, fsync=True)
+        except PermissionError:
+            log.error("could not replace state.json (file locked?)")
 
     def close(self) -> None:
         try:

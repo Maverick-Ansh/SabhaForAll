@@ -1,17 +1,21 @@
-// Study (the Council tab): four guides read one paper with you. PROTOCOL.md section 32.
-//   Atlas maps the paper and tours what matters, Vernier tours the numbers, Lantern explains each paragraph
-//   one Next at a time, Horizon brings new ideas and newer papers. Each guide speaks through one floating
-//   window that highlights the exact sentence it is talking about, with a line from the window to it.
+// Study (the Council tab): four guides read any research paper or document with you.
+//   Atlas maps the document and tours what matters, Vernier weighs its numbers, Lantern walks
+//   through every paragraph & figure, and Horizon finds new ideas and newer work.
+//   Supports PDF/DOCX/PPTX/MD/HTML/LaTeX uploads, Drive docs, arXiv, direct PDF & web URLs,
+//   inline extracted figures with lightbox zoom, synced Original PDF page viewer, highlight-to-ask,
+//   and tactile touch-to-lower / dockable guide reading UX.
 import { h, icon, setText, clear } from './dom.js';
-import { get, post, del, enc, getToken } from './api.js';
+import { get, post, del, enc, upload, authedUrl } from './api.js';
 import { renderInto, mathPieces, texNode } from './md.js';
 import { toast } from './notify.js';
 import { fmtAgo, fmtNum } from './format.js';
+import { subscribe } from './store.js';
+import { segmentedSwitch, wireFileDrop, createStreamView, fmtBytes, dropOverlayCard } from './ui.js';
 
 const GUIDES = [
-  { id: 'atlas', name: 'Atlas', hue: 'sky', role: 'The overview', line: 'Maps the whole paper, then walks you through what matters.', go: 'Take the tour' },
-  { id: 'vernier', name: 'Vernier', hue: 'mint', role: 'The numbers', line: 'Finds the results and shows why they make the paper strong.', go: 'See the numbers' },
-  { id: 'lantern', name: 'Lantern', hue: 'sun', role: 'Paragraph by paragraph', line: 'Explains every paragraph to you, one Next at a time.', go: 'Start reading' },
+  { id: 'atlas', name: 'Atlas', hue: 'sky', role: 'The overview', line: 'Maps the whole document, then walks you through what matters.', go: 'Take the tour' },
+  { id: 'vernier', name: 'Vernier', hue: 'mint', role: 'The numbers', line: 'Finds key results and measurements and weighs why they matter.', go: 'See the numbers' },
+  { id: 'lantern', name: 'Lantern', hue: 'sun', role: 'Paragraph by paragraph', line: 'Explains every paragraph and figure to you, one Next at a time.', go: 'Start reading' },
   { id: 'horizon', name: 'Horizon', hue: 'rose', role: 'What comes next', line: 'New ideas, ways around the limits, newer papers to read.', go: 'Look ahead' },
 ];
 const G = Object.fromEntries(GUIDES.map((g) => [g.id, g]));
@@ -22,20 +26,23 @@ const GLYPH = {
   horizon: [['path', { d: 'M3 17h18M7 20.5h10' }], ['path', { d: 'M7.2 17a4.8 4.8 0 0 1 9.6 0' }], ['path', { d: 'M12 7.5v2M5.8 10.4l1.4 1.3M18.2 10.4l-1.4 1.3' }]],
 };
 const BUSY = ['working', 'waiting'];
+const DOC_ACCEPT = '.pdf,.docx,.pptx,.md,.markdown,.txt,.html,.htm,.tex';
+const DOC_EXTS = new Set(['.pdf', '.docx', '.pptx', '.md', '.markdown', '.txt', '.html', '.htm', '.tex']);
 
 function glyph(id, size = 20) {
   return h('svg', { viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5,
     'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, (GLYPH[id] || []).map(([t, a]) => h(t, a)));
 }
 const chev = (dir) => h('svg', { viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor', 'stroke-width': 2,
-  'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, h('path', { d: dir === 'l' ? 'M14.5 6l-6 6 6 6' : 'M9.5 6l6 6-6 6' }));
+  'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+  h('path', { d: dir === 'l' ? 'M14.5 6l-6 6 6 6' : dir === 'd' ? 'M6 9.5l6 6 6-6' : dir === 'u' ? 'M6 14.5l6-6 6 6' : 'M9.5 6l6 6-6 6' }));
 const md = (text, cls = '') => { const d = h('div', { class: 'md st-md ' + cls }); renderInto(d, text || ''); return d; };
 
-// A paragraph of the paper: plain text with its formulas rendered; characters s..e wrapped in <mark> when given.
+// Render paragraph text with KaTeX math; optional highlight range s..e wrapped in <mark>.
 function paintPara(el, text, s = null, e = null) {
   const nodes = [];
   const on = (a, b) => s != null && a < e && b > s;
-  for (const pc of mathPieces(text)) {
+  for (const pc of mathPieces(text || '')) {
     if (pc.tex != null) { const m = texNode(pc.tex); nodes.push(on(pc.s, pc.e) ? h('mark.st-hl', null, m) : m); continue; }
     if (!on(pc.s, pc.e)) { nodes.push(document.createTextNode(text.slice(pc.s, pc.e))); continue; }
     const a = Math.max(s, pc.s), b = Math.min(e, pc.e);
@@ -49,11 +56,28 @@ function paintPara(el, text, s = null, e = null) {
 export function createStudy() {
   let currentId = null, study = null, paper = null, pollT = 0, active = false, list = [];
   let tour = null;                      // { gid, idx } for a tour, { gid: 'lantern', i } for Lantern
-  const explains = new Map();           // paragraph -> explanation, for the open study
+  let docked = false;                   // true when Lantern/guide is smoothly lowered to the bottom pill
+  let viewMode = 'reader';              // 'reader' | 'original' | 'split'
+  let origPage = 1;                     // active page in Original PDF viewer
+  let origZoom = 1.0;                   // zoom scale for Original PDF page image
+  let origHighlight = null;             // { page, bbox, hue }
+  let pendingFile = null;               // File chosen via upload picker or dropzone
+  let driveDocs = [];                   // doc files available in Sabha Drive
+  let showFiguresStrip = false;
+  let showOutline = false;
+  const explains = new Map();
   const picked = new Set(GUIDES.map((g) => g.id));
   let linked = (location.hash.match(/^#\/council\/(st_\w+)/) || [])[1] || null;
 
-  // ---------- rail: the studies ----------
+  // Reading preferences (persisted)
+  let prefs = { size: 'md', font: 'serif' };
+  try {
+    const saved = JSON.parse(localStorage.getItem('sabha.study.prefs') || 'null');
+    if (saved && typeof saved === 'object') prefs = { ...prefs, ...saved };
+  } catch { /* ignore */ }
+  const savePrefs = () => { try { localStorage.setItem('sabha.study.prefs', JSON.stringify(prefs)); } catch { /* ignore */ } };
+
+  // ---------- rail: saved papers & docs ----------
   const railList = h('div.rail-list.scroll');
   const syncBtn = h('button.btn.ghost.sm.icon', { title: 'Sync saved papers from cloud', onclick: async () => {
     syncBtn.disabled = true;
@@ -62,15 +86,15 @@ export function createStudy() {
     finally { syncBtn.disabled = false; }
   } }, icon('refresh', 14));
   const rail = h('aside.talk-rail', null,
-    h('div.rail-head', null, h('span.micro', null, 'papers'),
+    h('div.rail-head', null, h('span.micro', null, 'library'),
       h('span.spacer'),
       syncBtn,
-      h('button.btn.ghost.sm.icon', { title: 'Read a new paper', onclick: () => open(null) }, icon('plus', 15))),
+      h('button.btn.ghost.sm.icon', { title: 'Read a new paper or doc', onclick: () => open(null) }, icon('plus', 15))),
     railList);
 
   function renderRail() {
     clear(railList);
-    if (!list.length) railList.appendChild(h('div.empty-note', null, 'No papers yet.'));
+    if (!list.length) railList.appendChild(h('div.empty-note', null, 'No papers or docs yet.'));
     for (const s of list) {
       let armed = false;
       const delBtn = h('button.rail-del', { title: 'Delete', onclick: async (e) => {
@@ -82,7 +106,7 @@ export function createStudy() {
       const subBits = [s.status === 'failed' ? 'could not open' : '', s.in_cloud ? (s.on_box === false ? 'cloud' : 'saved') : '', fmtAgo(s.created_ts)].filter(Boolean).join(' · ');
       railList.appendChild(h('div', { class: 'rail-item' + (s.id === currentId ? ' on' : ''), role: 'button', tabindex: 0, onclick: () => open(s.id) },
         h('span.st-railmarks', null, GUIDES.map((g) => h('i', { 'data-hue': g.hue, class: (s.guides || {})[g.id] || '' }))),
-        h('div.rail-text', null, h('div.rail-title.ellipsis', null, s.title || 'Paper'),
+        h('div.rail-text', null, h('div.rail-title.ellipsis', null, s.title || 'Document'),
           h('div.rail-sub.micro', null, subBits)),
         busy ? h('span.rail-busy') : null, delBtn));
     }
@@ -92,10 +116,60 @@ export function createStudy() {
     renderRail();
   }
 
-  // ---------- a new paper ----------
-  const srcIn = h('input.input.c-src', { placeholder: 'arXiv id or link, for example 1706.03762', 'aria-label': 'Paper', autocomplete: 'off', spellcheck: 'false' });
+  // ---------- holistic hero: upload PDF/doc, Drive picker, URL/arXiv, or paste ----------
+  const fileIn = h('input', { type: 'file', accept: DOC_ACCEPT, hidden: true, onchange: () => {
+    const f = fileIn.files && fileIn.files[0];
+    if (f) setPendingFile(f);
+    fileIn.value = '';
+  } });
+  const fileChip = h('div.st-filechip', { hidden: true });
+  const dropZone = h('div.st-dropzone', {
+    role: 'button', tabindex: 0,
+    onclick: () => fileIn.click(),
+    onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileIn.click(); } },
+  },
+    h('span.st-drop-ico', null, icon('upload', 18)),
+    h('div.st-drop-text', null,
+      h('div.st-drop-title', null, 'Drop any PDF or research doc here, or click to upload'),
+      h('div.micro.dim', null, 'PDF (with figures & original pages) · DOCX · PPTX · Markdown · HTML · LaTeX · TXT')),
+    fileIn);
+
+  function setPendingFile(file) {
+    pendingFile = file || null;
+    clear(fileChip);
+    if (!pendingFile) { fileChip.hidden = true; dropZone.classList.remove('has-file'); return; }
+    dropZone.classList.add('has-file');
+    fileChip.hidden = false;
+    fileChip.append(
+      icon('file', 15),
+      h('span.st-filechip-name.ellipsis', null, pendingFile.name),
+      h('span.micro.dim', null, fmtBytes(pendingFile.size)),
+      h('button.btn.ghost.icon.sm', { type: 'button', title: 'Remove file', onclick: (e) => { e.stopPropagation(); setPendingFile(null); } }, icon('x', 13)),
+    );
+  }
+
+  const driveRow = h('div.st-drive-row', { hidden: true });
+  async function loadDriveDocs() {
+    try {
+      const r = await get('/api/drive');
+      driveDocs = (r.files || []).filter((f) => f.status === 'ready' && DOC_EXTS.has((f.ext || '').toLowerCase())).slice(0, 8);
+    } catch { driveDocs = []; }
+    clear(driveRow);
+    if (!driveDocs.length) { driveRow.hidden = true; return; }
+    driveRow.hidden = false;
+    driveRow.append(
+      h('span.micro.dim', null, 'From Drive:'),
+      h('div.st-drive-chips', null, driveDocs.map((f) => h('button.st-drive-chip', {
+        type: 'button',
+        title: `Open ${f.name} in Council`,
+        onclick: () => beginDriveFile(f.name),
+      }, icon('file', 12), h('span.ellipsis', null, f.name)))),
+    );
+  }
+
+  const srcIn = h('input.input.c-src', { placeholder: 'arXiv id, PDF link, or any research article URL (e.g. 1706.03762)', 'aria-label': 'Paper or document link', autocomplete: 'off', spellcheck: 'false' });
   const qIn = h('textarea.textarea', { rows: 2, placeholder: 'What do you want to understand? (optional)', 'aria-label': 'Question' });
-  const textIn = h('textarea.textarea.mono', { rows: 6, placeholder: 'Paste the paper text here.', 'aria-label': 'Paper text' });
+  const textIn = h('textarea.textarea.mono', { rows: 6, placeholder: 'Paste paper, article, Markdown, or LaTeX text here.', 'aria-label': 'Document text' });
   const pickEls = GUIDES.map((g) => h('button', { class: 'st-pick on', 'data-hue': g.hue, 'aria-pressed': 'true', type: 'button',
     onclick: (e) => { const b = e.currentTarget; if (picked.has(g.id)) picked.delete(g.id); else picked.add(g.id); b.classList.toggle('on', picked.has(g.id)); b.setAttribute('aria-pressed', String(picked.has(g.id))); } },
     h('span.st-pick-glyph', null, glyph(g.id, 19)),
@@ -105,18 +179,59 @@ export function createStudy() {
   const formErr = h('div.c-err', { role: 'alert' });
   const hero = h('div.c-hero.scroll', null, h('div.c-hero-col.st-hero', null,
     h('div.micro.c-eyebrow', null, 'study'),
-    h('h1.display.c-h1', null, 'Read a paper', h('br'), h('span.greet-2', null, 'with four guides.')),
-    h('p.dim.c-lede', null, 'Give it a paper. Atlas maps it for you, Vernier weighs its numbers, Lantern walks you through it one paragraph at a time, and Horizon shows where the idea can go next.'),
+    h('h1.display.c-h1', null, 'Read any paper or doc', h('br'), h('span.greet-2', null, 'with four guides.')),
+    h('p.dim.c-lede', null, 'Upload any PDF, Word doc, slides, or drop an arXiv or web link. Figures and original pages come right in—Atlas maps it, Vernier weighs the numbers, Lantern explains paragraph by paragraph, and Horizon looks ahead.'),
     h('div.card.c-form', null,
-      srcIn, qIn,
+      dropZone, fileChip,
+      h('div.st-or', null, h('span.micro.dim', null, 'or paste a link / arXiv id')),
+      srcIn, driveRow, qIn,
       h('div.st-picks', null, pickEls),
-      h('div.c-row', null, h('details.c-paste', null, h('summary', null, 'No link? Paste the text instead'), textIn), h('span.spacer'), goBtn),
+      h('div.c-row', null, h('details.c-paste', null, h('summary', null, 'Paste raw text or LaTeX instead'), textIn), h('span.spacer'), goBtn),
       formErr)));
   srcIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); begin(); } });
 
-  async function begin() {
+  async function beginUpload(file) {
     formErr.textContent = '';
-    if (!srcIn.value.trim() && !textIn.value.trim()) { formErr.textContent = 'Give a paper: an arXiv id, a link, or pasted text.'; srcIn.focus(); return; }
+    goBtn.disabled = true;
+    const origText = goBtn.textContent;
+    setText(goBtn, 'Uploading…');
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      if (qIn.value.trim()) fd.append('question', qIn.value.trim());
+      fd.append('guides', JSON.stringify([...picked]));
+      const s = await upload('/api/studies/upload', fd);
+      setPendingFile(null); srcIn.value = ''; qIn.value = ''; textIn.value = '';
+      list = [s, ...list.filter((x) => x.id !== s.id)];
+      open(s.id);
+    } catch (e) {
+      formErr.textContent = e.message;
+      toast('Upload failed', { sub: e.message, tone: 'coral' });
+    } finally {
+      goBtn.disabled = false;
+      goBtn.replaceChildren(document.createTextNode(origText || 'Begin'), icon('send', 14));
+    }
+  }
+
+  async function beginDriveFile(name) {
+    formErr.textContent = '';
+    goBtn.disabled = true;
+    try {
+      const s = await post('/api/studies', { drive_file: name, question: qIn.value.trim(), guides: [...picked] });
+      qIn.value = '';
+      list = [s, ...list.filter((x) => x.id !== s.id)];
+      open(s.id);
+    } catch (e) { formErr.textContent = e.message; } finally { goBtn.disabled = false; }
+  }
+
+  async function begin() {
+    if (pendingFile) { await beginUpload(pendingFile); return; }
+    formErr.textContent = '';
+    if (!srcIn.value.trim() && !textIn.value.trim()) {
+      formErr.textContent = 'Upload a PDF/doc, enter an arXiv id or URL, or paste text.';
+      srcIn.focus();
+      return;
+    }
     goBtn.disabled = true;
     try {
       const s = await post('/api/studies', { source: srcIn.value.trim(), text: textIn.value, question: qIn.value.trim(), guides: [...picked] });
@@ -126,64 +241,253 @@ export function createStudy() {
     } catch (e) { formErr.textContent = e.message; } finally { goBtn.disabled = false; }
   }
 
-  // ---------- an open paper ----------
+  // ---------- open paper stage (Reader + Original PDF + Split + Outline + Figures + Lightbox) ----------
+  const progressFill = h('div.st-progress-fill');
+  const progressBar = h('div.st-progress', { 'aria-hidden': 'true' }, progressFill);
   const statusEl = h('span.st-status');
   const headActs = h('div.st-head-acts');
   const titleEl = h('h1.display.st-title');
   const metaEl = h('div.st-meta.dim');
   const errEl = h('div.mcard-err', { hidden: true });
   const cardsEl = h('div.st-guides');
-  const paperEl = h('article.st-paper', { 'aria-label': 'The paper' });
+  const figsStripEl = h('div.st-figstrip', { hidden: true });
+  const outlineEl = h('nav.st-outline', { hidden: true, 'aria-label': 'Document sections' });
+  const typoPop = h('div.st-typo-pop', { hidden: true });
+  const paperEl = h('article.st-paper', { 'aria-label': 'The document' });
   const lampBtn = h('button.st-lamp', { hidden: true, title: 'Lantern explains this paragraph', 'data-hue': 'sun', onclick: () => { const i = +lampBtn.dataset.i; if (Number.isFinite(i)) openLantern(i); } }, glyph('lantern', 15));
-  const col = h('div.st-col', null, h('header.st-head', null, h('div.st-head-top', null, statusEl, headActs), titleEl, metaEl), errEl, cardsEl, h('div.st-paper-wrap', null, lampBtn, paperEl));
+  const col = h('div.st-col', null,
+    h('header.st-head', null, h('div.st-head-top', null, statusEl, headActs), titleEl, metaEl),
+    errEl, typoPop, cardsEl, figsStripEl, outlineEl,
+    h('div.st-paper-wrap', null, lampBtn, paperEl));
   const scroller = h('div.st-scroll.scroll', null, col);
+
+  // Original PDF page viewer pane (crisp rendered pages + synced paragraph bbox highlight + raw PDF link)
+  const origNav = h('div.st-orig-bar');
+  const origHlBox = h('div.st-orig-hl', { hidden: true });
+  const origImg = h('img.st-orig-img', { alt: 'Original document page', draggable: 'false' });
+  const origStage = h('div.st-orig-stage', null, origImg, origHlBox);
+  const origCanvas = h('div.st-orig-canvas.scroll', null, origStage);
+  const origPane = h('section.st-orig-pane', { hidden: true, 'aria-label': 'Original document' }, origNav, origCanvas);
+
+  const stage = h('div.st-stage', null, scroller, origPane);
+
   const wirePath = h('path', { class: 'st-wire-path' });
   const wireDot = h('circle', { class: 'st-wire-dot', r: 3.5, cx: -10, cy: -10 });
   const wire = h('svg', { class: 'st-wire', 'aria-hidden': 'true' }, wirePath, wireDot);
   const win = h('aside.st-win', { hidden: true, role: 'dialog', 'aria-live': 'polite' });
-  const session = h('div.st-session', { hidden: true }, scroller, wire, win);
-  const el = h('div.view.council.study', { 'data-view': 'council' }, rail, h('main.c-main', null, hero, session));
+  // Compact docked bottom pill when Lantern/guide is lowered (tap to raise, or step Back/Next inline!)
+  const dockBar = h('div.st-dock', { hidden: true });
+  // Highlight-to-Ask floating selection pill
+  const selPill = h('div.st-selpill', { hidden: true });
+  // Full-screen figure lightbox
+  const lightbox = h('div.st-lightbox', { hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Figure viewer' });
+  const dropOverlay = dropOverlayCard('Drop PDF or research doc to study with Sabha');
 
-  function openExportUrl(path) {
-    const tok = getToken();
-    const sep = path.includes('?') ? '&' : '?';
-    window.open(tok ? `${path}${sep}token=${enc(tok)}` : path, '_blank');
+  const session = h('div.st-session', { hidden: true }, progressBar, stage, wire, win, dockBar, selPill, lightbox);
+  const el = h('div.view.council.study', { 'data-view': 'council' }, rail, h('main.c-main', null, hero, session, dropOverlay));
+
+  function applyPrefs() {
+    paperEl.dataset.size = prefs.size;
+    paperEl.dataset.font = prefs.font;
   }
+  applyPrefs();
 
-  // ---------- press-and-hold peek: hold any paragraph to temporarily hide Lantern / guide window ----------
-  let peek = null; // { pid, t0, x, y, moved, el }
+  wireFileDrop(el, dropOverlay, dropZone, (f) => {
+    if (currentId) open(null);
+    setPendingFile(f);
+    beginUpload(f);
+  });
+
+  function openExportUrl(path) { window.open(authedUrl(path), '_blank'); }
+
+  // ---------- reading scroll progress ----------
+  let progRaf = 0;
+  scroller.addEventListener('scroll', () => {
+    if (progRaf) return;
+    progRaf = requestAnimationFrame(() => {
+      progRaf = 0;
+      const max = scroller.scrollHeight - scroller.clientHeight;
+      const pct = max > 0 ? Math.min(100, Math.max(0, (scroller.scrollTop / max) * 100)) : 0;
+      progressFill.style.width = `${pct.toFixed(1)}%`;
+    });
+  }, { passive: true });
+
+  // ---------- tactile touch-to-lower / press-to-peek & dockable guide window ----------
+  // Touching OR pressing anywhere on the text/doc side (`stage`) smoothly lowers Lantern/guide
+  // so the reader can read & scroll the actual document unobstructed.
+  // Crucially: touch uses native touchstart/touchmove/touchend (NEVER cancelled by pointercancel
+  // when browser native scrolling kicks in!). If the user scrolls while touching, Lantern stays
+  // docked in the sleek bottom pill so it never snaps back in their face mid-reading.
+  let peek = null; // { mode: 'touch'|'mouse', pid, t0, x, y, scrollTop, moved, scrolled, el }
   let suppressClickUntil = 0;
 
-  function endPeek() {
-    if (!peek) return;
-    const heldMs = performance.now() - peek.t0;
-    if (heldMs >= 180 || peek.moved) suppressClickUntil = performance.now() + 380;
-    if (peek.el) peek.el.classList.remove('st-peek-p');
-    session.classList.remove('st-peeking');
-    peek = null;
+  function setDocked(on) {
+    docked = !!(on && tour);
+    session.classList.toggle('st-docked', docked);
+    if (docked) {
+      wirePath.setAttribute('d', ''); wireDot.setAttribute('cx', -10);
+      renderDock();
+    } else {
+      dockBar.hidden = true;
+      if (tour && !win.hidden && !raf) raf = requestAnimationFrame(drawWire);
+    }
   }
 
-  paperEl.addEventListener('pointerdown', (e) => {
-    if (!tour || win.hidden) return;
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const p = e.target.closest('.st-p, .st-abstract');
-    if (!p) return;
-    peek = { pid: e.pointerId, t0: performance.now(), x: e.clientX, y: e.clientY, moved: false, el: p };
-    p.classList.add('st-peek-p');
+  function renderDock() {
+    if (!tour || !docked) { dockBar.hidden = true; return; }
+    const meta = G[tour.gid];
+    let sub = meta.role;
+    if (tour.gid === 'lantern' && paper) {
+      const total = paper.paras.filter((p) => p.kind === 'p').length;
+      const k = paper.paras.slice(0, tour.i + 1).filter((p) => p.kind === 'p').length;
+      sub = paper.paras[tour.i]?.kind === 'fig' ? `Figure · tap to raise` : `para ${k} of ${total}`;
+    } else if (study && study.guides[tour.gid]) {
+      const len = (study.guides[tour.gid].tour || []).length;
+      sub = `${tour.idx + 1} of ${len}`;
+    }
+    dockBar.setAttribute('data-hue', meta.hue);
+    dockBar.replaceChildren(
+      h('button.st-dock-main', {
+        type: 'button',
+        title: `Raise ${meta.name}`,
+        onclick: () => setDocked(false),
+      },
+        h('span.st-dock-glyph', null, glyph(tour.gid, 16)),
+        h('span.st-dock-name', null, meta.name),
+        h('span.micro.st-dock-sub', null, sub),
+        h('span.st-dock-raise', null, chev('u'), 'Open')),
+      h('div.st-dock-nav', null,
+        h('button.btn.ghost.icon.sm', { type: 'button', title: 'Previous', onclick: (e) => { e.stopPropagation(); step(-1); } }, chev('l')),
+        h('button.btn.ghost.icon.sm', { type: 'button', title: 'Next', onclick: (e) => { e.stopPropagation(); step(1); } }, chev('r')),
+        h('button.btn.ghost.icon.sm', { type: 'button', title: 'Close guide', onclick: (e) => { e.stopPropagation(); closeTour(); } }, icon('x', 13))),
+    );
+    dockBar.hidden = false;
+  }
+
+  function canStartPeekTarget(target) {
+    if (!tour || win.hidden || docked) return false;
+    if (!target || win.contains(target) || dockBar.contains(target) || selPill.contains(target) || lightbox.contains(target)) return false;
+    if (target.closest('button, a, input, textarea, select, .st-orig-bar, .st-fig-acts, .st-card, .st-typo-pop')) return false;
+    return stage.contains(target);
+  }
+
+  function beginPeek(mode, pid, x, y, target) {
+    if (peek) return;
+    const pEl = target.closest('.st-p, .st-abstract, .st-fig');
+    peek = {
+      mode, pid, t0: performance.now(), x, y,
+      scrollTop: scroller.scrollTop, origScroll: origCanvas.scrollTop,
+      moved: false, scrolled: false, el: pEl,
+    };
+    if (pEl) pEl.classList.add('st-peek-p');
     session.classList.add('st-peeking');
+  }
+
+  function endPeek(keepDockedIfScrolled = true) {
+    if (!peek) return;
+    const heldMs = performance.now() - peek.t0;
+    const didScroll = peek.scrolled
+      || Math.abs(scroller.scrollTop - peek.scrollTop) > 12
+      || Math.abs(origCanvas.scrollTop - peek.origScroll) > 12;
+    if (heldMs >= 160 || peek.moved || didScroll) suppressClickUntil = performance.now() + 380;
+    if (peek.el) peek.el.classList.remove('st-peek-p');
+    session.classList.remove('st-peeking');
+    const wasTouch = peek.mode === 'touch';
+    peek = null;
+    // When the user scrolled the document with their finger, smoothly dock Lantern at the bottom
+    // so they can finish reading freely and tap the bottom pill whenever ready!
+    if (keepDockedIfScrolled && wasTouch && didScroll && tour) {
+      setDocked(true);
+    }
+  }
+
+  // Touch events on the text/doc stage (immune to pointercancel during native scrolling!)
+  stage.addEventListener('touchstart', (e) => {
+    if (!e.touches.length) return;
+    const t = e.touches[0];
+    if (!canStartPeekTarget(e.target)) return;
+    beginPeek('touch', t.identifier, t.clientX, t.clientY, e.target);
+  }, { passive: true });
+  stage.addEventListener('touchmove', (e) => {
+    if (!peek || peek.mode !== 'touch') return;
+    const t = e.touches[0];
+    if (!t) return;
+    if (Math.hypot(t.clientX - peek.x, t.clientY - peek.y) > 10) peek.moved = true;
+    if (Math.abs(scroller.scrollTop - peek.scrollTop) > 8 || Math.abs(origCanvas.scrollTop - peek.origScroll) > 8) peek.scrolled = true;
+  }, { passive: true });
+  addEventListener('touchend', (e) => {
+    if (peek && peek.mode === 'touch' && e.touches.length === 0) endPeek(true);
+  }, { passive: true });
+  addEventListener('touchcancel', (e) => {
+    if (peek && peek.mode === 'touch' && e.touches.length === 0) endPeek(false);
+  }, { passive: true });
+
+  // Mouse press-and-hold on the text/doc stage (desktop)
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    if (!canStartPeekTarget(e.target)) return;
+    beginPeek('mouse', e.pointerId, e.clientX, e.clientY, e.target);
   });
-  paperEl.addEventListener('pointermove', (e) => {
-    if (!peek || e.pointerId !== peek.pid) return;
-    if (Math.hypot(e.clientX - peek.x, e.clientY - peek.y) > 10) peek.moved = true;
+  addEventListener('pointermove', (e) => {
+    if (!peek || peek.mode !== 'mouse' || e.pointerId !== peek.pid) return;
+    if (Math.hypot(e.clientX - peek.x, e.clientY - peek.y) > 8) {
+      peek.moved = true;
+      // If desktop user is dragging to highlight text, let selection happen cleanly without flicker
+    }
   });
-  paperEl.addEventListener('contextmenu', (e) => {
+  addEventListener('pointerup', (e) => {
+    if (peek && peek.mode === 'mouse' && e.pointerId === peek.pid) endPeek(false);
+  });
+  stage.addEventListener('contextmenu', (e) => {
     if (peek && tour) e.preventDefault();
   });
-  addEventListener('pointerup', (e) => { if (peek && e.pointerId === peek.pid) endPeek(); });
-  addEventListener('pointercancel', (e) => { if (peek && e.pointerId === peek.pid) endPeek(); });
-  addEventListener('touchend', () => { if (peek) endPeek(); }, { passive: true });
-  addEventListener('touchcancel', () => { if (peek) endPeek(); }, { passive: true });
-  addEventListener('blur', () => { if (peek) endPeek(); });
+  addEventListener('blur', () => { if (peek) endPeek(false); });
+
+  // ---------- highlight-to-ask selection pill ----------
+  let selText = '', selParaIdx = null;
+  function hideSelPill() { selPill.hidden = true; selText = ''; selParaIdx = null; }
+  document.addEventListener('selectionchange', () => {
+    if (!active || !currentId || !paper) return;
+    const sel = getSelection();
+    const txt = sel ? sel.toString().trim() : '';
+    if (!txt || txt.length < 4 || txt.length > 900 || !sel.rangeCount) { hideSelPill(); return; }
+    const range = sel.getRangeAt(0);
+    const anc = range.commonAncestorContainer;
+    const node = anc.nodeType === 1 ? anc : anc.parentElement;
+    if (!node || !paperEl.contains(node)) { hideSelPill(); return; }
+    const pEl = node.closest('.st-p');
+    selText = txt;
+    selParaIdx = pEl ? +pEl.dataset.i : null;
+    const r = range.getBoundingClientRect();
+    const sr = session.getBoundingClientRect();
+    if (!r.width && !r.height) { hideSelPill(); return; }
+    const left = Math.max(12, Math.min(sr.width - 210, r.left - sr.left + r.width / 2 - 90));
+    const top = Math.max(10, r.top - sr.top - 42);
+    selPill.style.left = `${left}px`;
+    selPill.style.top = `${top}px`;
+    selPill.replaceChildren(
+      h('button.btn.sm.brand', {
+        type: 'button',
+        onmousedown: (e) => e.preventDefault(),
+        onclick: () => askSelection(selText, selParaIdx),
+      }, glyph('lantern', 14), 'Explain selection'),
+    );
+    selPill.hidden = false;
+  });
+
+  async function askSelection(snippet, paraIdx) {
+    hideSelPill();
+    try { getSelection().removeAllRanges(); } catch { /* ignore */ }
+    if (paraIdx != null && Number.isFinite(paraIdx)) {
+      await openLantern(paraIdx);
+    } else if (!tour) {
+      await openLantern(firstPara(null));
+    }
+    setDocked(false);
+    // Find the ask handler on the open window and trigger with selection
+    const q = `Explain this highlighted passage clearly: "${snippet.slice(0, 140)}${snippet.length > 140 ? '…' : ''}"`;
+    if (win._askDirect) win._askDirect(q, snippet);
+  }
 
   paperEl.addEventListener('mouseover', (e) => {
     const p = e.target.closest('.st-p');
@@ -193,14 +497,123 @@ export function createStudy() {
   });
   paperEl.addEventListener('click', (e) => {
     if (performance.now() < suppressClickUntil) return;
+    if (e.target.closest('button, a, .st-fig-img')) return;
     const p = e.target.closest('.st-p');
-    if (p && tour && tour.gid === 'lantern' && !getSelection().toString()) openLantern(+p.dataset.i);
+    if (p && tour && tour.gid === 'lantern' && !getSelection().toString()) {
+      setDocked(false);
+      openLantern(+p.dataset.i);
+    }
   });
 
+  // ---------- Original PDF Page Viewer ----------
+  function setViewMode(mode) {
+    if (!paper || !paper.has_pdf) mode = 'reader';
+    if (mode === 'split' && innerWidth < 1100) mode = 'original';
+    viewMode = mode;
+    session.dataset.viewMode = mode;
+    origPane.hidden = mode === 'reader';
+    scroller.hidden = mode === 'original';
+    renderHead();
+    if (mode !== 'reader') renderOriginalPage();
+    if (tour && !win.hidden && !docked && !raf) raf = requestAnimationFrame(drawWire);
+  }
+
+  function syncOriginalToPara(p, hue = 'sun') {
+    if (!paper || !paper.has_pdf || !p) return;
+    if (p.page && p.page >= 1) {
+      origPage = p.page;
+      origHighlight = p.bbox ? { page: p.page, bbox: p.bbox, hue } : null;
+      if (viewMode !== 'reader') renderOriginalPage();
+    }
+  }
+
+  function renderOriginalPage() {
+    if (!currentId || !paper || !paper.has_pdf) return;
+    const total = Math.max(1, paper.page_count || 1);
+    origPage = Math.max(1, Math.min(origPage, total));
+    const pageUrl = authedUrl(`/api/studies/${enc(currentId)}/page/${origPage}.png`);
+    const pdfUrl = authedUrl(`/api/studies/${enc(currentId)}/original`);
+    origNav.replaceChildren(
+      h('button.btn.ghost.icon.sm', { title: 'Previous page', disabled: origPage <= 1, onclick: () => { origPage--; renderOriginalPage(); } }, chev('l')),
+      h('span.micro.st-orig-pg', null, `Page ${origPage} / ${total}`),
+      h('button.btn.ghost.icon.sm', { title: 'Next page', disabled: origPage >= total, onclick: () => { origPage++; renderOriginalPage(); } }, chev('r')),
+      h('span.spacer'),
+      h('button.btn.ghost.sm', { title: 'Zoom out', onclick: () => { origZoom = Math.max(0.6, +(origZoom - 0.15).toFixed(2)); origStage.style.width = `${Math.round(origZoom * 100)}%`; } }, '−'),
+      h('span.micro.dim', null, `${Math.round(origZoom * 100)}%`),
+      h('button.btn.ghost.sm', { title: 'Zoom in', onclick: () => { origZoom = Math.min(2.2, +(origZoom + 0.15).toFixed(2)); origStage.style.width = `${Math.round(origZoom * 100)}%`; } }, '+'),
+      h('a.btn.ghost.sm', { href: pdfUrl, target: '_blank', rel: 'noopener', title: 'Open raw PDF in new tab' }, icon('download', 13), 'PDF'),
+    );
+    origStage.style.width = `${Math.round(origZoom * 100)}%`;
+    origImg.onerror = () => {
+      // Graceful fallback if PyMuPDF page renderer is unavailable on box: embed raw PDF directly
+      origStage.replaceChildren(
+        h('object.st-pdf-embed', { data: `${pdfUrl}#page=${origPage}`, type: 'application/pdf' },
+          h('div.st-pdf-fallback', null,
+            h('p.dim', null, 'Open the original PDF directly in your browser:'),
+            h('a.btn.brand.sm', { href: pdfUrl, target: '_blank', rel: 'noopener' }, icon('download', 14), 'Open Original PDF'))));
+    };
+    if (!origImg.isConnected) origStage.replaceChildren(origImg, origHlBox);
+    if (origImg.src !== new URL(pageUrl, location.href).href) origImg.src = pageUrl;
+
+    if (origHighlight && origHighlight.page === origPage && Array.isArray(origHighlight.bbox) && origHighlight.bbox.length === 4) {
+      const [x0, y0, x1, y1] = origHighlight.bbox;
+      origHlBox.hidden = false;
+      origHlBox.setAttribute('data-hue', origHighlight.hue || 'sun');
+      origHlBox.style.left = `${(x0 * 100).toFixed(2)}%`;
+      origHlBox.style.top = `${(y0 * 100).toFixed(2)}%`;
+      origHlBox.style.width = `${Math.max(2, (x1 - x0) * 100).toFixed(2)}%`;
+      origHlBox.style.height = `${Math.max(1.5, (y1 - y0) * 100).toFixed(2)}%`;
+    } else {
+      origHlBox.hidden = true;
+    }
+  }
+
+  // ---------- Lightbox for extracted figures ----------
+  function openLightbox(p) {
+    if (!p || !p.img || !currentId) return;
+    const src = authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(p.img)}`);
+    const closeLb = () => { lightbox.hidden = true; clear(lightbox); };
+    lightbox.replaceChildren(
+      h('div.st-lb-backdrop', { onclick: closeLb }),
+      h('div.st-lb-box', null,
+        h('div.st-lb-head', null,
+          h('span.micro', null, p.page ? `Figure · Page ${p.page}` : 'Figure'),
+          h('span.spacer'),
+          h('button.btn.ghost.sm', { onclick: () => { closeLb(); openLantern(p.i); } }, glyph('lantern', 14), 'Explain figure'),
+          p.page && paper && paper.has_pdf ? h('button.btn.ghost.sm', { onclick: () => { closeLb(); origPage = p.page; origHighlight = p.bbox ? { page: p.page, bbox: p.bbox, hue: 'sun' } : null; setViewMode('original'); } }, icon('book', 13), `Page ${p.page}`) : null,
+          h('a.btn.ghost.sm', { href: src, download: p.img }, icon('download', 13), 'Save'),
+          h('button.btn.ghost.icon.sm', { title: 'Close (Esc)', onclick: closeLb }, icon('x', 15))),
+        h('div.st-lb-imgwrap.scroll', null, h('img.st-lb-img', { src, alt: p.caption || 'Figure' })),
+        p.caption ? h('div.st-lb-cap', null, p.caption) : null),
+    );
+    lightbox.hidden = false;
+  }
+
+  // ---------- Typography popover ----------
+  function toggleTypo() {
+    if (!typoPop.hidden) { typoPop.hidden = true; return; }
+    typoPop.replaceChildren(
+      h('div.st-typo-row', null,
+        h('span.micro.dim', null, 'Size'),
+        ['sm', 'md', 'lg'].map((sz) => h('button', {
+          class: 'btn ghost sm' + (prefs.size === sz ? ' on' : ''),
+          onclick: () => { prefs.size = sz; savePrefs(); applyPrefs(); toggleTypo(); toggleTypo(); },
+        }, sz === 'sm' ? 'A−' : sz === 'md' ? 'A' : 'A+'))),
+      h('div.st-typo-row', null,
+        h('span.micro.dim', null, 'Font'),
+        ['serif', 'sans'].map((ft) => h('button', {
+          class: 'btn ghost sm' + (prefs.font === ft ? ' on' : ''),
+          onclick: () => { prefs.font = ft; savePrefs(); applyPrefs(); toggleTypo(); toggleTypo(); },
+        }, ft === 'serif' ? 'Serif' : 'Sans'))),
+    );
+    typoPop.hidden = false;
+  }
+
+  // ---------- Guide cards & Header ----------
   function stateLine(gid, g) {
     if (!g) return '';
     if (g.state === 'off') return 'Not asked to read this one';
-    if (g.state === 'waiting') return study && study.status === 'failed' ? 'The paper could not be opened' : 'Waiting for the paper';
+    if (g.state === 'waiting') return study && study.status === 'failed' ? 'The document could not be opened' : 'Waiting for the document';
     if (g.state === 'working') return g.note || 'Reading';
     if (g.state === 'failed') return g.error || 'Something went wrong';
     if (g.state === 'stopped') return 'Stopped before it finished';
@@ -226,32 +639,103 @@ export function createStudy() {
     }
   }
 
+  function renderFiguresStrip() {
+    clear(figsStripEl);
+    const figs = (paper && paper.paras || []).filter((p) => p.kind === 'fig' && p.img);
+    if (!showFiguresStrip || !figs.length) { figsStripEl.hidden = true; return; }
+    figsStripEl.hidden = false;
+    figsStripEl.append(
+      h('div.st-figstrip-head', null, h('span.micro', null, `Figures in this document (${figs.length})`),
+        h('span.spacer'),
+        h('button.btn.ghost.icon.sm', { onclick: () => { showFiguresStrip = false; figsStripEl.hidden = true; } }, icon('x', 13))),
+      h('div.st-figstrip-row.scroll', null, figs.map((f) => h('button.st-figthumb', {
+        type: 'button',
+        title: f.caption || 'Jump to figure',
+        onclick: () => {
+          if (viewMode === 'original') setViewMode('reader');
+          const elFig = paraEl(f.i);
+          if (elFig) bring(elFig);
+          openLightbox(f);
+        },
+      },
+        h('img', { src: authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(f.img)}`), alt: f.caption || 'Figure', loading: 'lazy' }),
+        h('span.st-figthumb-cap.ellipsis', null, f.caption || (f.page ? `Page ${f.page}` : 'Figure'))))),
+    );
+  }
+
+  function renderOutline() {
+    clear(outlineEl);
+    const secs = (paper && paper.sections) || [];
+    if (!showOutline || !secs.length) { outlineEl.hidden = true; return; }
+    outlineEl.hidden = false;
+    outlineEl.append(
+      h('div.st-outline-head', null, h('span.micro', null, 'Sections'), h('span.spacer'),
+        h('button.btn.ghost.icon.sm', { onclick: () => { showOutline = false; outlineEl.hidden = true; } }, icon('x', 13))),
+      h('div.st-outline-list', null, secs.map((s) => h('button.st-outline-item', {
+        type: 'button',
+        onclick: () => {
+          if (viewMode === 'original') setViewMode('reader');
+          const target = paraEl(s.first);
+          if (target) bring(target);
+          showOutline = false; outlineEl.hidden = true;
+        },
+      }, s.title))),
+    );
+  }
+
   function renderHead() {
     const s = study;
     if (!s) return;
     const p = s.paper;
-    setText(titleEl, (p && p.title) || s.title || 'Paper');
+    setText(titleEl, (p && p.title) || s.title || 'Document');
     clear(metaEl);
     if (p) {
       const who = (p.authors || []).slice(0, 4).join(', ') + ((p.authors || []).length > 4 ? ' and others' : '');
       if (who) metaEl.append(h('span', null, who));
       if (p.url) metaEl.append(h('a', { href: p.url, target: '_blank', rel: 'noopener' }, p.url.replace(/^https?:\/\//, '')));
-      if (p.n_words) metaEl.append(h('span', null, `${fmtNum(p.n_words)} words · about ${Math.max(1, Math.round(p.n_words / 230))} min to read`));
+      else if (p.filename) metaEl.append(h('span.mono', null, p.filename));
+      const bits = [];
+      if (p.n_words) bits.push(`${fmtNum(p.n_words)} words · ~${Math.max(1, Math.round(p.n_words / 230))} min`);
+      if (p.page_count) bits.push(`${p.page_count} pages`);
+      if (p.n_figures) bits.push(`${p.n_figures} figures`);
+      if (bits.length) metaEl.append(h('span', null, bits.join(' · ')));
     } else if (s.source) metaEl.append(h('span', null, s.source));
     const busy = s.status === 'fetching' || Object.values(s.guides).some((g) => BUSY.includes(g.state));
     statusEl.className = 'st-status ' + (s.status === 'failed' ? 'failed' : busy ? 'busy' : 'ready');
-    setText(statusEl, s.status === 'fetching' ? 'getting the paper' : s.status === 'failed' ? 'could not open the paper' : busy ? 'the guides are reading' : 'ready to read');
+    setText(statusEl, s.status === 'fetching' ? 'getting the document' : s.status === 'failed' ? 'could not open the document' : busy ? 'the guides are reading' : 'ready to read');
     clear(headActs);
     if (s.status === 'ready') {
+      if (paper && paper.has_pdf) {
+        const modes = innerWidth >= 1100
+          ? [['reader', 'Reader'], ['split', 'Split'], ['original', 'Original']]
+          : [['reader', 'Reader'], ['original', 'Original']];
+        headActs.append(segmentedSwitch(modes, viewMode, setViewMode, 'Reading view'));
+      }
+      const nFigs = (paper && paper.n_figures) || (p && p.n_figures) || 0;
+      if (nFigs > 0) {
+        headActs.append(h('button', {
+          class: 'btn ghost sm' + (showFiguresStrip ? ' on' : ''),
+          title: 'Browse figures in this document',
+          onclick: () => { showFiguresStrip = !showFiguresStrip; renderFiguresStrip(); renderHead(); },
+        }, icon('image', 13), `Figures (${nFigs})`));
+      }
+      if (paper && paper.sections && paper.sections.length > 1) {
+        headActs.append(h('button', {
+          class: 'btn ghost sm' + (showOutline ? ' on' : ''),
+          title: 'Jump to a section',
+          onclick: () => { showOutline = !showOutline; renderOutline(); renderHead(); },
+        }, icon('log', 13), 'Outline'));
+      }
+      headActs.append(h('button.btn.ghost.sm', { title: 'Reading typography', onclick: toggleTypo }, 'Aa'));
       const saveBtn = h('button.btn.ghost.sm', {
-        title: 'Save analyzed paper to box & cloud archive',
+        title: 'Save analyzed document to box & cloud archive',
         onclick: async () => {
           saveBtn.disabled = true;
           try {
             const r = await post(`/api/studies/${enc(s.id)}/save`);
             const li = list.find((x) => x.id === s.id);
             if (li && r.in_cloud) { li.in_cloud = true; renderRail(); }
-            toast(r.in_cloud ? 'Paper saved to cloud archive' : 'Paper saved on this box');
+            toast(r.in_cloud ? 'Saved to cloud archive' : 'Saved on this box');
           } catch (err) { toast('Could not save', { sub: err.message, tone: 'coral' }); }
           finally { saveBtn.disabled = false; }
         },
@@ -275,22 +759,86 @@ export function createStudy() {
     const abs = study && study.paper && study.paper.abstract;
     if (abs) paperEl.append(h('section.st-abstract', null, h('div.micro', null, 'abstract'), h('p', null, abs)));
     let sec = -1;
+    let lastPage = 0;
     for (const p of paper.paras) {
       if (p.sec !== sec) { sec = p.sec; const t = (paper.sections[sec] || {}).title; if (t) paperEl.append(h('h2.st-sec', null, t)); }
+      if (paper.has_pdf && p.page && p.page !== lastPage) {
+        lastPage = p.page;
+        paperEl.append(h('div.st-pagemark', null,
+          h('button.st-pagepill', {
+            type: 'button',
+            title: `View original page ${p.page}`,
+            onclick: () => { origPage = p.page; setViewMode(innerWidth >= 1100 ? 'split' : 'original'); },
+          }, icon('book', 11), `Page ${p.page}`)));
+      }
+      if (p.kind === 'fig' && p.img) {
+        const imgUrl = authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(p.img)}`);
+        const capNode = h('figcaption.st-fig-cap');
+        if (p.caption) paintPara(capNode, p.caption);
+        const figEl = h('figure.st-p.st-fig', { 'data-i': p.i, 'data-kind': 'fig' },
+          h('div.st-fig-frame', null,
+            h('img.st-fig-img', { src: imgUrl, alt: p.caption || 'Document figure', loading: 'lazy', onclick: () => openLightbox(p) }),
+            h('div.st-fig-acts', null,
+              h('button.btn.sm.ghost', { type: 'button', title: 'Zoom figure', onclick: (e) => { e.stopPropagation(); openLightbox(p); } }, icon('expand', 12), 'Zoom'),
+              h('button.btn.sm.ghost', { type: 'button', title: 'Lantern explains this figure', onclick: (e) => { e.stopPropagation(); setDocked(false); openLantern(p.i); } }, glyph('lantern', 13), 'Explain'))),
+          p.caption ? capNode : null);
+        paperEl.append(figEl);
+        continue;
+      }
       const table = p.kind === 'p' && /^\|/.test(p.text);
       const node = h(p.kind === 'h' ? 'h3' : table ? 'pre' : 'p', { class: `st-p${p.kind === 'h' ? ' st-sub' : ''}${table ? ' st-table' : ''}`, 'data-i': p.i, 'data-kind': p.kind });
       paintPara(node, p.text);
       paperEl.append(node);
     }
+    renderFiguresStrip();
+    renderOutline();
   }
 
-  // ---------- polling while the guides read ----------
+  // ---------- real-time WS updates + live token streaming for Lantern & Ask ----------
+  const lanternStreams = new Map(); // `${sid}:${i}` -> { slot, sv, started }
+  const askStreams = new Map();     // reqId -> { box, sv, started }
+  let askSeq = 0;
+
+  subscribe('study', (ev) => {
+    const t = ev && ev.type;
+    const d = ev && ev.data;
+    if (!d || !d.id) return;
+    if (t === 'study.lantern_delta' && d.id === currentId && d.delta) {
+      const key = `${d.id}:${d.i}`;
+      const st = lanternStreams.get(key);
+      if (st && tour && tour.gid === 'lantern' && tour.i === d.i) {
+        if (!st.started) { st.started = true; st.slot.replaceChildren(st.sv.el); }
+        st.sv.append(d.delta);
+      }
+      return;
+    }
+    if (t === 'study.ask_delta' && d.id === currentId && d.req_id && d.delta) {
+      const st = askStreams.get(d.req_id);
+      if (st) {
+        if (!st.started) { st.started = true; st.box.lastChild.replaceWith(st.sv.el); }
+        st.sv.append(d.delta);
+      }
+      return;
+    }
+    if (t !== 'study.updated') return;
+    if (d.study) {
+      const idx = list.findIndex((x) => x.id === d.id);
+      if (idx >= 0) list[idx] = { ...list[idx], ...d.study };
+      else list.unshift(d.study);
+      renderRail();
+    }
+    if (active && d.id === currentId) {
+      clearTimeout(pollT);
+      pollT = setTimeout(refresh, 180);
+    }
+  });
+
   function schedule() {
     clearTimeout(pollT);
     const s = study;
     if (!s || !active) return;
     const busy = s.status === 'fetching' || Object.values(s.guides).some((g) => BUSY.includes(g.state));
-    if (busy) pollT = setTimeout(refresh, 2000);
+    if (busy) pollT = setTimeout(refresh, 2500);
   }
   async function refresh() {
     const id = currentId;
@@ -319,6 +867,7 @@ export function createStudy() {
           }
         }
         renderPaper();
+        renderHead();
       }
     } catch { /* not ready yet */ }
   }
@@ -328,24 +877,43 @@ export function createStudy() {
 
   async function open(id) {
     closeTour();
+    hideSelPill();
+    lightbox.hidden = true;
+    typoPop.hidden = true;
+    showFiguresStrip = false;
+    showOutline = false;
+    viewMode = 'reader';
+    origPage = 1;
+    origZoom = 1.0;
+    origHighlight = null;
+    session.dataset.viewMode = 'reader';
+    origPane.hidden = true;
+    scroller.hidden = false;
     currentId = id; study = null; paper = null; explains.clear();
     try { localStorage.setItem('sabha.study', id || ''); } catch { /* ignore */ }
     renderRail();
     hero.hidden = !!id; session.hidden = !id;
-    clear(paperEl); clear(cardsEl);
-    if (!id) return;
+    clear(paperEl); clear(cardsEl); clear(figsStripEl); clear(outlineEl);
+    figsStripEl.hidden = true; outlineEl.hidden = true;
+    progressFill.style.width = '0%';
+    if (!id) { loadDriveDocs(); return; }
     scroller.scrollTop = 0;
     await refresh();
     if (!paper && study && study.status === 'fetching') renderPaper();
   }
 
-  // ---------- the floating window ----------
-  let mark = null;           // { i } of the paragraph whose text is split around a <mark>
+  // ---------- floating guide window & SVG wire ----------
+  let mark = null;
   let raf = 0;
   const narrow = () => innerWidth < 1100;
 
   function unmark() {
-    if (mark) { const p = paraEl(mark.i); if (p) paintPara(p, paper.paras[mark.i].text); mark = null; }
+    if (mark) {
+      const p = paraEl(mark.i);
+      const item = paper && paper.paras[mark.i];
+      if (p && item && item.kind !== 'fig') paintPara(p, item.text);
+      mark = null;
+    }
     for (const f of paperEl.querySelectorAll('.st-focus')) { f.classList.remove('st-focus'); f.removeAttribute('data-hue'); }
   }
   const paraEl = (i) => paperEl.querySelector(`.st-p[data-i="${i}"]`);
@@ -353,25 +921,27 @@ export function createStudy() {
   function spot(at, hue) {
     unmark();
     if (!at || !paper || !paper.paras[at.i]) return null;
+    const item = paper.paras[at.i];
+    syncOriginalToPara(item, hue);
     const p = paraEl(at.i);
     if (!p) return null;
     p.classList.add('st-focus'); p.setAttribute('data-hue', hue);
-    if (at.s != null && at.e > at.s) {
-      paintPara(p, paper.paras[at.i].text, at.s, at.e);
+    if (item.kind !== 'fig' && at.s != null && at.e > at.s) {
+      paintPara(p, item.text, at.s, at.e);
       mark = { i: at.i };
     }
-    bring(p);
+    if (viewMode !== 'original') bring(p);
     return p;
   }
   function bring(target) {
     const r = target.getBoundingClientRect(), sr = scroller.getBoundingClientRect();
-    const top = r.top - sr.top + scroller.scrollTop - scroller.clientHeight * (narrow() ? 0.08 : 0.26);
+    const top = r.top - sr.top + scroller.scrollTop - scroller.clientHeight * (narrow() ? 0.08 : 0.24);
     scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
   }
 
   function drawWire() {
     raf = 0;
-    if (!tour || win.hidden) return;
+    if (!tour || win.hidden || docked || viewMode !== 'reader') return;
     raf = requestAnimationFrame(drawWire);
     const marks = paperEl.querySelectorAll('.st-hl');
     const target = marks[marks.length - 1] || paperEl.querySelector('.st-focus');
@@ -381,7 +951,7 @@ export function createStudy() {
     const r = rects[rects.length - 1] || target.getBoundingClientRect();
     const w = win.getBoundingClientRect(), sr = scroller.getBoundingClientRect(), o = wire.getBoundingClientRect();
     if (r.bottom < sr.top + 8 || r.top > sr.bottom - 8) return hide();
-    const sx = w.left - 4 - o.left, sy = w.top + 38 - o.top;   // in the wire's own box, which sits under the top bar
+    const sx = w.left - 4 - o.left, sy = w.top + 38 - o.top;
     const ex = Math.min(r.right + 10 - o.left, sx - 40), ey = r.top + r.height / 2 - o.top;
     if (ex >= sx - 20) return hide();
     const dx = sx - ex;
@@ -389,32 +959,71 @@ export function createStudy() {
     wireDot.setAttribute('cx', ex); wireDot.setAttribute('cy', ey);
   }
 
-  function frame(gid, sub, body, foot, askFor, last = false) {
+  function frame(gid, sub, body, foot, askFor, last = false, pageNum = null) {
     const meta = G[gid];
+    const dockBtn = h('button.btn.ghost.icon.st-dock-btn', {
+      title: 'Lower window to read document (H)',
+      onclick: () => setDocked(true),
+    }, chev('d'));
     const closeBtn = h('button.btn.ghost.icon.st-x', { title: 'Close (Esc)', onclick: closeTour }, icon('x', 15));
+    const origBtn = (pageNum && paper && paper.has_pdf)
+      ? h('button.st-win-orig', {
+        type: 'button',
+        title: `Inspect original PDF page ${pageNum}`,
+        onclick: () => { origPage = pageNum; setViewMode(viewMode === 'original' ? 'reader' : (innerWidth >= 1100 ? 'split' : 'original')); },
+      }, icon('book', 12), `p. ${pageNum}`)
+      : null;
+
     win.setAttribute('data-hue', meta.hue);
     win.setAttribute('aria-label', `${meta.name}, ${meta.role.toLowerCase()}`);
     const askIn = h('input.st-ask-in', { placeholder: `Ask ${meta.name} about this…`, 'aria-label': `Ask ${meta.name}` });
     const askOut = h('div.st-ask-out');
-    const send = async (q) => {
+    const send = async (q, selection = '') => {
       q = (q || askIn.value).trim();
       if (!q) return;
       askIn.value = '';
       const box = h('div.st-answer', null, h('div.st-q', null, q), h('div.st-think', null, h('i'), h('i'), h('i')));
       askOut.append(box);
       box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      const reqId = `ask_${Date.now().toString(36)}_${++askSeq}`;
+      const sv = createStreamView();
+      askStreams.set(reqId, { box, sv, started: false });
       try {
-        const r = await post(`/api/studies/${enc(currentId)}/ask`, { guide: gid, question: q, ...askFor() });
-        box.lastChild.replaceWith(md(r.answer));
-      } catch (e) { box.lastChild.replaceWith(h('div.st-err', null, e.message)); }
+        const payload = { guide: gid, question: q, req_id: reqId, ...askFor() };
+        if (selection) payload.selection = selection;
+        const r = await post(`/api/studies/${enc(currentId)}/ask`, payload);
+        const st = askStreams.get(reqId);
+        askStreams.delete(reqId);
+        if (st && st.started) st.sv.finish(r.answer);
+        else box.lastChild.replaceWith(md(r.answer));
+      } catch (e) {
+        askStreams.delete(reqId);
+        box.lastChild.replaceWith(h('div.st-err', null, e.message));
+      }
     };
+    win._askDirect = send;
     askIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); send(); } });
+
+    // Swipe-down gesture on the guide window header to smoothly lower/dock on touch screens!
+    const winHead = h('div.st-win-head', null, h('span.st-glyph', null, glyph(gid, 18)),
+      h('div.st-win-names', null, h('div.st-win-name', null, meta.name), h('div.micro.st-win-sub', null, sub)),
+      origBtn, dockBtn, closeBtn);
+    let headSwipeY = null;
+    winHead.addEventListener('touchstart', (e) => { if (e.touches.length === 1) headSwipeY = e.touches[0].clientY; }, { passive: true });
+    winHead.addEventListener('touchmove', (e) => {
+      if (headSwipeY != null && e.touches.length === 1 && e.touches[0].clientY - headSwipeY > 36) {
+        headSwipeY = null;
+        setDocked(true);
+      }
+    }, { passive: true });
+    winHead.addEventListener('touchend', () => { headSwipeY = null; }, { passive: true });
+
     const qs = gid === 'atlas' && last ? ((study.guides.atlas.extra || {}).questions || []) : [];
     const inner = h('div.st-win-body.scroll', null, h('div.st-stop', null, body), askOut);
     win.replaceChildren(
       h('div.st-win-glow'),
-      h('div.st-win-head', null, h('span.st-glyph', null, glyph(gid, 18)),
-        h('div.st-win-names', null, h('div.st-win-name', null, meta.name), h('div.micro.st-win-sub', null, sub)), closeBtn),
+      h('div.st-win-handle', { 'aria-hidden': 'true' }),
+      winHead,
       inner,
       h('div.st-win-foot', null, foot),
       h('div.st-ask', null, qs.length ? h('div.st-sugs', null, qs.map((q) => h('button.st-sug', { onclick: () => send(q) }, q))) : null,
@@ -422,11 +1031,13 @@ export function createStudy() {
     win.hidden = false;
     session.classList.add('st-touring');
     inner.scrollTop = 0;
-    if (!raf) raf = requestAnimationFrame(drawWire);
+    if (docked) renderDock();
+    else if (!raf) raf = requestAnimationFrame(drawWire);
     renderCards();
   }
 
   function openTour(gid, idx = 0) {
+    setDocked(false);
     if (gid === 'lantern') { openLantern(firstPara(mark ? mark.i : null)); return; }
     const g = study && study.guides[gid];
     if (!g || !(g.tour || []).length) return;
@@ -437,6 +1048,7 @@ export function createStudy() {
   function showStop() {
     const gid = tour.gid, meta = G[gid], stops = study.guides[gid].tour, k = tour.idx, s = stops[k];
     spot(s.at, meta.hue);
+    const pageNum = s.at && paper && paper.paras[s.at.i] ? paper.paras[s.at.i].page : null;
     const body = [h('h3.st-stop-title', null, s.title)];
     if (s.kind === 'value') {
       body.push(h('div.st-value', null, h('span.st-num', null, s.value), h('span.st-what', null, s.what)));
@@ -465,7 +1077,7 @@ export function createStudy() {
       : h('button.btn.brand.sm.st-next', { onclick: closeTour }, 'Done', icon('check', 14));
     frame(gid, `${meta.role} · ${k + 1} of ${stops.length}`, body, [dots, h('span.spacer'), back, next],
       () => ({ stop: { title: s.title, say: [s.value, s.what, s.say].filter(Boolean).join(' ') }, ...(s.at ? { i: s.at.i } : {}) }),
-      k === stops.length - 1);
+      k === stops.length - 1, pageNum);
   }
 
   function step(d) {
@@ -477,43 +1089,67 @@ export function createStudy() {
     tour.idx = n; showStop();
   }
 
-  // ---------- Lantern ----------
-  const isP = (i) => paper && paper.paras[i] && paper.paras[i].kind === 'p';
-  function firstPara(from) { if (from != null && isP(from)) return from; return paper ? (paper.paras.find((p) => p.kind === 'p') || {}).i ?? 0 : 0; }
-  function nextPara(i) { for (let j = i + 1; paper && j < paper.paras.length; j++) if (isP(j)) return j; return null; }
-  function prevPara(i) { for (let j = i - 1; j >= 0; j--) if (isP(j)) return j; return null; }
+  // ---------- Lantern (paragraphs & figures) ----------
+  const isReadable = (i) => paper && paper.paras[i] && (paper.paras[i].kind === 'p' || paper.paras[i].kind === 'fig');
+  function firstPara(from) { if (from != null && isReadable(from)) return from; return paper ? (paper.paras.find((p) => p.kind === 'p' || p.kind === 'fig') || {}).i ?? 0 : 0; }
+  function nextPara(i) { for (let j = i + 1; paper && j < paper.paras.length; j++) if (isReadable(j)) return j; return null; }
+  function prevPara(i) { for (let j = i - 1; j >= 0; j--) if (isReadable(j)) return j; return null; }
 
   async function openLantern(i) {
     if (!paper) return;
     i = firstPara(i);
+    const item = paper.paras[i];
+    if (!item) return;
     tour = { gid: 'lantern', i };
-    const total = paper.paras.filter((p) => p.kind === 'p').length;
-    const k = paper.paras.slice(0, i + 1).filter((p) => p.kind === 'p').length;
-    const secTitle = (paper.sections[paper.paras[i].sec] || {}).title || '';
+    const total = paper.paras.filter((p) => p.kind === 'p' || p.kind === 'fig').length;
+    const k = paper.paras.slice(0, i + 1).filter((p) => p.kind === 'p' || p.kind === 'fig').length;
+    const secTitle = (paper.sections[item.sec] || {}).title || '';
     spot({ i }, 'sun');
     const slot = h('div.st-lantern');
     const jump = h('select.st-jump', { 'aria-label': 'Jump to a section', onchange: (e) => { const f = +e.target.value; openLantern(firstPara(nextPara(f - 1) ?? f)); } },
-      paper.sections.map((s, n) => h('option', { value: s.first, selected: n === paper.paras[i].sec }, s.title)));
+      paper.sections.map((s, n) => h('option', { value: s.first, selected: n === item.sec }, s.title)));
     const back = h('button.btn.ghost.sm', { disabled: prevPara(i) == null, onclick: () => step(-1) }, chev('l'), 'Back');
     const next = nextPara(i) != null
       ? h('button.btn.brand.sm.st-next', { onclick: () => step(1) }, 'Next', chev('r'))
       : h('button.btn.brand.sm.st-next', { onclick: closeTour }, 'Done', icon('check', 14));
     const bar = h('div.st-lbar', null, h('i', { style: { width: `${(100 * k / Math.max(1, total)).toFixed(1)}%` } }));
-    frame('lantern', `paragraph ${k} of ${total}${secTitle ? ' · ' + secTitle : ''}`, [bar, slot], [jump, h('span.spacer'), back, next], () => ({ i }));
+    const bodyNodes = [bar];
+    if (item.kind === 'fig' && item.img) {
+      bodyNodes.push(h('img.st-lantern-fig', {
+        src: authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(item.img)}`),
+        alt: item.caption || 'Figure',
+        onclick: () => openLightbox(item),
+      }));
+    }
+    bodyNodes.push(slot);
+    const label = item.kind === 'fig' ? `figure · ${k} of ${total}` : `paragraph ${k} of ${total}`;
+    frame('lantern', `${label}${secTitle ? ' · ' + secTitle : ''}`, bodyNodes, [jump, h('span.spacer'), back, next], () => ({ i }), false, item.page || null);
     const have = explains.get(i);
     if (have) { slot.append(md(have)); return; }
-    slot.append(h('div.st-think.big', null, h('i'), h('i'), h('i')), h('div.micro.dim', null, 'Lantern is reading this paragraph'));
+    slot.append(h('div.st-think.big', null, h('i'), h('i'), h('i')), h('div.micro.dim', null, item.kind === 'fig' ? 'Lantern is studying this figure' : 'Lantern is reading this paragraph'));
+    const streamKey = `${currentId}:${i}`;
+    const sv = createStreamView();
+    lanternStreams.set(streamKey, { slot, sv, started: false });
     try {
       const r = await post(`/api/studies/${enc(currentId)}/explain`, { i });
       explains.set(i, r.text);
-      if (tour && tour.gid === 'lantern' && tour.i === i) slot.replaceChildren(md(r.text));
+      const st = lanternStreams.get(streamKey);
+      lanternStreams.delete(streamKey);
+      if (tour && tour.gid === 'lantern' && tour.i === i) {
+        if (st && st.started) st.sv.finish(r.text);
+        else slot.replaceChildren(md(r.text));
+      }
     } catch (e) {
+      lanternStreams.delete(streamKey);
       if (tour && tour.gid === 'lantern' && tour.i === i) slot.replaceChildren(h('div.st-err', null, e.message), h('button.btn.sm.ghost', { onclick: () => openLantern(i) }, 'Try again'));
     }
   }
 
   function closeTour() {
-    endPeek();
+    endPeek(false);
+    docked = false;
+    dockBar.hidden = true;
+    session.classList.remove('st-docked');
     tour = null;
     win.hidden = true;
     session.classList.remove('st-touring');
@@ -524,11 +1160,14 @@ export function createStudy() {
   }
 
   addEventListener('keydown', (e) => {
-    if (!active || !tour || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!active || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!lightbox.hidden && e.key === 'Escape') { e.preventDefault(); lightbox.hidden = true; clear(lightbox); return; }
+    if (!tour) return;
     if (e.target && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) return;
     if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
-    else if (e.key === 'Escape') { e.preventDefault(); closeTour(); }
+    else if (e.key === 'Escape') { e.preventDefault(); if (docked) setDocked(false); else closeTour(); }
+    else if (e.key === 'h' || e.key === 'H') { e.preventDefault(); setDocked(!docked); }
   });
 
   function openFromHash() {
@@ -541,6 +1180,7 @@ export function createStudy() {
     let saved = linked; linked = null;
     try { saved = saved || localStorage.getItem('sabha.study'); } catch { /* ignore */ }
     if (saved && list.some((s) => s.id === saved)) open(saved);
+    else loadDriveDocs();
   });
   return {
     el,
@@ -550,9 +1190,13 @@ export function createStudy() {
         loadList();
         const m = location.hash.match(/^#\/council\/(st_\w+)/);
         if (m && m[1] && m[1] !== currentId) { open(m[1]); return; }
-        if (currentId) refresh(); else requestAnimationFrame(() => srcIn.focus());
+        if (currentId) refresh();
+        else { loadDriveDocs(); requestAnimationFrame(() => srcIn.focus()); }
+      } else {
+        clearTimeout(pollT);
+        hideSelPill();
+        if (tour) closeTour();
       }
-      else { clearTimeout(pollT); if (tour) closeTour(); }
     },
   };
 }

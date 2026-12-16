@@ -1,0 +1,1425 @@
+"""Holistic document & paper ingestion for Sabha Study (Council).
+
+Supports ANY research paper or document — not just arXiv:
+  - Uploaded or local PDFs (layout-aware multi-column text, smart vector+raster figure
+    extraction, running header/footer stripping, per-paragraph page & normalized bbox,
+    plus cached high-DPI original page rendering via PyMuPDF with graceful pypdf fallback)
+  - arXiv IDs / URLs (HTML with LaTeX math + extracted figures + cached original PDF)
+  - Direct PDF URLs (OpenReview, ACL, NeurIPS, bioRxiv, whitepapers, etc.)
+  - Any web article / research blog URL (HTML with headings, math, tables, & figures)
+  - DOCX (Word docs with headings, tables, & embedded media figures)
+  - PPTX (Slide decks with slide headings, bullets, & embedded figures)
+  - LaTeX (.tex), Markdown (.md), HTML (.html), and plain text (.txt)
+"""
+
+from __future__ import annotations
+
+import base64
+import html as html_lib
+import io
+import logging
+import os
+import re
+import shutil
+import statistics
+import urllib.parse
+import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from . import webtools
+from .util import atomic_write_bytes
+
+log = logging.getLogger("sabha.study_docs")
+
+SUPPORTED_EXTS = frozenset({".pdf", ".docx", ".pptx", ".md", ".markdown", ".txt", ".html", ".htm", ".tex"})
+MAX_UPLOAD_BYTES = 50 * 2**20   # 50 MB max upload per document
+MAX_FIGURES = 36                # cap extracted figures per document so huge books stay fast
+MAX_PARAS = 460
+ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+
+_CAPTION_RE = re.compile(
+    r"^\s*(?:Fig(?:ure|\.)?|Scheme|Chart|Diagram|Plate|Exhibit)\s*(\d+[A-Za-z]?)\s*(?:[:.\-–—]|\s|$)",
+    re.I,
+)
+_TABLE_CAP_RE = re.compile(r"^\s*Table\s*(\d+[A-Za-z]?)\s*[:.\-–—]", re.I)
+_DROP_SEC_RE = webtools.DROP_SECTION
+_NUM_HEAD_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,2}){0,2})\.?\s+([A-Z][^\n]{2,90})$")
+_NAMED_HEAD_RE = re.compile(
+    r"^(?:Abstract|Introduction|Related Works?|Background|Preliminaries|Problem Statement|"
+    r"Methods?|Methodology|Approach|Architecture|System Design|Implementation|"
+    r"Experiments?|Experimental Setup|Evaluation|Results|Analysis|Ablation(?: Study)?|"
+    r"Discussion|Limitations?|Future Work|Conclusions?|Summary|References|Bibliography|"
+    r"Acknowledge?ments?|Appendix(?:\s+[A-Z0-9][^\n]{0,40})?)$",
+    re.I,
+)
+_IMG_EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+}
+
+
+def mime_for_asset(name: str) -> str:
+    return _IMG_EXT_MIME.get(Path(name).suffix.lower(), "application/octet-stream")
+
+
+def _clean_text(t: str) -> str:
+    t = t.replace("\r", "").replace("\xa0", " ").replace("\u200b", "")
+    # De-hyphenate soft line breaks common in two-column PDFs (e.g., "trans-\nformer" -> "transformer")
+    t = re.sub(r"([A-Za-z]{2,})-\n([a-z]{2,})", r"\1\2", t)
+    t = re.sub(r"[ \t\f]+", " ", t)
+    t = re.sub(r" ?\n ?", "\n", t)
+    return t.strip()
+
+
+def _split_long_text(t: str, size: int = 1500) -> list[str]:
+    if len(t) <= size:
+        return [t]
+    out, cur = [], ""
+    for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z(\[])", t):
+        if cur and len(cur) + len(sent) > 900:
+            out.append(cur.strip())
+            cur = ""
+        cur += sent + " "
+    if cur.strip():
+        out.append(cur.strip())
+    return out or [t]
+
+
+def _normalize_para_text(raw: str) -> str:
+    t = re.sub(r"[ \t]+", " ", raw).strip()
+    if t.startswith("|"):
+        lines = [ln.strip() for ln in t.split("\n") if ln.strip()]
+        return "\n".join(lines) if all(ln.count("|") >= 2 for ln in lines) else " ".join(lines)
+    return re.sub(r"\s*\n\s*", " ", t)
+
+
+def _image_dims(data: bytes) -> tuple[int, int]:
+    """Return (width, height) for raster bytes using Pillow if available, else (0, 0)."""
+    try:
+        from PIL import Image  # type: ignore
+        with Image.open(io.BytesIO(data)) as im:
+            return int(im.width), int(im.height)
+    except Exception:
+        return 0, 0
+
+
+def _detect_img_ext(data: bytes, hint: str = "") -> str:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    head = data[:512].lstrip().lower()
+    if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head):
+        return ".svg"
+    ext = Path(urllib.parse.urlparse(hint).path).suffix.lower()
+    return ext if ext in _IMG_EXT_MIME else ""
+
+
+def _sanitize_svg(data: bytes) -> bytes:
+    """Strip scripts and inline event handlers from SVG bytes before serving locally."""
+    s = data.decode("utf-8", "replace")
+    s = re.sub(r"(?is)<script\b[^>]*>.*?</script>", "", s)
+    s = re.sub(r"(?is)<foreignObject\b[^>]*>.*?</foreignObject>", "", s)
+    s = re.sub(r'(?i)\son[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', "", s)
+    s = re.sub(r"(?i)javascript:", "", s)
+    return s.encode("utf-8")
+
+
+# ---------------------------------------------------------------- HTML with figures & math
+
+
+class _RichHTMLParser(HTMLParser):
+    """Readable text + LaTeX math + figure/image slots from arXiv HTML or any web article."""
+
+    SKIP = {"script", "style", "noscript", "nav", "footer", "form", "button", "iframe",
+            "template", "select", "annotation", "annotation-xml", "aside"}
+    BLOCK = {"p", "div", "section", "article", "tr", "br", "ul", "ol", "table", "blockquote",
+             "pre", "dt", "dd", "header", "main"}
+    SKIP_CLASS = frozenset((
+        "ltx_bibliography", "ltx_page_footer", "ltx_page_navbar", "ltx_role_footnote",
+        "ltx_authors", "ltx_dates", "package-alerts", "ltx_pagination", "ltx_toc",
+        "ltx_page_header", "cookie-banner", "newsletter", "share-buttons",
+    ))
+
+    def __init__(self, base_url: str = ""):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.out: list[str] = []
+        self.title = ""
+        self.figures: list[dict] = []  # [{src, alt, caption}]
+        self._in_title = False
+        self._skip_tag: str | None = None
+        self._depth = 0
+        self._close: list[tuple[str, str]] = []
+        self._fig_tag: str | None = None
+        self._fig_depth = 0
+        self._fig_imgs: list[tuple[str, str]] = []
+        self._fig_cap_parts: list[str] = []
+        self._cap_tag: str | None = None
+        self._cap_depth = 0
+
+    def _resolve_img(self, attrs: dict) -> tuple[str, str]:
+        src = (attrs.get("src") or attrs.get("data-src") or attrs.get("data-original") or "").strip()
+        if not src:
+            srcset = (attrs.get("srcset") or "").strip()
+            if srcset:
+                src = srcset.split(",")[0].strip().split()[0]
+        if not src:
+            return "", ""
+        if not src.startswith("data:") and self.base_url:
+            src = urllib.parse.urljoin(self.base_url, src)
+        alt = (attrs.get("alt") or attrs.get("title") or "").strip()
+        return src, alt
+
+    def _looks_tiny(self, attrs: dict, src: str) -> bool:
+        low = src.lower()
+        if any(bad in low for bad in ("favicon", "sprite", "pixel", "tracking", "badge", "avatar", "emoji", "icon")):
+            return True
+        for k in ("width", "height"):
+            v = str(attrs.get(k) or "").strip().rstrip("px")
+            if v.isdigit() and int(v) < 60:
+                return True
+        return False
+
+    def handle_starttag(self, tag, attrs):
+        if self._skip_tag:
+            if tag == self._skip_tag:
+                self._depth += 1
+            return
+        a = dict(attrs)
+        cls = a.get("class") or ""
+        if tag == "math":
+            if a.get("alttext"):
+                piece = f" ${html_lib.unescape(a['alttext'])}$ "
+                if self._cap_depth > 0:
+                    self._fig_cap_parts.append(piece)
+                else:
+                    self.out.append(piece)
+            self._skip_tag, self._depth = tag, 1
+            return
+        if tag in self.SKIP or not self.SKIP_CLASS.isdisjoint(cls.split()):
+            self._skip_tag, self._depth = tag, 1
+            return
+        if tag == "svg":
+            # Skip inline UI SVGs (arXiv diagrams are <img> or <figure><img>)
+            self._skip_tag, self._depth = tag, 1
+            return
+        if self._fig_depth == 0 and (tag == "figure" or "ltx_figure" in cls.split()):
+            self._fig_tag = tag
+            self._fig_depth = 1
+            self._fig_imgs = []
+            self._fig_cap_parts = []
+            self._cap_tag = None
+            self._cap_depth = 0
+            return
+        if self._fig_depth > 0:
+            if tag == self._fig_tag:
+                self._fig_depth += 1
+            if self._cap_depth == 0 and (tag == "figcaption" or "ltx_caption" in cls.split()):
+                self._cap_tag = tag
+                self._cap_depth = 1
+                return
+            if self._cap_depth > 0 and tag == self._cap_tag:
+                self._cap_depth += 1
+            if tag == "img":
+                src, alt = self._resolve_img(a)
+                if src and not self._looks_tiny(a, src):
+                    self._fig_imgs.append((src, alt))
+                return
+            return
+        if tag == "img":
+            src, alt = self._resolve_img(a)
+            if src and not self._looks_tiny(a, src):
+                idx = len(self.figures)
+                self.figures.append({"src": src, "alt": alt, "caption": alt})
+                self.out.append(f"\n\n[[SABHA_FIG:{idx}]]\n\n")
+            return
+        if tag == "title":
+            self._in_title = True
+        elif "ltx_title_abstract" in cls:
+            self.out.append("\n\n## ")
+            self._close.append((tag, "\n"))
+        elif tag in ("h1", "h2", "h3", "h4"):
+            self.out.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag in ("td", "th"):
+            self.out.append(" | ")
+        elif tag == "li":
+            self.out.append("\n- ")
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if self._skip_tag:
+            if tag == self._skip_tag:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._skip_tag = None
+            return
+        if self._fig_depth > 0:
+            if self._cap_depth > 0 and tag == self._cap_tag:
+                self._cap_depth -= 1
+                if self._cap_depth == 0:
+                    self._cap_tag = None
+            if tag == self._fig_tag:
+                self._fig_depth -= 1
+                if self._fig_depth == 0:
+                    self._fig_tag = None
+                    cap = re.sub(r"\s+", " ", "".join(self._fig_cap_parts)).strip()
+                    if self._fig_imgs:
+                        for n, (src, alt) in enumerate(self._fig_imgs[:4]):
+                            idx = len(self.figures)
+                            c = cap if n == 0 else (alt or cap)
+                            self.figures.append({"src": src, "alt": alt, "caption": c})
+                            self.out.append(f"\n\n[[SABHA_FIG:{idx}]]\n\n")
+                    elif cap:
+                        self.out.append(f"\n\n{cap}\n\n")
+                    self._fig_imgs = []
+                    self._fig_cap_parts = []
+                    self._cap_tag = None
+                    self._cap_depth = 0
+            return
+        if tag == "title":
+            self._in_title = False
+        if self._close and self._close[-1][0] == tag:
+            self.out.append(self._close.pop()[1])
+        elif tag in ("h1", "h2", "h3", "h4", "p", "tr", "table", "section", "div", "li"):
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if self._skip_tag:
+            return
+        if self._in_title:
+            self.title += data
+        elif self._cap_depth > 0:
+            self._fig_cap_parts.append(data)
+        elif self._fig_depth > 0:
+            pass
+        else:
+            self.out.append(data)
+
+
+def _download_html_figures(figures: list[dict], assets_dir: Path | None) -> dict[int, dict]:
+    """Fetch HTML figure images concurrently and store verified ones in assets_dir."""
+    if not figures or assets_dir is None:
+        return {}
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    seen_src: set[str] = set()
+    jobs: list[tuple[int, dict]] = []
+    for idx, f in enumerate(figures):
+        src = f.get("src") or ""
+        if not src or src in seen_src:
+            continue
+        seen_src.add(src)
+        jobs.append((idx, f))
+        if len(jobs) >= MAX_FIGURES:
+            break
+
+    def fetch_one(item: tuple[int, dict]) -> tuple[int, dict | None]:
+        idx, f = item
+        src = f["src"]
+        try:
+            if src.startswith("data:image/"):
+                head, _, b64 = src.partition(",")
+                if ";base64" not in head or not b64:
+                    return idx, None
+                raw = base64.b64decode(b64)
+            elif re.match(r"^https?://", src, re.I):
+                raw, _ctype, _ = webtools.fetch(src, timeout=18, max_bytes=8_000_000)
+            else:
+                return idx, None
+        except Exception:
+            return idx, None
+        if not raw or len(raw) < 400:
+            return idx, None
+        ext = _detect_img_ext(raw, src)
+        if not ext:
+            return idx, None
+        w, h = 0, 0
+        if ext == ".svg":
+            raw = _sanitize_svg(raw)
+        else:
+            w, h = _image_dims(raw)
+            if w and h and (w < 85 or h < 55):
+                return idx, None
+        fname = f"fig_h_{idx:02d}{ext}"
+        atomic_write_bytes(assets_dir / fname, raw)
+        cap = (f.get("caption") or f.get("alt") or "").strip()[:500]
+        return idx, {"img": fname, "caption": cap, "width": w, "height": h}
+
+    saved: dict[int, dict] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for idx, res in pool.map(fetch_one, jobs):
+            if res:
+                saved[idx] = res
+    return saved
+
+
+def _sections_to_paras(sections: list[dict], fig_map: dict[int, dict] | None = None) -> tuple[list[dict], list[dict]]:
+    """Turn [{title, text}] (with optional [[SABHA_FIG:n]] markers) into Study paras & secs."""
+    fig_map = fig_map or {}
+    paras: list[dict] = []
+    secs: list[dict] = []
+    fig_rx = re.compile(r"^\[\[SABHA_FIG:(\d+)\]\]$")
+    for si, s in enumerate(sections):
+        secs.append({"title": s["title"], "first": len(paras)})
+        for raw in re.split(r"\n\s*\n", s["text"]):
+            st = raw.strip()
+            fm = fig_rx.match(st)
+            if fm:
+                finfo = fig_map.get(int(fm.group(1)))
+                if finfo:
+                    cap = finfo.get("caption") or ""
+                    paras.append({
+                        "sec": si, "kind": "fig",
+                        "img": finfo["img"],
+                        "caption": cap,
+                        "width": finfo.get("width", 0),
+                        "height": finfo.get("height", 0),
+                        "text": cap or f"Figure ({finfo['img']})",
+                    })
+                continue
+            t = _normalize_para_text(raw)
+            if not t:
+                continue
+            if re.match(r"^#{1,6} ", t):
+                paras.append({"sec": si, "kind": "h", "text": t.lstrip("# ").strip()})
+                continue
+            if len(t) < 90 and not re.search(r"[.!?:]$", t) and "|" not in t:
+                paras.append({"sec": si, "kind": "h", "text": t})
+                continue
+            if (len(t) < 60 and paras and paras[-1]["kind"] == "p" and paras[-1]["sec"] == si
+                    and not paras[-1]["text"].startswith("|") and not t.startswith("|")):
+                paras[-1]["text"] += " " + t
+                continue
+            for piece in _split_long_text(t):
+                paras.append({"sec": si, "kind": "p", "text": piece})
+    paras = paras[:MAX_PARAS]
+    for i, p in enumerate(paras):
+        p["i"] = i
+    secs = [x for x in secs if x["first"] < len(paras)]
+    return paras, secs
+
+
+def extract_html(html_str: str, base_url: str = "", assets_dir: Path | None = None,
+                 title_hint: str = "", authors: list[str] | None = None, abstract: str = "") -> dict:
+    p = _RichHTMLParser(base_url)
+    try:
+        p.feed(html_str)
+        p.close()
+    except Exception:
+        pass
+    title = webtools.tidy(p.title) or title_hint
+    body = webtools.tidy("".join(p.out))
+    fig_map = _download_html_figures(p.figures, assets_dir)
+    return _finalize_from_body(body, title=title, authors=authors or [], url=base_url,
+                               abstract=abstract, fig_map=fig_map)
+
+
+def _finalize_from_body(body: str, *, title: str = "", authors: list[str] | None = None,
+                        url: str = "", abstract: str = "", fig_map: dict[int, dict] | None = None) -> dict:
+    if len(body) < 200 and not fig_map:
+        raise webtools.WebError("the document text came back almost empty")
+    pre, sections = webtools._split_marked(body) if "\n## " in "\n" + body else webtools._split_plain(body)
+    if len(sections) < 2:
+        pre, sections = "", [{"title": f"Part {i + 1}", "text": c} for i, c in enumerate(webtools._chunks(body, 9000))]
+    kept = []
+    for s in sections:
+        if _DROP_SEC_RE.match(s["title"]):
+            continue
+        if s["title"].lower().strip(" .:") == "abstract":
+            abstract = abstract or re.sub(r"\[\[SABHA_FIG:\d+\]\]", "", s["text"]).strip()
+            continue
+        if len(s["text"]) < 30 and "[[SABHA_FIG:" not in s["text"]:
+            continue
+        if len(s["text"]) > 14000:
+            parts = webtools._chunks(s["text"], 14000)
+            kept += [{"title": f"{s['title']} ({i + 1}/{len(parts)})", "text": c} for i, c in enumerate(parts)]
+        else:
+            kept.append(s)
+    if not kept:
+        raise webtools.WebError("no readable sections were found in the document")
+    if not title:
+        first = next((ln.strip("# ").strip() for ln in (pre or body).split("\n")
+                      if ln.strip() and not ln.strip().startswith("[[SABHA_FIG:")), "")
+        title = first[:160] or "Untitled document"
+    if not abstract and pre:
+        abstract = re.sub(r"\[\[SABHA_FIG:\d+\]\]", "", pre).strip()[-1800:]
+    paras, secs = _sections_to_paras(kept, fig_map=fig_map)
+    return {
+        "title": title,
+        "authors": list(authors or [])[:16],
+        "url": url,
+        "abstract": (abstract or "")[:3000],
+        "sections": secs,
+        "paras": paras,
+    }
+
+
+# ---------------------------------------------------------------- PDF layout + figure extraction
+
+
+def _merge_rects(rects: list[tuple[float, float, float, float]], gap: float = 14.0) -> list[tuple[float, float, float, float]]:
+    """Cluster nearby / overlapping bounding boxes (x0, y0, x1, y1) into merged figure regions."""
+    if not rects:
+        return []
+    boxes = [list(r) for r in rects]
+    changed = True
+    while changed:
+        changed = False
+        out: list[list[float]] = []
+        for b in boxes:
+            merged = False
+            for o in out:
+                if (b[0] <= o[2] + gap and b[2] >= o[0] - gap
+                        and b[1] <= o[3] + gap and b[3] >= o[1] - gap):
+                    o[0] = min(o[0], b[0])
+                    o[1] = min(o[1], b[1])
+                    o[2] = max(o[2], b[2])
+                    o[3] = max(o[3], b[3])
+                    merged = True
+                    changed = True
+                    break
+            if not merged:
+                out.append(b)
+        boxes = out
+    return [(b[0], b[1], b[2], b[3]) for b in boxes]
+
+
+def _overlap_frac(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+    return inter / area_a
+
+
+def _order_page_blocks(blocks: list[dict], page_w: float) -> list[dict]:
+    """Column-aware reading order: top full-width -> left col -> right col -> bottom full-width."""
+    if len(blocks) < 4 or page_w <= 0:
+        return sorted(blocks, key=lambda b: (b["y0"], b["x0"]))
+    mid = page_w * 0.5
+    left = [b for b in blocks if b["x1"] <= mid + page_w * 0.045]
+    right = [b for b in blocks if b["x0"] >= mid - page_w * 0.045]
+    wide = [b for b in blocks if b not in left and b not in right]
+    # Only treat as two-column if both sides have substantial content
+    if len(left) >= 2 and len(right) >= 2:
+        col_top = min(min(b["y0"] for b in left), min(b["y0"] for b in right))
+        col_bot = max(max(b["y1"] for b in left), max(b["y1"] for b in right))
+        top_wide = sorted([b for b in wide if b["y1"] <= col_top + 18], key=lambda b: (b["y0"], b["x0"]))
+        mid_wide = [b for b in wide if b not in top_wide and b["y0"] < col_bot - 18]
+        bot_wide = sorted([b for b in wide if b not in top_wide and b not in mid_wide], key=lambda b: (b["y0"], b["x0"]))
+        # Put mid_wide items (e.g. full-width figure/table in middle of 2-col page) above the columns below them
+        if mid_wide:
+            # Sort split bands by wide divider y
+            ordered = list(top_wide)
+            rem_l = sorted(left, key=lambda b: b["y0"])
+            rem_r = sorted(right, key=lambda b: b["y0"])
+            for wblk in sorted(mid_wide, key=lambda b: b["y0"]):
+                ordered.extend([b for b in rem_l if b["y1"] <= wblk["y0"] + 10])
+                ordered.extend([b for b in rem_r if b["y1"] <= wblk["y0"] + 10])
+                rem_l = [b for b in rem_l if b["y1"] > wblk["y0"] + 10]
+                rem_r = [b for b in rem_r if b["y1"] > wblk["y0"] + 10]
+                ordered.append(wblk)
+            ordered.extend(rem_l)
+            ordered.extend(rem_r)
+            ordered.extend(bot_wide)
+            return ordered
+        return top_wide + sorted(left, key=lambda b: b["y0"]) + sorted(right, key=lambda b: b["y0"]) + bot_wide
+    return sorted(blocks, key=lambda b: (b["y0"], b["x0"]))
+
+
+def _pymupdf():
+    try:
+        import pymupdf as _m  # type: ignore
+        return _m
+    except ImportError:
+        import fitz as _m  # type: ignore
+        return _m
+
+
+def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str = "",
+                      authors_hint: list[str] | None = None, url: str = "") -> dict:
+    fitz = _pymupdf()
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        if doc.is_encrypted:
+            raise webtools.WebError("This PDF is password-protected. Unlock it first and upload again.")
+        page_count = len(doc)
+        if page_count == 0:
+            raise webtools.WebError("This PDF has no pages.")
+
+        meta = doc.metadata or {}
+        pdf_title = (meta.get("title") or "").strip()
+        if pdf_title.lower() in ("untitled", "document", "microsoft word", "powerpoint presentation") or len(pdf_title) < 4:
+            pdf_title = ""
+        pdf_authors = [a.strip() for a in re.split(r"[;,]|\band\b", meta.get("author") or "") if a.strip()]
+        authors = list(authors_hint or pdf_authors)[:16]
+
+        # Pass 1: collect page sizes, repeated image xrefs (logos/watermarks), font sizes, and header/footer noise
+        page_sizes: list[list[float]] = []
+        xref_pages: Counter[int] = Counter()
+        font_sizes: list[float] = []
+        edge_texts: Counter[str] = Counter()
+        raw_pages: list[dict] = []
+
+        for pno in range(page_count):
+            pg = doc[pno]
+            pw, ph = float(pg.rect.width), float(pg.rect.height)
+            page_sizes.append([round(pw, 1), round(ph, 1)])
+            seen_x = set()
+            img_infos = []
+            try:
+                for info in pg.get_image_info(xrefs=True):
+                    xr = int(info.get("xref") or 0)
+                    bb = info.get("bbox")
+                    if bb and len(bb) == 4:
+                        img_infos.append((xr, tuple(float(v) for v in bb)))
+                        if xr:
+                            seen_x.add(xr)
+            except Exception:
+                pass
+            for xr in seen_x:
+                xref_pages[xr] += 1
+
+            td = pg.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
+            tblocks: list[dict] = []
+            for blk in td.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                lines_txt: list[str] = []
+                sizes: list[float] = []
+                bold_chars = 0
+                total_chars = 0
+                for ln in blk.get("lines", []):
+                    ltxt = "".join(sp.get("text", "") for sp in ln.get("spans", []))
+                    if ltxt.strip():
+                        lines_txt.append(ltxt)
+                    for sp in ln.get("spans", []):
+                        st = (sp.get("text") or "").strip()
+                        if not st:
+                            continue
+                        sz = float(sp.get("size") or 0)
+                        if sz > 3:
+                            sizes.append(sz)
+                            if len(st) >= 8:
+                                font_sizes.append(sz)
+                        total_chars += len(st)
+                        if (sp.get("flags", 0) & 16) or "bold" in (sp.get("font") or "").lower():
+                            bold_chars += len(st)
+                txt = _clean_text("\n".join(lines_txt))
+                if not txt:
+                    continue
+                x0, y0, x1, y1 = [float(v) for v in blk["bbox"]]
+                dom_size = statistics.median(sizes) if sizes else 10.0
+                is_bold = (bold_chars / max(1, total_chars)) >= 0.6
+                tblocks.append({
+                    "kind": "text", "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    "text": txt, "size": dom_size, "bold": is_bold, "page": pno + 1,
+                })
+                if page_count >= 3 and len(txt) < 110 and (y1 < ph * 0.095 or y0 > ph * 0.905):
+                    norm_edge = re.sub(r"\d+", "#", txt.lower()).strip()
+                    edge_texts[norm_edge] += 1
+            raw_pages.append({"pno": pno, "pw": pw, "ph": ph, "tblocks": tblocks, "imgs": img_infos})
+
+        body_size = statistics.median(font_sizes) if font_sizes else 10.0
+        noise_edges = {k for k, cnt in edge_texts.items() if cnt >= max(3, int(page_count * 0.35))}
+        repeated_xrefs = {xr for xr, cnt in xref_pages.items() if cnt >= 3 and page_count >= 4}
+
+        # Pass 2: extract figures (caption-anchored vector+raster crops + standalone raster images)
+        if assets_dir is not None:
+            assets_dir.mkdir(parents=True, exist_ok=True)
+        fig_count = 0
+        all_items: list[dict] = []  # unified stream of text + fig items across pages
+
+        for rp in raw_pages:
+            pno, pw, ph = rp["pno"], rp["pw"], rp["ph"]
+            pg = doc[pno]
+            # Filter header/footer noise & bare page numbers
+            tblocks = []
+            for b in rp["tblocks"]:
+                txt = b["text"]
+                if re.fullmatch(r"\d{1,4}", txt) and (b["y1"] < ph * 0.10 or b["y0"] > ph * 0.89):
+                    continue
+                if page_count >= 3 and len(txt) < 110 and (b["y1"] < ph * 0.095 or b["y0"] > ph * 0.905):
+                    if re.sub(r"\d+", "#", txt.lower()).strip() in noise_edges:
+                        continue
+                tblocks.append(b)
+
+            # Collect graphic candidates on this page (raster + vector clusters)
+            fig_items: list[dict] = []
+            covered_boxes: list[tuple[float, float, float, float]] = []
+            if assets_dir is not None and fig_count < MAX_FIGURES:
+                raster_boxes: list[tuple[float, float, float, float]] = []
+                for xr, bb in rp["imgs"]:
+                    if xr in repeated_xrefs:
+                        continue
+                    bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                    if bw >= 35 and bh >= 30 and not (bw > pw * 0.96 and bh > ph * 0.94):
+                        raster_boxes.append(bb)
+
+                draw_boxes: list[tuple[float, float, float, float]] = []
+                try:
+                    for d in pg.get_drawings():
+                        r = d.get("rect")
+                        if not r:
+                            continue
+                        x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+                        bw, bh = x1 - x0, y1 - y0
+                        # Skip full-page background boxes and hairline page margins
+                        if bw > pw * 0.95 and bh > ph * 0.90:
+                            continue
+                        if bw < 2 and bh < 2:
+                            continue
+                        if y1 < ph * 0.05 or y0 > ph * 0.95:
+                            continue
+                        draw_boxes.append((x0, y0, x1, y1))
+                except Exception:
+                    pass
+
+                # Limit drawing rects before clustering on ultra-dense vector CAD/maps
+                if len(draw_boxes) > 600:
+                    # Group into coarse 16pt grid buckets first
+                    grid: dict[tuple[int, int], list[float]] = {}
+                    for x0, y0, x1, y1 in draw_boxes:
+                        k = (int(x0 // 32), int(y0 // 32))
+                        if k not in grid:
+                            grid[k] = [x0, y0, x1, y1]
+                        else:
+                            g = grid[k]
+                            g[0], g[1] = min(g[0], x0), min(g[1], y0)
+                            g[2], g[3] = max(g[2], x1), max(g[3], y1)
+                    draw_boxes = [(g[0], g[1], g[2], g[3]) for g in grid.values()]
+
+                graphic_clusters = _merge_rects(raster_boxes + draw_boxes, gap=16.0)
+                graphic_clusters = [
+                    r for r in graphic_clusters
+                    if (r[2] - r[0]) >= 75 and (r[3] - r[1]) >= 48
+                    and not ((r[2] - r[0]) / max(1.0, r[3] - r[1]) > 10.0)
+                ]
+
+                def save_crop(rect: tuple[float, float, float, float], caption: str, idx_on_page: int) -> dict | None:
+                    nonlocal fig_count
+                    if fig_count >= MAX_FIGURES:
+                        return None
+                    pad = 6.0
+                    clip = fitz.Rect(
+                        max(0.0, rect[0] - pad), max(0.0, rect[1] - pad),
+                        min(pw, rect[2] + pad), min(ph, rect[3] + pad),
+                    )
+                    if clip.width < 70 or clip.height < 48:
+                        return None
+                    scale = min(2.2, 1800.0 / max(clip.width, clip.height, 1.0))
+                    scale = max(scale, 1.35)
+                    pix = pg.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), alpha=False)
+                    if pix.width < 90 or pix.height < 60:
+                        return None
+                    fname = f"fig_p{pno + 1}_{idx_on_page}.png"
+                    atomic_write_bytes(assets_dir / fname, pix.tobytes("png"))
+                    fig_count += 1
+                    covered_boxes.append(rect)
+                    return {
+                        "kind": "fig", "img": fname, "caption": caption[:500],
+                        "width": pix.width, "height": pix.height,
+                        "page": pno + 1,
+                        "x0": rect[0], "y0": rect[1], "x1": rect[2], "y1": rect[3],
+                        "bbox": [round(rect[0] / pw, 4), round(rect[1] / ph, 4),
+                                 round(rect[2] / pw, 4), round(rect[3] / ph, 4)],
+                        "text": caption or f"Figure on page {pno + 1}",
+                    }
+
+                # Pass A: Caption-anchored figures (captures vector TikZ/matplotlib + multi-panel figures)
+                page_fig_idx = 0
+                caption_blocks = [b for b in tblocks if _CAPTION_RE.match(b["text"]) and len(b["text"]) < 900]
+                for cb in caption_blocks:
+                    if fig_count >= MAX_FIGURES:
+                        break
+                    cx0, cy0, cx1, cy1 = cb["x0"], cb["y0"], cb["x1"], cb["y1"]
+                    # Check graphic clusters above caption (standard for figures)
+                    above = [
+                        r for r in graphic_clusters
+                        if r[3] <= cy0 + 22 and r[1] >= max(0.0, cy0 - ph * 0.62)
+                        and (r[2] >= cx0 - 40 and r[0] <= cx1 + 40)
+                        and not any(_overlap_frac(r, c) > 0.65 for c in covered_boxes)
+                    ]
+                    if not above:
+                        # Fallback: graphic cluster immediately below caption
+                        above = [
+                            r for r in graphic_clusters
+                            if r[1] >= cy1 - 14 and r[3] <= min(ph, cy1 + ph * 0.55)
+                            and (r[2] >= cx0 - 40 and r[0] <= cx1 + 40)
+                            and not any(_overlap_frac(r, c) > 0.65 for c in covered_boxes)
+                        ]
+                    if not above:
+                        continue
+                    # Merge clusters belonging to this figure (closest vertical band)
+                    above.sort(key=lambda r: abs(cy0 - r[3]))
+                    union = list(above[0])
+                    for r in above[1:]:
+                        # Include side-by-side panels (a), (b) or stacked sub-charts within 40pt
+                        if (r[1] <= union[3] + 45 and r[3] >= union[1] - 45):
+                            union[0] = min(union[0], r[0])
+                            union[1] = min(union[1], r[1])
+                            union[2] = max(union[2], r[2])
+                            union[3] = max(union[3], r[3])
+                    page_fig_idx += 1
+                    item = save_crop((union[0], union[1], union[2], union[3]), cb["text"].replace("\n", " "), page_fig_idx)
+                    if item:
+                        fig_items.append(item)
+
+                # Pass B: Standalone large raster images not already covered by a captioned figure
+                for bb in _merge_rects(raster_boxes, gap=10.0):
+                    if fig_count >= MAX_FIGURES:
+                        break
+                    bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                    if bw < 110 or bh < 75:
+                        continue
+                    if (bw / max(1.0, bh)) > 7.5 or (bh / max(1.0, bw)) > 7.5:
+                        continue
+                    if any(_overlap_frac(bb, c) > 0.45 for c in covered_boxes):
+                        continue
+                    # Look for a nearby caption within 45pt below or above
+                    near_cap = ""
+                    for b in tblocks:
+                        if (abs(b["y0"] - bb[3]) < 45 or abs(bb[1] - b["y1"]) < 35) and b["x1"] >= bb[0] - 20 and b["x0"] <= bb[2] + 20:
+                            if _CAPTION_RE.match(b["text"]) or _TABLE_CAP_RE.match(b["text"]):
+                                near_cap = b["text"].replace("\n", " ")
+                                break
+                    page_fig_idx += 1
+                    item = save_crop(bb, near_cap, page_fig_idx)
+                    if item:
+                        fig_items.append(item)
+
+            # Drop text blocks that lie strictly inside a cropped figure (axis labels / diagram labels!)
+            kept_tblocks = []
+            for b in tblocks:
+                bb = (b["x0"], b["y0"], b["x1"], b["y1"])
+                if not _CAPTION_RE.match(b["text"]) and any(_overlap_frac(bb, c) > 0.72 for c in covered_boxes):
+                    continue
+                b["bbox"] = [round(b["x0"] / pw, 4), round(b["y0"] / ph, 4),
+                             round(b["x1"] / pw, 4), round(b["y1"] / ph, 4)]
+                kept_tblocks.append(b)
+
+            ordered = _order_page_blocks(kept_tblocks + fig_items, pw)
+            all_items.extend(ordered)
+
+        # Pass 3: detect title, abstract, sections & paragraphs while preserving page + bbox + figures
+        inferred_title = pdf_title
+        if not inferred_title:
+            # Largest-font text block on page 1 in top 45%
+            p1_texts = [x for x in all_items if x["kind"] == "text" and x["page"] == 1 and x["bbox"][1] < 0.45]
+            if p1_texts:
+                top_blk = max(p1_texts, key=lambda b: (b["size"], -b["y0"]))
+                if top_blk["size"] >= body_size * 1.15 and len(top_blk["text"]) <= 220:
+                    inferred_title = top_blk["text"].replace("\n", " ").strip()
+        title = inferred_title or title_hint or pdf_path.stem
+
+        # Check for scanned/image-only PDF (very little extracted text)
+        total_text_chars = sum(len(x["text"]) for x in all_items if x["kind"] == "text")
+        if total_text_chars < 150 and assets_dir is not None:
+            # Render first up to 16 pages as visual figure cards so user can still read & inspect!
+            paras, secs = [], [{"title": "Document Pages", "first": 0}]
+            for pno in range(min(page_count, 16)):
+                pg = doc[pno]
+                pix = pg.get_pixmap(matrix=fitz.Matrix(1.6, 1.6), alpha=False)
+                fname = f"fig_page_{pno + 1}.png"
+                atomic_write_bytes(assets_dir / fname, pix.tobytes("png"))
+                paras.append({
+                    "i": len(paras), "sec": 0, "kind": "fig", "img": fname,
+                    "caption": f"Page {pno + 1} of {page_count} (scanned PDF — view Original for full zoom)",
+                    "page": pno + 1, "bbox": [0.0, 0.0, 1.0, 1.0],
+                    "width": pix.width, "height": pix.height,
+                    "text": f"Page {pno + 1} of {page_count}",
+                })
+            return {
+                "title": title, "authors": authors, "url": url,
+                "abstract": "Scanned or image-based PDF. Original pages are shown below and in Original view.",
+                "sections": secs, "paras": paras,
+                "has_pdf": True, "page_count": page_count, "page_sizes": page_sizes,
+            }
+
+        # Segment into sections & paragraphs
+        paras: list[dict] = []
+        secs: list[dict] = []
+        abstract = ""
+        in_abstract = False
+        dropped_tail = False
+        cur_sec = -1
+
+        def ensure_sec(sec_title: str) -> int:
+            nonlocal cur_sec
+            cur_sec = len(secs)
+            secs.append({"title": sec_title[:100], "first": len(paras)})
+            return cur_sec
+
+        for item in all_items:
+            if dropped_tail:
+                break
+            if item["kind"] == "fig":
+                if cur_sec < 0:
+                    ensure_sec("Document")
+                paras.append({
+                    "sec": cur_sec, "kind": "fig", "img": item["img"],
+                    "caption": item.get("caption", ""), "width": item.get("width", 0),
+                    "height": item.get("height", 0), "page": item["page"],
+                    "bbox": item["bbox"], "text": item.get("caption") or f"Figure (p. {item['page']})",
+                })
+                continue
+
+            txt = item["text"]
+            flat = re.sub(r"\s+", " ", txt).strip()
+            if not flat:
+                continue
+            # Skip title echo on page 1
+            if item["page"] == 1 and item["bbox"][1] < 0.35 and flat.lower() == title.lower():
+                continue
+
+            # Detect abstract heading or inline "Abstract—..." / "Abstract. ..."
+            m_abs = re.match(r"^abstract\s*[:.\-–—]\s*(.+)$", flat, re.I)
+            if m_abs and not abstract and item["page"] <= 2:
+                abstract = m_abs.group(1).strip()
+                in_abstract = True
+                continue
+            if flat.lower().strip(" .:") == "abstract" and not abstract and item["page"] <= 2:
+                in_abstract = True
+                continue
+
+            # Heading heuristics
+            is_short = len(flat) < 105 and "\n" not in txt
+            is_big = item["size"] >= body_size * 1.14
+            m_num = _NUM_HEAD_RE.match(flat) if is_short else None
+            m_named = _NAMED_HEAD_RE.match(flat) if is_short else None
+            is_heading = bool(
+                (m_named and (is_big or item["bold"] or len(flat) < 40))
+                or (m_num and (is_big or item["bold"]))
+                or (is_short and is_big and not re.search(r"[.!?]$", flat) and len(flat) >= 3)
+            )
+            # Never treat a figure/table caption as a section heading
+            if _CAPTION_RE.match(flat) or _TABLE_CAP_RE.match(flat):
+                is_heading = False
+
+            if is_heading:
+                if _DROP_SEC_RE.match(flat):
+                    dropped_tail = True
+                    break
+                in_abstract = False
+                is_sub = bool(m_num and "." in m_num.group(1)) or (item["size"] < body_size * 1.22 and cur_sec >= 0 and not m_named and not (m_num and "." not in m_num.group(1)))
+                if is_sub and cur_sec >= 0:
+                    paras.append({"sec": cur_sec, "kind": "h", "text": flat, "page": item["page"], "bbox": item["bbox"]})
+                else:
+                    ensure_sec(flat)
+                continue
+
+            if in_abstract and len(abstract) < 2200 and item["page"] <= 2:
+                abstract = (abstract + " " + flat).strip()
+                if len(abstract) > 250:
+                    in_abstract = False
+                continue
+
+            if cur_sec < 0:
+                # Skip author/affiliation line before first section if very short & page 1 top
+                if item["page"] == 1 and item["bbox"][1] < 0.35 and len(flat) < 180 and ("@" in flat or "university" in flat.lower() or "institute" in flat.lower() or "google" in flat.lower() or "meta" in flat.lower()):
+                    if not authors:
+                        authors = [a.strip() for a in re.split(r"[,;•*†‡]+", flat.split("@")[0]) if 2 < len(a.strip()) < 45][:12]
+                    continue
+                ensure_sec("Introduction" if secs == [] else "Document")
+
+            # Merge tiny orphan fragment into previous paragraph on same page & section
+            if (len(flat) < 55 and paras and paras[-1]["kind"] == "p" and paras[-1]["sec"] == cur_sec
+                    and paras[-1].get("page") == item["page"] and not _CAPTION_RE.match(flat)):
+                paras[-1]["text"] += " " + flat
+                pb = paras[-1].get("bbox")
+                if pb:
+                    paras[-1]["bbox"] = [min(pb[0], item["bbox"][0]), min(pb[1], item["bbox"][1]),
+                                         max(pb[2], item["bbox"][2]), max(pb[3], item["bbox"][3])]
+                continue
+
+            for piece in _split_long_text(flat):
+                paras.append({
+                    "sec": cur_sec, "kind": "p", "text": piece,
+                    "page": item["page"], "bbox": item["bbox"],
+                })
+
+        paras = paras[:MAX_PARAS]
+        for i, p in enumerate(paras):
+            p["i"] = i
+        secs = [s for s in secs if s["first"] < len(paras)]
+        # Deduplicate empty sections that point to the exact same paragraph index
+        dedup_secs = []
+        for s in secs:
+            if dedup_secs and dedup_secs[-1]["first"] == s["first"]:
+                dedup_secs[-1] = s
+            else:
+                dedup_secs.append(s)
+        secs = dedup_secs or [{"title": "Document", "first": 0}]
+        # Re-index sec pointers cleanly
+        for idx_s, s in enumerate(secs):
+            nxt = secs[idx_s + 1]["first"] if idx_s + 1 < len(secs) else len(paras)
+            for p in paras[s["first"]:nxt]:
+                p["sec"] = idx_s
+
+        if not any(p["kind"] in ("p", "fig") for p in paras):
+            raise webtools.WebError("no readable paragraphs or figures were found in this PDF")
+
+        return {
+            "title": title[:200],
+            "authors": authors[:16],
+            "url": url,
+            "abstract": abstract[:3000],
+            "sections": secs,
+            "paras": paras,
+            "has_pdf": True,
+            "page_count": page_count,
+            "page_sizes": page_sizes,
+        }
+    finally:
+        doc.close()
+
+
+def _extract_pdf_pypdf(pdf_path: Path, assets_dir: Path | None, title_hint: str = "",
+                       authors_hint: list[str] | None = None, url: str = "") -> dict:
+    """Graceful fallback when PyMuPDF is not installed: pypdf text + embedded XObject images."""
+    from pypdf import PdfReader  # type: ignore
+
+    reader = PdfReader(str(pdf_path))
+    if reader.is_encrypted:
+        raise webtools.WebError("This PDF is password-protected. Unlock it first and upload again.")
+    page_count = len(reader.pages)
+    if page_count == 0:
+        raise webtools.WebError("This PDF has no pages.")
+
+    meta = reader.metadata or {}
+    title = str(meta.get("/Title") or "").strip() or title_hint or pdf_path.stem
+    raw_author = str(meta.get("/Author") or "").strip()
+    authors = list(authors_hint or ([a.strip() for a in re.split(r"[;,]|\band\b", raw_author) if a.strip()]))[:16]
+
+    if assets_dir is not None:
+        assets_dir.mkdir(parents=True, exist_ok=True)
+    fig_map: dict[int, dict] = {}
+    fig_idx = 0
+    page_texts: list[str] = []
+    page_sizes: list[list[float]] = []
+
+    for pno, pg in enumerate(reader.pages):
+        box = pg.mediabox
+        page_sizes.append([round(float(box.width), 1), round(float(box.height), 1)])
+        txt = _clean_text(pg.extract_text() or "")
+        markers: list[str] = []
+        if assets_dir is not None and fig_idx < MAX_FIGURES:
+            try:
+                for img in getattr(pg, "images", []):
+                    if fig_idx >= MAX_FIGURES:
+                        break
+                    data = img.data
+                    if not data or len(data) < 2500:
+                        continue
+                    ext = _detect_img_ext(data, getattr(img, "name", ""))
+                    if not ext:
+                        continue
+                    w, h = _image_dims(data)
+                    if w and h and (w < 110 or h < 75):
+                        continue
+                    fname = f"fig_p{pno + 1}_{fig_idx}.png" if ext == ".png" else f"fig_p{pno + 1}_{fig_idx}{ext}"
+                    atomic_write_bytes(assets_dir / fname, data)
+                    fig_map[fig_idx] = {"img": fname, "caption": f"Figure from page {pno + 1}", "width": w, "height": h}
+                    markers.append(f"[[SABHA_FIG:{fig_idx}]]")
+                    fig_idx += 1
+            except Exception:
+                pass
+        if markers:
+            txt = (txt + "\n\n" + "\n\n".join(markers)).strip()
+        if txt:
+            page_texts.append(txt)
+
+    body = "\n\n".join(page_texts)
+    out = _finalize_from_body(body, title=title, authors=authors, url=url, fig_map=fig_map)
+    out.update(has_pdf=True, page_count=page_count, page_sizes=page_sizes)
+    return out
+
+
+def extract_pdf(pdf_path: Path, assets_dir: Path | None = None, *, title_hint: str = "",
+                authors_hint: list[str] | None = None, url: str = "") -> dict:
+    """Extract layout-aware text, figures, page numbers & bboxes from any PDF."""
+    try:
+        _pymupdf()
+        return _extract_pdf_fitz(pdf_path, assets_dir, title_hint=title_hint, authors_hint=authors_hint, url=url)
+    except ImportError:
+        pass
+    try:
+        import pypdf  # noqa: F401
+        return _extract_pdf_pypdf(pdf_path, assets_dir, title_hint=title_hint, authors_hint=authors_hint, url=url)
+    except ImportError:
+        pass
+    # Last resort: pdftotext CLI
+    text = webtools.tidy(webtools.pdf_to_text(pdf_path.read_bytes()))
+    out = _finalize_from_body(text, title=title_hint or pdf_path.stem, authors=authors_hint or [], url=url)
+    out.update(has_pdf=True, page_count=0, page_sizes=[])
+    return out
+
+
+def render_pdf_page(pdf_path: Path, page_num: int, out_path: Path, scale: float = 2.0) -> Path:
+    """Render 1-indexed PDF page to PNG (cached at out_path). Raises WebError if unavailable."""
+    if out_path.is_file() and out_path.stat().st_size > 100:
+        return out_path
+    try:
+        fitz = _pymupdf()
+    except ImportError:
+        raise webtools.WebError("PyMuPDF is not installed on this box for page rendering") from None
+    doc = fitz.open(str(pdf_path))
+    try:
+        if page_num < 1 or page_num > len(doc):
+            raise webtools.WebError(f"page {page_num} out of range (1..{len(doc)})")
+        pg = doc[page_num - 1]
+        # Keep max dimension <= 2200px so pages stay ultra-sharp yet fast over mobile tunnels
+        max_dim = max(float(pg.rect.width), float(pg.rect.height), 1.0)
+        eff = min(scale, 2200.0 / max_dim)
+        pix = pg.get_pixmap(matrix=fitz.Matrix(eff, eff), alpha=False)
+        atomic_write_bytes(out_path, pix.tobytes("png"))
+        return out_path
+    finally:
+        doc.close()
+
+
+def pdf_meta_only(pdf_path: Path) -> tuple[int, list[list[float]]]:
+    """Quick (page_count, page_sizes) probe for an auxiliary source.pdf (e.g. arXiv HTML + PDF pair)."""
+    try:
+        fitz = _pymupdf()
+        doc = fitz.open(str(pdf_path))
+        try:
+            sizes = [[round(float(pg.rect.width), 1), round(float(pg.rect.height), 1)] for pg in doc]
+            return len(doc), sizes
+        finally:
+            doc.close()
+    except Exception:
+        try:
+            from pypdf import PdfReader  # type: ignore
+            r = PdfReader(str(pdf_path))
+            sizes = [[round(float(pg.mediabox.width), 1), round(float(pg.mediabox.height), 1)] for pg in r.pages]
+            return len(r.pages), sizes
+        except Exception:
+            return 0, []
+
+
+# ---------------------------------------------------------------- DOCX / PPTX / LaTeX / Markdown
+
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def extract_docx(path: Path, assets_dir: Path | None = None, title_hint: str = "") -> dict:
+    """Extract headings, paragraphs, tables, AND embedded figures from a .docx file."""
+    fig_map: dict[int, dict] = {}
+    fig_idx = 0
+    parts: list[str] = []
+    doc_title = ""
+
+    with zipfile.ZipFile(path) as z:
+        # Map relationship IDs -> media paths
+        rels: dict[str, str] = {}
+        if "word/_rels/document.xml.rels" in z.namelist():
+            rroot = ET.fromstring(z.read("word/_rels/document.xml.rels"))
+            for rel in rroot:
+                rid = rel.attrib.get("Id")
+                tgt = rel.attrib.get("Target") or ""
+                if rid and tgt:
+                    rels[rid] = "word/" + tgt.lstrip("/") if not tgt.startswith("word/") else tgt
+
+        root = ET.fromstring(z.read("word/document.xml"))
+        body = root.find(f"{_W}body")
+        for el in (body if body is not None else []):
+            if el.tag == f"{_W}p":
+                # Check heading style
+                pstyle = ""
+                ppr = el.find(f"{_W}pPr")
+                if ppr is not None:
+                    ps = ppr.find(f"{_W}pStyle")
+                    if ps is not None:
+                        pstyle = ps.attrib.get(f"{_W}val", "")
+                text = "".join(x.text or "" for x in el.iter(f"{_W}t")).strip()
+                if text:
+                    if pstyle.lower() == "title" and not doc_title:
+                        doc_title = text
+                    elif re.match(r"heading\s*1\b", pstyle, re.I):
+                        parts.append(f"## {text}")
+                    elif re.match(r"heading\s*[2-6]\b", pstyle, re.I):
+                        parts.append(f"### {text}")
+                    else:
+                        parts.append(text)
+                # Extract embedded images in this paragraph
+                if assets_dir is not None and fig_idx < MAX_FIGURES:
+                    for blip in el.iter(f"{_A}blip"):
+                        rid = blip.attrib.get(f"{_R}embed")
+                        mpath = rels.get(rid or "")
+                        if not mpath or mpath not in z.namelist():
+                            continue
+                        raw = z.read(mpath)
+                        ext = _detect_img_ext(raw, mpath)
+                        if not ext or len(raw) < 1000:
+                            continue
+                        w, h = _image_dims(raw) if ext != ".svg" else (0, 0)
+                        if w and h and (w < 85 or h < 55):
+                            continue
+                        assets_dir.mkdir(parents=True, exist_ok=True)
+                        fname = f"fig_doc_{fig_idx:02d}{ext}"
+                        atomic_write_bytes(assets_dir / fname, _sanitize_svg(raw) if ext == ".svg" else raw)
+                        fig_map[fig_idx] = {"img": fname, "caption": "", "width": w, "height": h}
+                        parts.append(f"[[SABHA_FIG:{fig_idx}]]")
+                        fig_idx += 1
+            elif el.tag == f"{_W}tbl":
+                rows = []
+                for tr in el.iter(f"{_W}tr"):
+                    rows.append([" ".join("".join(x.text or "" for x in tc.iter(f"{_W}t")).split()) for tc in tr.iter(f"{_W}tc")])
+                if rows:
+                    parts.append("\n".join("| " + " | ".join(r) + " |" for r in rows))
+
+    return _finalize_from_body("\n\n".join(parts), title=doc_title or title_hint or path.stem, fig_map=fig_map)
+
+
+def extract_pptx(path: Path, assets_dir: Path | None = None, title_hint: str = "") -> dict:
+    """Extract slide titles, bullets, AND embedded images from a .pptx deck."""
+    fig_map: dict[int, dict] = {}
+    fig_idx = 0
+    parts: list[str] = []
+    deck_title = ""
+
+    with zipfile.ZipFile(path) as z:
+        slides = sorted(
+            (n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+            key=lambda n: int(re.findall(r"\d+", n)[-1]),
+        )
+        for sidx, sname in enumerate(slides, 1):
+            root = ET.fromstring(z.read(sname))
+            texts = [t.strip() for t in (x.text or "" for x in root.iter(f"{_A}t")) if t.strip()]
+            stitle = texts[0][:90] if texts else f"Slide {sidx}"
+            if sidx == 1 and texts and not deck_title:
+                deck_title = stitle
+            parts.append(f"## Slide {sidx}: {stitle}")
+            if len(texts) > 1:
+                parts.append("\n\n".join(texts[1:]))
+            rels_name = f"ppt/slides/_rels/{Path(sname).name}.rels"
+            if assets_dir is not None and fig_idx < MAX_FIGURES and rels_name in z.namelist():
+                rels = {}
+                for rel in ET.fromstring(z.read(rels_name)):
+                    rid = rel.attrib.get("Id")
+                    tgt = rel.attrib.get("Target") or ""
+                    if rid and "../media/" in tgt:
+                        rels[rid] = "ppt/media/" + tgt.split("../media/", 1)[1]
+                for blip in root.iter(f"{_A}blip"):
+                    rid = blip.attrib.get(f"{_R}embed")
+                    mpath = rels.get(rid or "")
+                    if not mpath or mpath not in z.namelist():
+                        continue
+                    raw = z.read(mpath)
+                    ext = _detect_img_ext(raw, mpath)
+                    if not ext or len(raw) < 1000:
+                        continue
+                    w, h = _image_dims(raw) if ext != ".svg" else (0, 0)
+                    if w and h and (w < 85 or h < 55):
+                        continue
+                    assets_dir.mkdir(parents=True, exist_ok=True)
+                    fname = f"fig_s{sidx}_{fig_idx:02d}{ext}"
+                    atomic_write_bytes(assets_dir / fname, _sanitize_svg(raw) if ext == ".svg" else raw)
+                    fig_map[fig_idx] = {"img": fname, "caption": f"Slide {sidx}: {stitle}", "width": w, "height": h}
+                    parts.append(f"[[SABHA_FIG:{fig_idx}]]")
+                    fig_idx += 1
+
+    return _finalize_from_body("\n\n".join(parts), title=deck_title or title_hint or path.stem, fig_map=fig_map)
+
+
+def extract_latex(text: str, title_hint: str = "") -> dict:
+    """Convert raw LaTeX paper source into clean structured sections with math preserved."""
+    s = re.sub(r"(?m)(?<!\\)%.*$", "", text)
+    m_title = re.search(r"\\title\{([^}]+)\}", s)
+    title = re.sub(r"\s+", " ", m_title.group(1)).strip() if m_title else title_hint
+    m_abs = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", s, re.S)
+    abstract = re.sub(r"\s+", " ", m_abs.group(1)).strip() if m_abs else ""
+    if "\\begin{document}" in s:
+        s = s.split("\\begin{document}", 1)[1]
+    if "\\end{document}" in s:
+        s = s.split("\\end{document}", 1)[0]
+    s = re.sub(r"\\begin\{abstract\}.*?\\end\{abstract\}", "", s, flags=re.S)
+    s = re.sub(r"\\section\*?\{([^}]+)\}", r"\n\n## \1\n\n", s)
+    s = re.sub(r"\\subsection\*?\{([^}]+)\}", r"\n\n### \1\n\n", s)
+    s = re.sub(r"\\subsubsection\*?\{([^}]+)\}", r"\n\n#### \1\n\n", s)
+    s = re.sub(r"\\(?:maketitle|tableofcontents|newpage|clearpage|noindent)\b", "", s)
+    s = re.sub(r"\\(?:label|ref|cite[a-z]*)\{[^}]*\}", "", s)
+    s = re.sub(r"\\(?:textbf|textit|emph|texttt)\{([^}]*)\}", r"\1", s)
+    return _finalize_from_body(webtools.tidy(s), title=title, abstract=abstract)
+
+
+def extract_markdown_or_text(text: str, assets_dir: Path | None = None, title_hint: str = "", url: str = "") -> dict:
+    """Extract Markdown/plain text, also fetching remote ![caption](https://...) images if present."""
+    figs: list[dict] = []
+
+    def _repl_img(m):
+        idx = len(figs)
+        figs.append({"src": m.group(2).strip(), "alt": m.group(1).strip(), "caption": m.group(1).strip()})
+        return f"\n\n[[SABHA_FIG:{idx}]]\n\n"
+
+    body = re.sub(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)", _repl_img, text)
+    fig_map = _download_html_figures(figs, assets_dir) if figs else {}
+    return _finalize_from_body(webtools.tidy(body), title=title_hint, url=url, fig_map=fig_map)
+
+
+# ---------------------------------------------------------------- unified holistic entry point
+
+
+def ingest_study_document(
+    study_dir: Path,
+    *,
+    source: str = "",
+    text: str = "",
+    file_path: Path | None = None,
+    filename: str = "",
+    api: bool = True,
+) -> dict:
+    """Ingest ANY study input into structured paper JSON + extracted assets + optional source.pdf.
+
+    Returns: {title, authors, url, abstract, sections, paras, has_pdf, page_count, page_sizes, source_kind, filename}
+    """
+    study_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir = study_dir / "assets"
+    pdf_dest = study_dir / "source.pdf"
+
+    # 1) Local / uploaded / Drive file
+    if file_path is not None:
+        fname = filename or file_path.name
+        ext = Path(fname).suffix.lower()
+        title_hint = Path(fname).stem.replace("_", " ").replace("-", " ").strip()
+        if ext == ".pdf" or (file_path.is_file() and file_path.read_bytes()[:5] == b"%PDF-"):
+            if file_path.resolve() != pdf_dest.resolve():
+                shutil.copy2(file_path, pdf_dest)
+            out = extract_pdf(pdf_dest, assets_dir, title_hint=title_hint)
+            out.update(source_kind="pdf", filename=fname)
+            return out
+        if ext == ".docx":
+            out = extract_docx(file_path, assets_dir, title_hint=title_hint)
+            out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="docx", filename=fname)
+            return out
+        if ext == ".pptx":
+            out = extract_pptx(file_path, assets_dir, title_hint=title_hint)
+            out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="pptx", filename=fname)
+            return out
+        raw_text = file_path.read_text("utf-8", errors="replace")
+        if ext in (".html", ".htm"):
+            out = extract_html(raw_text, assets_dir=assets_dir, title_hint=title_hint)
+            out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="html", filename=fname)
+            return out
+        if ext == ".tex":
+            out = extract_latex(raw_text, title_hint=title_hint)
+            out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="tex", filename=fname)
+            return out
+        out = extract_markdown_or_text(raw_text, assets_dir=assets_dir, title_hint=title_hint)
+        out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="text", filename=fname)
+        return out
+
+    # 2) Pasted text / Markdown / LaTeX
+    if text.strip():
+        if "\\begin{document}" in text or "\\section{" in text:
+            out = extract_latex(text, title_hint=source.strip())
+        else:
+            out = extract_markdown_or_text(
+                text, assets_dir=assets_dir,
+                url=source if re.match(r"^https?://", source) else "",
+            )
+        out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="text", filename="")
+        return out
+
+    # 3) URL or arXiv ID
+    src = (source or "").strip()
+    if not src:
+        raise webtools.WebError("give an arXiv id, a paper/article link, a PDF/doc file, or pasted text")
+
+    m = webtools.ARXIV_ID.search(src)
+    is_arxiv = bool(m) and ("arxiv" in src.lower() or webtools.ARXIV_ID.fullmatch(src) is not None)
+    if is_arxiv:
+        aid = m.group(1) + (m.group(2) or "")
+        abs_url = f"https://arxiv.org/abs/{aid}"
+        meta = {"title": "", "authors": [], "abstract": ""}
+        if api:
+            try:
+                hits = webtools._arxiv({"id_list": aid})
+                if hits and hits[0].get("title"):
+                    meta.update(title=hits[0]["title"], authors=hits[0]["authors"], abstract=hits[0]["abstract"])
+            except webtools.WebError:
+                pass
+
+        # Download original PDF alongside so Original Paper View ALWAYS works for arXiv too
+        pdf_ok = False
+        try:
+            pdf_raw, _, _ = webtools.fetch(f"https://arxiv.org/pdf/{aid}", timeout=40, max_bytes=MAX_UPLOAD_BYTES)
+            if pdf_raw[:5] == b"%PDF-":
+                atomic_write_bytes(pdf_dest, pdf_raw)
+                pdf_ok = True
+        except webtools.WebError:
+            pass
+
+        # Try arXiv HTML first (cleanest KaTeX math + HTML figures)
+        try:
+            html_url = f"https://arxiv.org/html/{aid}"
+            raw_h, _, final_h = webtools.fetch(html_url, timeout=30, max_bytes=16_000_000)
+            html_str = raw_h.decode("utf-8", "replace")
+            if len(html_str) > 3000 and "ltx_document" in html_str:
+                base_h = final_h if final_h.endswith("/") else final_h + "/"
+                out = extract_html(
+                    html_str, base_url=base_h, assets_dir=assets_dir,
+                    title_hint=meta["title"], authors=meta["authors"], abstract=meta["abstract"],
+                )
+                out["url"] = abs_url
+                if meta["title"]:
+                    out["title"] = meta["title"]
+                if meta["authors"]:
+                    out["authors"] = meta["authors"][:16]
+                if meta["abstract"]:
+                    out["abstract"] = meta["abstract"][:3000]
+                pcount, psizes = pdf_meta_only(pdf_dest) if pdf_ok else (0, [])
+                out.update(has_pdf=pdf_ok, page_count=pcount, page_sizes=psizes, source_kind="arxiv", filename=f"{aid}.pdf" if pdf_ok else "")
+                return out
+        except webtools.WebError:
+            pass
+
+        # Fallback: extract directly from the downloaded arXiv PDF (layout-aware + figures + pages!)
+        if pdf_ok:
+            out = extract_pdf(pdf_dest, assets_dir, title_hint=meta["title"] or aid, authors_hint=meta["authors"], url=abs_url)
+            if meta["title"]:
+                out["title"] = meta["title"]
+            if meta["authors"]:
+                out["authors"] = meta["authors"][:16]
+            if meta["abstract"]:
+                out["abstract"] = meta["abstract"][:3000]
+            out.update(source_kind="arxiv", filename=f"{aid}.pdf")
+            return out
+        raise webtools.WebError(f"could not fetch arXiv paper {aid}")
+
+    # Direct PDF URL or arbitrary web article / research blog URL
+    url = src if re.match(r"^https?://", src, re.I) else "https://" + src
+    raw, ctype, final = webtools.fetch(url, timeout=40, max_bytes=MAX_UPLOAD_BYTES)
+    if raw[:5] == b"%PDF-" or "pdf" in ctype.lower():
+        atomic_write_bytes(pdf_dest, raw)
+        fname = os.path.basename(urllib.parse.urlparse(final).path) or "document.pdf"
+        out = extract_pdf(pdf_dest, assets_dir, title_hint=Path(fname).stem, url=final)
+        out.update(source_kind="pdf_url", filename=fname)
+        return out
+    if "html" in ctype.lower() or raw.lstrip()[:1] == b"<":
+        out = extract_html(raw.decode("utf-8", "replace"), base_url=final, assets_dir=assets_dir)
+        out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="web", filename="")
+        return out
+    out = extract_markdown_or_text(raw.decode("utf-8", "replace"), assets_dir=assets_dir, url=final)
+    out.update(has_pdf=False, page_count=0, page_sizes=[], source_kind="web", filename="")
+    return out

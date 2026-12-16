@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json as _json
+import time as _time
 import zipfile
 from pathlib import Path
 
 from aiohttp import web
 
 from . import desk_guide
-from .util import ApiError, inside
+from .util import ApiError, inside, new_id
 
 
 def attachment(name: str) -> str:
@@ -208,11 +210,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_get("/api/desk/rewards", desk_rewards)
 
     # ---------- exams: every model answers the same checkable questions about the drive's tables (sabha/deskgym.py)
-    import json as _json
-    import time as _time
-
     from . import deskgym
-    from .util import new_id
 
     def exams_dir(request) -> Path:
         d = Path(hub_of(request).cfg.data_dir) / "desk" / "exams"

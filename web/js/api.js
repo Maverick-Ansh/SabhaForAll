@@ -65,6 +65,29 @@ export const put = (p, b) => api('PUT', p, b);
 export const del = (p) => api('DELETE', p);
 export const enc = encodeURIComponent;
 
+export function authedUrl(path) {
+  if (!token) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}token=${enc(token)}`;
+}
+
+export async function upload(path, formData) {
+  const headers = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let res;
+  try {
+    res = await fetch(path, { method: 'POST', headers, body: formData });
+  } catch (e) {
+    throw new ApiError(0, 'The hub is unreachable');
+  }
+  let data = null;
+  const text = await res.text();
+  if (text) { try { data = JSON.parse(text); } catch { data = { error: text.slice(0, 200) }; } }
+  if (res.status === 401) { onUnauthorized(); throw new ApiError(401, 'unauthorized'); }
+  if (!res.ok) throw new ApiError(res.status, (data && data.error) || `${res.status} ${res.statusText}`);
+  return data;
+}
+
 // WebSocket with reconnect + backoff. handlers: { onHello, onEvent, onPong, onStatus, getSince }
 export function connect(handlers) {
   let ws = null, tries = 0, timer = 0, pingTimer = 0, closed = false, opened = false, lastPing = 0;

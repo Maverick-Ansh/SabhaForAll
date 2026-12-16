@@ -119,6 +119,7 @@ export function apply(ev, live) {
   if (t === 'council.delta') return emit('cdelta', ev);
   if (t.startsWith('nirmana.')) return emit('nirmana', ev);
   if (t.startsWith('codex.')) { emit('codex', ev); synthCodexEvents(ev); return; }
+  if (t.startsWith('study.')) return emit('study', ev);
   if (t === 'box.updated') return emit('box', ev);
 
   if (t.startsWith('run.') || t.startsWith('plan.') || t.startsWith('human.')) {

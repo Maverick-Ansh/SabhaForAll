@@ -592,12 +592,11 @@ class Job:
                 pass
 
     def save(self) -> None:
+        from .util import atomic_write_json
         self.state["updated"] = _now()
         self.state["orchestrator"] = {"calls": self.brain.calls, "seconds": round(self.brain.seconds, 1), "tokens": self.brain.tokens}
         self.state["hf_calls"] = self.hf.calls
-        tmp = self.dir / "job.json.tmp"
-        tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1, default=str), "utf-8")
-        os.replace(tmp, self.dir / "job.json")
+        atomic_write_json(self.dir / "job.json", self.state, indent=1, default=str)
 
     def _w(self, name: str, obj) -> None:
         (self.dir / name).write_text(obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, indent=1, default=str), "utf-8")

@@ -739,12 +739,21 @@ def add_routes(router, hub_of, body_of) -> None:
 
     async def get_calls(request):
         q = request.query
+        try:
+            before = int(q.get("before") or 0)
+            limit = max(1, min(int(q.get("limit") or 150), 1000))
+        except ValueError:
+            raise ApiError(400, "before and limit must be integers") from None
         return web.json_response(await asyncio.to_thread(
-            res(request).calls, mid(request), int(q.get("before") or 0), int(q.get("limit") or 150), q.get("track", ""),
+            res(request).calls, mid(request), before, limit, q.get("track", ""),
             q.get("step", ""), q.get("endpoint", ""), q.get("q", ""), q.get("errors") == "1"))
 
     async def get_call(request):
-        return web.json_response(await asyncio.to_thread(res(request).call_full, int(request.match_info["n"]), mid(request)))
+        try:
+            n = int(request.match_info["n"])
+        except ValueError:
+            raise ApiError(400, "call number must be an integer") from None
+        return web.json_response(await asyncio.to_thread(res(request).call_full, n, mid(request)))
     router.add_get("/api/research/calls", get_calls)
     router.add_get("/api/research/calls/{n}", get_call)
     router.add_post("/api/research/refine", post_refine)

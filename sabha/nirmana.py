@@ -1420,7 +1420,10 @@ def add_routes(router, hub_of, body_of) -> None:
         role = request.match_info["role"]
         if not re.fullmatch(r"[a-z0-9_-]{1,24}", role):
             raise ApiError(400, "bad role")
-        n = min(max(int(request.query.get("n") or 8000), 500), 200000)
+        try:
+            n = min(max(int(request.query.get("n") or 8000), 500), 200000)
+        except ValueError:
+            raise ApiError(400, "n must be an integer") from None
         p = Path(nm(request).hub.cfg.data_dir) / "logs" / f"{role}.vllm.log"
         try:
             with open(p, "rb") as f:
