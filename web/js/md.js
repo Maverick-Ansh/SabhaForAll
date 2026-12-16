@@ -73,7 +73,15 @@ export function inline(text, depth = 0) {
     else if (m[2] !== undefined) out.push(mathNode(m[2], true));
     else if (m[3] !== undefined) out.push(mathNode(m[3], false));
     else if (m[4] !== undefined) out.push(mathNode(m[4], false));
-    else if (m[5] !== undefined) out.push(h('code', null, m[6]));
+    else if (m[5] !== undefined) {
+      // If an LLM wrapped LaTeX inside backticks like `$\Sigma_z$` or `$$...$$`, render it as crisp KaTeX math!
+      const rawCode = m[6].trim();
+      const bm = rawCode.match(/^\$\$([\s\S]+)\$\$$/) || rawCode.match(/^\\\[([\s\S]+)\\\]$/);
+      const im = !bm && (rawCode.match(/^\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$$/) || rawCode.match(/^\\\(([\s\S]+)\\\)$/));
+      if (bm) out.push(mathNode(bm[1], true));
+      else if (im) out.push(mathNode(im[1], false));
+      else out.push(h('code', null, m[6]));
+    }
     else if (m[7] !== undefined) out.push(h('strong', null, inline(m[7], depth + 1)));
     else if (m[8] !== undefined) out.push(h('strong', null, inline(m[8], depth + 1)));
     else if (m[9] !== undefined) out.push(h('em', null, inline(m[9], depth + 1)));

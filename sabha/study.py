@@ -80,15 +80,15 @@ matters, ordered as a story with the headline result first. Answer with ONE JSON
 LANTERN_TASK = """Explain the paragraph above to a smart learner who is new to this field. Use this markdown shape:
 **In plain words** 2 to 4 sentences.
 **Why it is here** one sentence on what this paragraph does for the paper.
-**Math & symbols** if there are any formulas, variables, or equations, break down EACH key symbol/term in bullets using clean LaTeX `$symbol$`: meaning (and what the whole expression computes). Leave this part out only if there is no math.
-**Terms** up to 3 bullets `term: meaning`, only for jargon a newcomer would not know. Leave out if none.
-Under 220 words. Always wrap math symbols in `$...$` so KaTeX renders them cleanly. Do not repeat the paragraph."""
+**Math & symbols** if there are any formulas, variables, or equations, break down EACH key symbol/term in bullets like - $x_t$: meaning (write $...$ directly, NEVER inside backticks). Leave this part out only if there is no math.
+**Terms** up to 3 bullets **term**: meaning, only for jargon a newcomer would not know. Leave out if none.
+Under 220 words. Always wrap math symbols in $...$ without backticks so KaTeX renders them cleanly. Do not repeat the paragraph."""
 
 LANTERN_EQUATION_TASK = """Walk a smart learner carefully through this equation from the paper. Use this exact markdown shape:
 **In plain words** 2 to 3 crisp sentences on what this equation expresses intuitively.
-**Symbol by symbol** bullet list explaining every key variable, subscript, superscript, and operator using clean LaTeX `$symbol$`: what it stands for in this paper.
+**Symbol by symbol** bullet list explaining every key variable, subscript, superscript, and operator like - $\\Sigma_z$: what it stands for in this paper (write $...$ directly, NEVER inside backticks).
 **Intuition** 1 to 2 sentences on what each term pushes the model to do (or what breaks if a term is removed).
-Under 240 words. Always wrap math in `$...$` or `$$...$$` so KaTeX renders cleanly."""
+Under 240 words. Always wrap math in $...$ or $$...$$ without backticks so KaTeX renders cleanly."""
 
 HORIZON_QUERIES = """Give 3 arXiv search queries for newer work related to this paper: follow-ups, rivals, and the
 same problem solved another way. Each query is 2 to 4 keywords, not a sentence. Answer with ONE JSON object only:
