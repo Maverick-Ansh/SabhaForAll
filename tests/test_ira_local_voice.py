@@ -133,9 +133,49 @@ async def gate_order() -> None:
     print("PASS  voice gate serves the waited-on clause first and skips abandoned ones")
 
 
+def box_wiring() -> None:
+    """The box supervisor points the hub at the GPU voice only when it is installed and wanted."""
+    from sabha import box
+
+    with tempfile.TemporaryDirectory(prefix="sabha_vllm_") as td:
+        venv = Path(td)
+        (venv / "bin").mkdir()
+        (venv / "bin" / "python").write_text("")
+        saved = {k: os.environ.get(k) for k in ("SABHA_VLLM_DIR", "SABHA_GPU_VOICE", "SABHA_TTS_URL", "SABHA_BOX_MODE")}
+        try:
+            os.environ["SABHA_VLLM_DIR"] = str(venv)
+            for k in ("SABHA_GPU_VOICE", "SABHA_TTS_URL", "SABHA_BOX_MODE"):
+                os.environ.pop(k, None)
+            with patch.object(box, "DATA", str(venv / "nodata")):
+                assert box.gpu_voice_python() == "", "no kokoro in the venv: no GPU voice"
+                (venv / "lib" / "python3.12" / "site-packages" / "kokoro").mkdir(parents=True)
+                assert box.gpu_voice_python() == str(venv / "bin" / "python")
+                os.environ["SABHA_GPU_VOICE"] = "0"
+                assert box.gpu_voice_python() == "", "SABHA_GPU_VOICE=0 opts out"
+                os.environ.pop("SABHA_GPU_VOICE")
+                with patch.object(box, "box_mode", lambda: "worker"):
+                    assert box.gpu_voice_python() == "", "worker boxes serve models, not voices"
+                starts: list[float] = []
+                with patch.object(box, "find", lambda m: 0), patch.object(box, "spawn", lambda args, log, **k: starts and 0):
+                    for _ in range(5):
+                        box.ensure_gpu_voice(starts)
+                    assert len(starts) == 1, "one start, then at least 2 min before a retry"
+                    starts[:] = [0.0, 0.0, 0.0]
+                    box.ensure_gpu_voice(starts)
+                    assert len(starts) == 3, "at most 3 starts"
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    print("PASS  box supervisor starts the GPU voice only when installed, wanted, and not a worker")
+
+
 def test_local_voice() -> None:
     asyncio.run(scenario())
     asyncio.run(gate_order())
+    box_wiring()
 
 
 if __name__ == "__main__":

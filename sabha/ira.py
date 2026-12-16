@@ -3143,8 +3143,13 @@ class IraManager:
                     raise RuntimeError(f"HTTP {r.status}: {short(str(body.get('error') or ''), 80)}")
         except Exception as e:  # sidecar down, timed out, or bad reply
             self._tts_local_down_until = time.monotonic() + 30.0
-            log.warning("local voice unavailable (%s); using edge-tts for 30s", short(f"{type(e).__name__}: {e}", 160))
+            if not getattr(self, "_tts_local_warned", False):  # once per outage, not every 30 s
+                self._tts_local_warned = True
+                log.warning("local voice unavailable (%s); using edge-tts until it answers", short(f"{type(e).__name__}: {e}", 160))
             return None
+        if getattr(self, "_tts_local_warned", False):
+            self._tts_local_warned = False
+            log.info("local voice is answering again")
         words = [{"t": int(w.get("t") or 0), "d": max(40, int(w.get("d") or 0)), "text": str(w.get("text") or "")}
                  for w in body.get("words") or [] if isinstance(w, dict)]
         audio = {"ok": True, "voice": voice, "mime": str(body.get("mime") or "audio/wav"), "rate": rate,
