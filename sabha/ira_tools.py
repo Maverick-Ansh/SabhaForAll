@@ -599,6 +599,19 @@ async def run_ira_agent_loop(
             calls.extend(inline_calls)
 
         if not calls:
+            # Guard against 9B models emitting only a bare acting cue like "[searching]" instead of invoking a tool
+            bare = re.sub(r"\[[a-zA-Z0-9 _-]{1,24}\]", "", clean).strip()
+            if hop < max_hops - 2 and len(bare) < 8 and not traces:
+                messages.append({"role": "assistant", "content": clean or "[thinking]"})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Do not reply with only a bracketed tag like [searching]. "
+                        "If live info, products, prices, or actions are needed, invoke the matching tool (e.g. web_scout) right now; "
+                        "otherwise give a complete, helpful answer."
+                    ),
+                })
+                continue
             final_text = clean
             break
 
