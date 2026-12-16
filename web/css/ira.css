@@ -565,6 +565,11 @@ html.is-ira-full { overflow:hidden }
 .ira-pad-pen { display:inline-block; width:22px; height:22px; margin:-14px 0 0 -2px; vertical-align:middle; color:rgb(var(--av-a)); transform-origin:10% 90%; animation:ira-pen .19s ease-in-out infinite alternate; filter:drop-shadow(1px 2px 1px rgba(0,0,0,.25)) }
 .ira-pad-pen svg { width:100%; height:100% }
 @keyframes ira-pen { from { transform:translate(-1px,1px) rotate(-6deg) } to { transform:translate(1px,-1px) rotate(4deg) } }
+/* her own hand with the pen (body art rig): a zero-size anchor at the end of the ink, the sprite hung off it by the pen tip */
+.ira-pad-pen.ira-pad-hand { position:relative; width:0; height:0; margin:0; vertical-align:baseline; animation:none; filter:none; overflow:visible }
+.ira-pad-hand img { position:absolute; max-width:none; height:auto; pointer-events:none; animation:ira-hand .21s ease-in-out infinite alternate; filter:drop-shadow(2px 4px 3px rgba(0,0,0,.28)) }
+@keyframes ira-hand { from { transform:translate(-1px,1px) rotate(-2.5deg) } to { transform:translate(1.5px,-.5px) rotate(1.5deg) } }
+@media (prefers-reduced-motion: reduce) { .ira-pad-hand img { animation:none } }
 .ira-pad-line::after { content:""; position:absolute; right:0; top:4px; width:12px; height:7px; border-left:2px solid #16a34a; border-bottom:2px solid #16a34a; transform:rotate(-45deg) scale(0); transform-origin:30% 70%; transition:transform .24s cubic-bezier(.3,1.6,.5,1) }
 .ira-pad-line.is-done::after { transform:rotate(-45deg) scale(1) }
 .ira-full .ira-pad { right:2%; bottom:18%; width:min(34%,280px) }

@@ -8,7 +8,7 @@
 // companion stays in character through a whole reply.
 
 import { createDirector } from './ira_director.js';
-import { createNotePad } from './ira_body.js';
+import { createGestures, createNotePad } from './ira_body.js';
 
 export const AVATAR_LIST = [
   {
@@ -360,11 +360,20 @@ uniform vec4 brow;               // lift left, lift right, inner (+ lifts, - kni
 uniform vec4 eyeFx;              // widen, squint, gaze x, gaze y
 uniform vec4 fx;                 // blush
 uniform vec3 rim;
+uniform sampler2DArray poses;    // body poses painted below the chin: 0 explain, 1 write (body/v1)
+uniform vec2 poseW;              // how much of each pose shows
 out vec4 color;
 
 float bell(vec2 q) { return exp(-dot(q, q)); }
 float seamAt(float dx) { return seam.y + seam.z * dx + seam.w * dx * dx; }
 vec4 layer(vec2 uv, float i) { return texture(frames, vec3(uv, i)); }
+// The soft silhouette the rim light follows: her resting body, or the pose she is in.
+float silhouette(vec2 uv, float bodyK) {
+  float a = textureLod(frames, vec3(uv, 0.), 1.6).a;
+  if (poseW.x > 0.001) a = mix(a, textureLod(poses, vec3(uv, 0.), 1.6).a, poseW.x * bodyK);
+  if (poseW.y > 0.001) a = mix(a, textureLod(poses, vec3(uv, 1.), 1.6).a, poseW.y * bodyK);
+  return a;
+}
 
 vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
   float s = motion.w;
@@ -511,12 +520,22 @@ void main() {
     }
   }
 
+  // Body pose: below the chin the posed body replaces the resting one. The pose frames are the idle
+  // frame repainted from just under the chin down (identical above it), and they are sampled through
+  // the same warp, so the neck moves with the head and there is no seam.
+  float bodyK = 0.;
+  if (poseW.x + poseW.y > 0.001) {
+    bodyK = smoothstep(geo.y + 4. * s, geo.y + 16. * s, d.y);
+    if (poseW.x > 0.001) c = mix(c, texture(poses, vec3(uv, 0.)), poseW.x * bodyK);
+    if (poseW.y > 0.001) c = mix(c, texture(poses, vec3(uv, 1.)), poseW.y * bodyK);
+  }
+
   // Rim light from a softened silhouette (a coarse mip level), so wisps of hair glow as one smooth
   // edge instead of sparkling pixel by pixel; it also lifts dark hair off a dark stage.
   float off = pose.x > 0. ? -0.006 : 0.006;
-  float a0 = textureLod(frames, vec3(uv, 0.), 1.6).a;
-  float rimA = max(0., a0 - textureLod(frames, vec3(uv + vec2(off, 0.), 0.), 1.6).a) * c.a;
-  float rimB = max(0., a0 - textureLod(frames, vec3(uv + vec2(-off * 0.8, -0.006), 0.), 1.6).a) * c.a;
+  float a0 = silhouette(uv, bodyK);
+  float rimA = max(0., a0 - silhouette(uv + vec2(off, 0.), bodyK)) * c.a;
+  float rimB = max(0., a0 - silhouette(uv + vec2(-off * 0.8, -0.006), bodyK)) * c.a;
   // A cool light with a hint of the companion's colour, kept soft: a saturated, strong rim drew a
   // magenta line round black hair and a dark jacket that read as a cutout fringe.
   vec3 rc = mix(rim, vec3(0.85, 0.9, 1.), 0.45);
@@ -714,6 +733,16 @@ function gpuRenderer(canvas) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // Body poses: two 512 layers on unit 2, empty (transparent) until a companion with body art loads.
+  gl.uniform1i(gl.getUniformLocation(program, 'poses'), 2);
+  const poseTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, poseTex);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 10, gl.RGBA8, 512, 512, 2);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.activeTexture(gl.TEXTURE0);
   const scratch = document.createElement('canvas');
   scratch.width = scratch.height = 512;
@@ -734,7 +763,7 @@ function gpuRenderer(canvas) {
     return px;
   }
   const U = {};
-  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim'])
+  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim', 'poseW'])
     U[k] = gl.getUniformLocation(program, k);
   let lost = false;
   canvas.addEventListener('webglcontextlost', (e) => {
@@ -775,6 +804,19 @@ function gpuRenderer(canvas) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RG, gl.UNSIGNED_BYTE, rg);
       gl.activeTexture(gl.TEXTURE0);
     },
+    // Body pose frames [explain, write] (an image or null each), premultiplied like the face frames.
+    setPoses(list) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, poseTex);
+      const empty = new Uint8Array(512 * 512 * 4);
+      for (let i = 0; i < 2; i++) {
+        const img = list?.[i];
+        const px = img ? pixels(sctx, img, 512) : empty;
+        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      }
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      gl.activeTexture(gl.TEXTURE0);
+    },
     draw(f, r) {
       if (lost) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -794,6 +836,7 @@ function gpuRenderer(canvas) {
       gl.uniform4fv(U.eyeFx, f.eyeFx);
       gl.uniform4f(U.fx, f.blush, 0, 0, 0);
       gl.uniform3fv(U.rim, r.rim);
+      gl.uniform2fv(U.poseW, f.poseW);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   };
@@ -826,6 +869,7 @@ function flatRenderer(canvas) {
     upload(next) {
       images = next;
     },
+    setPoses() {}, // the 2D fallback keeps her resting body
     draw(f, r, id) {
       const k = canvas.width / 512;
       ctx.setTransform(k, 0, 0, k, 0, 0);
@@ -1032,7 +1076,46 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     shownHd = false,
     rig = faceRig(id),
     images = {},
-    loading = 0;
+    loading = 0,
+    body = null; // body art for the shown companion: { poses: [explain, write], has, hand }
+  // Body art is optional (web/assets/ira/<id>/body/v1): without it she keeps her painted resting body.
+  const bodyCache = new Map();
+  // Her hand with the pen, checked before use: it must load, and its pen tip must be inside the
+  // sprite; anything else and the pad keeps its drawn pen.
+  async function handArt(base, h) {
+    const num = (v) => typeof v === 'number' && Number.isFinite(v);
+    if (!h?.src || !Array.isArray(h.size) || !Array.isArray(h.tip)) return null;
+    const [w, hh] = h.size,
+      [x, y] = h.tip;
+    if (![w, hh, x, y].every(num) || w < 8 || hh < 8 || x < 0 || y < 0 || x >= w || y >= hh) return null;
+    const im = loadImg(base + h.src);
+    if (!(await im.done)) return null;
+    const nw = im.img.naturalWidth || im.img.width,
+      nh = im.img.naturalHeight || im.img.height;
+    if (nw && nh && (Math.abs(nw - w) > 1 || Math.abs(nh - hh) > 1)) return null; // rig.json is for another sprite
+    return { url: base + h.src, size: [w, hh], tip: [x, y] };
+  }
+  function bodyArt(av) {
+    if (!bodyCache.has(av)) {
+      const base = `assets/ira/${av}/body/v1/`;
+      const job = fetch(base + 'rig.json')
+        .then((r) => (r.ok ? r.json() : null))
+        .then(async (spec) => {
+          if (!spec || spec.version !== 1) return null;
+          const poses = await Promise.all(
+            ['explain', 'write'].map(async (k) => {
+              if (!spec.poses?.[k]) return null;
+              const im = loadImg(base + spec.poses[k]);
+              return (await im.done) ? im.img : null;
+            }),
+          );
+          return { poses, hand: await handArt(base, spec.hand), has: { explain: Boolean(poses[0]), write: Boolean(poses[1]) } };
+        })
+        .catch(() => null);
+      bodyCache.set(av, job);
+    }
+    return bodyCache.get(av);
+  }
   const noHd = new Set();
   const wantHd = () => renderer.kind === 'gpu' && canvas.width > 640 && !noHd.has(id);
   function load(hd = wantHd()) {
@@ -1051,12 +1134,27 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       }
       const swap = () => {
         if (ticket !== loading) return;
+        const same = shown === want; // the HD set of the same companion: her body and gesture carry on
         images = next;
         rig = faceRig(want);
         renderer.upload(images, rig);
+        if (!same) {
+          if (body) renderer.setPoses(null);
+          body = null;
+          S.body.x = S.body.v = 0;
+          gestures.reset();
+          notes.refreshHand();
+        }
         shown = want;
         shownHd = hd;
         canvas.classList.remove('is-swapping');
+        if (same && body) return;
+        bodyArt(want).then((b) => {
+          if (ticket !== loading || shown !== want || !b) return;
+          renderer.setPoses(b.poses);
+          body = b;
+          notes.refreshHand();
+        });
       };
       if (shown && shown !== want) {
         canvas.classList.add('is-swapping');
@@ -1362,7 +1460,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     smile: spring(), smirk: spring(), browL: spring(), browR: spring(), inner: spring(),
     widen: spring(), squint: spring(), blush: spring(), roll: spring(), lean: spring(),
     gazeX: spring(), gazeY: spring(), nod: spring(), flash: spring(), talk: spring(), level: spring(),
-    write: spring(),
+    write: spring(), body: spring(),
   };
   const weights = Object.fromEntries(Object.keys(MOODS).map((k) => [k, k === 'idle' ? 1 : 0]));
   const director = createDirector(id, { hasGesture: (m) => Boolean(MOODS[m]?.once) });
@@ -1388,15 +1486,17 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   // Writing a note: eyes drop to the pad, come back up to you now and then, a small nod per stroke.
   const writing = { on: false, since: 0, strokes: 0, seen: 0, nodAt: 0 };
+  const gestures = createGestures();
   const notes = createNotePad(root, {
     reduced: () => reduced.matches,
+    hand: () => body?.hand || null,
     onWriting(s) {
       if (s.writing && !writing.on) writing.since = performance.now();
       writing.on = s.writing;
       if (s.writing && s.stroke > 0) writing.strokes++;
     },
   });
-  const frameOut = { pose: [0, 0, 0, 0], emo: [0, 0, 0, 0], lids: [0, 0], shape: [0, 0, 0, 0], mood: [0, 0, 0, 0], brow: [0, 0, 0, 0], eyeFx: [0, 0, 0, 0], own: 1, nod: 0, lean: 0, glow: 0, blush: 0 };
+  const frameOut = { poseW: [0, 0], pose: [0, 0, 0, 0], emo: [0, 0, 0, 0], lids: [0, 0], shape: [0, 0, 0, 0], mood: [0, 0, 0, 0], brow: [0, 0, 0, 0], eyeFx: [0, 0, 0, 0], own: 1, nod: 0, lean: 0, glow: 0, blush: 0 };
 
   function startMood(next, now, gesture) {
     const once = gesture ? MOODS[next].once : null;
@@ -1521,14 +1621,23 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // Speech prosody: stressed syllables nod the head and now and then flash the brows.
     envSlow += (voice.env - envSlow) * (1 - Math.exp(-dt / 0.28));
     const onset = voice.env - envSlow;
+    let beat = false;
     if (clip && onset > 0.26 && now - lastBeat > 360) {
       lastBeat = now;
+      beat = true;
       if (!still) S.nod.v += 18 + 30 * onset;
       if (onset > 0.36 && now - lastFlash > 1700) {
         lastFlash = now;
         S.flash.v += 20;
       }
     }
+
+    // Body: a pose blended in below the chin, the writing arm while she notes something down and an
+    // open hand now and then on a stressed word. Changing pose always passes through her resting body.
+    const g = gestures.update({ now, writing: writing.on, talking: talking && speakingNow, beat, mood, reduced: still, has: body?.has || {}, range: cue.intensity, weight: S.body.x });
+    if (g.started && !still) S.nod.v += 10;
+    follow(S.body, g.on ? 1 : 0, g.on ? 13 : 11, dt);
+    const bodyW = g.kind ? clamp(S.body.x, 0, 1) : 0;
 
     // Mouth: the viseme shape while talking, the mood's resting shape while silent.
     const talk = S.talk.x;
@@ -1587,6 +1696,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // Pack the frame (no horizontal neck shear or radial face expansion; subtle breathing & speech nod only).
     const breath = still ? 0 : Math.sin(t * 1.47);
     const f = frameOut;
+    f.poseW[0] = g.kind === 'explain' && body?.has.explain ? bodyW : 0;
+    f.poseW[1] = g.kind === 'write' && body?.has.write ? bodyW : 0;
     f.pose[0] = 0;
     f.pose[1] = still ? 0 : -0.20 * breath;
     f.pose[2] = still ? 0 : S.roll.x * 0.022;
@@ -1678,11 +1789,22 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     act(emo, ms = 3200) {
       acting = { emo: normEmotion(emo), until: performance.now() + ms };
     },
+    // Show a body pose for `ms` ('explain' or 'write'; needs the companion's body art).
+    gesture(kind, ms = 2400) {
+      gestures.force(kind, ms, performance.now());
+    },
     // Freeze rig channels for inspection: { shape:[open,wide,round,teeth,press], lids:[l,r] }.
     hold(spec) {
       hold = spec || null;
     },
-    debug: () => ({ renderer: renderer.kind, shown, frame: lastFrame && JSON.parse(JSON.stringify(lastFrame)) }),
+    debug: () => ({
+      renderer: renderer.kind,
+      shown,
+      body: body ? Object.keys(body.has).filter((k) => body.has[k]) : [],
+      hand: Boolean(body?.hand),
+      gesture: { kind: gestures.kind, w: Math.round(S.body.x * 100) / 100 },
+      frame: lastFrame && JSON.parse(JSON.stringify(lastFrame)),
+    }),
     async playSyncPayload(payload, done) {
       if (!payload?.audio_b64) return false;
       // One ready-made payload is one clip: never split it into clauses (that replays the audio).
