@@ -205,8 +205,9 @@ def _presenting_hand(d: ImageDraw.ImageDraw, wrist, e: float, skin: tuple) -> No
         return np.array([vec[0] * math.cos(a) - vec[1] * math.sin(a), vec[0] * math.sin(a) + vec[1] * math.cos(a)])
 
     # little, ring, middle, index: across the knuckles from the outside to the thumb side, fanned apart
-    fingers = [(-0.3, 1.16, -20), (-0.1, 1.39, -7), (0.1, 1.47, 5), (0.3, 1.35, 16)]
-    palm = [w - 0.21 * e * v, w + 0.21 * e * v, knuckle + 0.38 * e * v, knuckle - 0.38 * e * v]
+    # her style draws plump hands: fingers ~0.19e wide and ~8 % shorter than a real hand's
+    fingers = [(-0.31, 1.1, -20), (-0.105, 1.31, -7), (0.105, 1.38, 5), (0.31, 1.27, 15)]
+    palm = [w - 0.22 * e * v, w + 0.24 * e * v, knuckle + 0.41 * e * v, knuckle - 0.41 * e * v]
     out = 1.6
     # wrist and palm, outlined
     for pad, col in ((out, edge), (0.0, skin)):
@@ -214,10 +215,12 @@ def _presenting_hand(d: ImageDraw.ImageDraw, wrist, e: float, skin: tuple) -> No
         c0 = (w + knuckle) / 2
         d.polygon([tuple(p + (p - c0) / (np.linalg.norm(p - c0) or 1) * pad) for p in palm], fill=col)
     # the thumb, out toward her body and a little up
-    t0 = w + 0.3 * e * u + 0.24 * e * v
-    t1 = t0 + rot(u, 68) * 0.61 * e
+    t0 = w + 0.18 * e * u + 0.2 * e * v
+    tm = t0 + rot(u, 52) * 0.32 * e
+    t1 = tm + rot(u, 30) * 0.27 * e  # two joints, bending up toward the fingers
     for pad, col in ((out, edge), (0.0, skin)):
-        _capsule(d, tuple(t0), tuple(t1), 0.11 * e + pad, 0.075 * e + pad, col)
+        _capsule(d, tuple(t0), tuple(tm), 0.13 * e + pad, 0.105 * e + pad, col)
+        _capsule(d, tuple(tm), tuple(t1), 0.105 * e + pad, 0.085 * e + pad, col)
     # each finger outlined in turn, so its edge shows against the one before it
     for off, reach, deg in fingers:
         base = knuckle + off * e * v - 0.12 * e * u
@@ -225,8 +228,8 @@ def _presenting_hand(d: ImageDraw.ImageDraw, wrist, e: float, skin: tuple) -> No
         mid = base + bend * 0.5 * (reach - 0.66) * e
         tip = mid + rot(bend, -4 if off < 0 else 4) * 0.5 * (reach - 0.66) * e  # a slight curl
         for pad, col in ((out, edge), (0.0, skin)):
-            _capsule(d, tuple(base), tuple(mid), 0.078 * e + pad, 0.07 * e + pad, col)
-            _capsule(d, tuple(mid), tuple(tip), 0.07 * e + pad, 0.06 * e + pad, col)
+            _capsule(d, tuple(base), tuple(mid), 0.097 * e + pad, 0.088 * e + pad, col)
+            _capsule(d, tuple(mid), tuple(tip), 0.088 * e + pad, 0.075 * e + pad, col)
         d.ellipse([tip[0] - 0.03 * e, tip[1] - 0.03 * e, tip[0] + 0.03 * e, tip[1] + 0.03 * e], fill=lite)
     c0 = w + 0.45 * e * u
     d.ellipse([c0[0] - 0.17 * e, c0[1] - 0.13 * e, c0[0] + 0.17 * e, c0[1] + 0.13 * e], fill=shade)  # the palm's hollow
@@ -463,6 +466,28 @@ def match_fade(src: Image.Image, out: Image.Image, m: np.ndarray) -> Image.Image
     return Image.fromarray(o.round().clip(0, 255).astype(np.uint8), "RGBA")
 
 
+def polish(gen: Image.Image, m: np.ndarray) -> Image.Image:
+    """Clean the background remover's cut-out where it is repainted: holes inside the body are filled (a palm
+    came back half see-through), and edge pixels take their colour from the opaque pixels next to them
+    instead of the pale halo around the cut."""
+    from scipy import ndimage
+
+    a = np.asarray(gen.convert("RGBA"), dtype=np.float32).copy()
+    al = a[..., 3]
+    region = m > 0.05
+    solid = al > 128
+    filled = ndimage.binary_fill_holes(solid) & ~solid & region
+    al[filled] = 255.0
+    op = (al > 245).astype(np.float32)
+    w = ndimage.uniform_filter(op, 5)
+    edge = region & (al > 0) & (al <= 245) & (w > 0.02)
+    for ch in range(3):
+        mean = ndimage.uniform_filter(a[..., ch] * op, 5) / np.maximum(w, 1e-6)
+        a[..., ch] = np.where(edge, mean, a[..., ch])
+    a[..., 3] = al
+    return Image.fromarray(a.round().clip(0, 255).astype(np.uint8), "RGBA")
+
+
 def blend(src: Image.Image, gen: Image.Image, m: np.ndarray) -> Image.Image:
     """Mix two cut-outs by m (0..1) in premultiplied alpha, so a transparent edge never brings in the colour
     hidden under it. Where m is 0 the result is the original, pixel for pixel."""
@@ -537,7 +562,7 @@ def make_pose(pipe, sess, av: str, src: Image.Image, pose: str, seed: int, steps
     out = _run(pipe, PROMPT[pose].format(look=LOOK[av]), NEG[pose], init, mask, strength, CFG, steps, seed)
 
     def finish(big: Image.Image) -> Image.Image:
-        gen = cut(big, sess).resize((512, 512), Image.LANCZOS)
+        gen = polish(cut(big, sess).resize((512, 512), Image.LANCZOS), m)
         gen = match_colours(gen, src, av, m)
         return match_fade(src, blend(src, gen, m), m)
 
