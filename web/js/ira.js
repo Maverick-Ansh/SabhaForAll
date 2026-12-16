@@ -75,20 +75,22 @@ const MUTE_KEY = 'sabha.ira.muted';
 const TAB_INIT_KEY = 'sabha.ira.tab_initialized';
 const sideNarrow = () => matchMedia('(max-width: 1040px)').matches;
 const SCHEDULE_KINDS = [
+  ['watch', 'Autonomous watch (agent polling)'],
+  ['errand', 'Deep web & price scout'],
   ['reminder', 'Reminder'],
   ['calendar', 'Calendar event'],
-  ['errand', 'Web scout errand'],
   ['research', 'Research brief'],
   ['code', 'Code audit'],
   ['workflow', 'Nirmana workflow'],
 ];
 const RECURRENCE_OPTIONS = [
   ['once', 'One-time'],
+  ['adaptive', 'Agent-decided (adaptive)'],
   ['hourly', 'Every hour'],
   ['daily', 'Daily'],
   ['weekly', 'Weekly'],
 ];
-const RECUR_LABEL = { hourly: 'Hourly', daily: 'Daily', weekly: 'Weekly', once: 'Timed' };
+const RECUR_LABEL = { adaptive: 'Agent-decided', hourly: 'Hourly', daily: 'Daily', weekly: 'Weekly', once: 'Timed' };
 const row = (...children) => h('div.is-row', null, children);
 const small = (text) => h('span.is-note', null, text);
 const title = (text) => h('h3', null, text);
@@ -718,6 +720,32 @@ export function createIra() {
           button('Remove', () => runAction('remove')),
         ),
       ),
+      t.kind === 'watch' && t.watch
+        ? card(
+            title('Autonomous Watch · Agent-Decided Polling'),
+            row(
+              small(`Mode: ${t.watch.mode || 'general'}`),
+              small(`Polls: ${t.watch.polls || 0}`),
+              t.watch.target_price != null ? small(`Target: ${t.watch.currency || ''} ${Number(t.watch.target_price).toLocaleString()}`.trim()) : null,
+              t.watch.best_price != null ? h('span.is-tag.is-recur-tag', null, `Best: ${t.watch.currency || ''} ${Number(t.watch.best_price).toLocaleString()}`.trim()) : null,
+            ),
+            t.watch.best_offer?.url
+              ? h('a', { href: t.watch.best_offer.url, target: '_blank', rel: 'noopener', class: 'is-note' }, `Lowest listing: ${t.watch.best_offer.merchant || ''} — ${t.watch.best_offer.title || t.watch.best_offer.url}`)
+              : null,
+            t.watch.last_decision?.reason
+              ? h('div.is-note', null, `Agent scheduler: ${t.watch.last_decision.reason}`)
+              : null,
+            t.watch.next_queries?.length
+              ? small('Next queries: ' + t.watch.next_queries.join(' · '))
+              : null,
+            t.watch.history?.length
+              ? h('div.is-steps', null, t.watch.history.slice(-8).reverse().map((hi) =>
+                  h('div.is-step', null,
+                    small(`#${hi.poll} · ${date(hi.ts)}`),
+                    h('span', null, `${hi.delta || ''}${hi.triggered ? ' [ALERT]' : ''}${hi.next_in_min ? ` · next in ${hi.next_in_min}m` : ''}`))))
+              : null,
+          )
+        : null,
       t.error ? card(title('Error'), h('div.is-error-box', null, t.error)) : null,
       t.steps?.length
         ? card(
@@ -1709,10 +1737,48 @@ export function createIra() {
       'is-primary',
     ),
   );
+  // Autonomous Watch & SOTA Deep Web Scout card
+  const wGoal = h('input', { placeholder: 'e.g. Watch Sony WH-1000XM5 price in India under ₹22,000 or track new world models…', 'aria-label': 'Watch or research goal' });
+  const wTarget = h('input', { placeholder: 'Optional target price (e.g. 22000)', 'aria-label': 'Target price' });
+  const wMode = select('Scout mode', [['', 'Auto mode'], ['shopping', 'Best Price / Shopping'], ['tech', 'Tech & AI'], ['news', 'Breaking News'], ['general', 'General']]);
+  const wOut = h('div');
+  const scoutCard = card(
+    title('Autonomous Watch & SOTA Web Research'),
+    small('Start an adaptive Watch (Ira decides when & what to check next and pings you only on real drops/signals) or run an instant multi-round Deep Web search.'),
+    wGoal,
+    row(wMode, wTarget),
+    row(
+      button('Start Autonomous Watch', async () => {
+        const goal = wGoal.value.trim();
+        if (!goal) return toast('Enter a goal to watch or research.');
+        const payload = { goal, mode: wMode.value || '' };
+        if (wTarget.value.trim()) payload.target_price = wTarget.value.trim();
+        const created = await post(base + '/watches', payload);
+        wGoal.value = ''; wTarget.value = '';
+        taskKey = ''; sideKey = '';
+        await refresh();
+        toast('Watch started — Ira is running baseline & planning next check');
+        if (created && created.id) openInspector(created.id);
+      }, 'is-primary'),
+      button('Deep Web Search Now', async () => {
+        const query = wGoal.value.trim();
+        if (!query) return toast('Enter a query to research.');
+        wOut.replaceChildren(small('Running multi-engine search, reading live pages & verifying prices…'));
+        const rec = await post('/api/web-research', { query, mode: wMode.value || '', depth: 'deep', max_rounds: 2 });
+        const st = rec.stats || {};
+        wOut.replaceChildren(
+          small(`${st.rounds || 1} round(s) · ${st.urls_scanned || 0} URLs · ${st.pages_read || 0} live pages · ${st.offers_found || 0} verified prices · ${st.elapsed_s || 0}s`),
+          md(rec.report || 'Done.'),
+        );
+      }),
+    ),
+    wOut,
+  );
   const today = h(
     'div.is-scroll',
     null,
     h('div.is-grid', null, card(title('Agenda'), agenda, scheduleForm), card(title('Recent inbox'), inbox)),
+    scoutCard,
     row(title('Tasks & automations'), filters),
     tasks,
   );

@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -305,9 +306,9 @@ def _wikipedia(query: str, n: int) -> list[dict]:
 # environment variables is set, that service is asked first and the free engines are the fallback.
 
 
-def _tavily(query: str, n: int, key: str) -> list[dict]:
+def _tavily(query: str, n: int, key: str, depth: str = "basic") -> list[dict]:
     raw, _, _ = fetch("https://api.tavily.com/search", timeout=30,
-                      data=json.dumps({"query": query, "max_results": n, "search_depth": "basic"}).encode(),
+                      data=json.dumps({"query": query, "max_results": n, "search_depth": depth}).encode(),
                       headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     return [{"title": r.get("title") or "", "url": r.get("url") or "", "snippet": _strip(r.get("content") or ""),
              "date": fmt_date(r.get("published_date"))} for r in json.loads(raw).get("results", []) if r.get("url")]
@@ -327,7 +328,107 @@ def _serper(query: str, n: int, key: str) -> list[dict]:
              "date": fmt_date(r.get("date"))} for r in json.loads(raw).get("organic", []) if r.get("link")]
 
 
-KEYED = (("tavily", "TAVILY_API_KEY", _tavily), ("brave", "BRAVE_API_KEY", _brave), ("serper", "SERPER_API_KEY", _serper))
+def _serper_shopping(query: str, n: int, key: str, gl: str = "") -> list[dict]:
+    """Google Shopping via Serper: returns real product cards with live price, merchant, rating & delivery."""
+    payload: dict = {"q": query, "num": n}
+    if gl:
+        payload["gl"] = gl
+    raw, _, _ = fetch("https://google.serper.dev/shopping", timeout=25, data=json.dumps(payload).encode(),
+                      headers={"X-API-KEY": key, "Content-Type": "application/json"})
+    out = []
+    for r in json.loads(raw).get("shopping", []):
+        link = r.get("link") or ""
+        if not link:
+            continue
+        price_val, cur = parse_price(r.get("price") or "")
+        merchant = str(r.get("source") or domain_of(link))
+        sn_bits = [str(r.get("price") or ""), merchant]
+        if r.get("rating"):
+            sn_bits.append(f"★{r['rating']}" + (f" ({r['ratingCount']})" if r.get("ratingCount") else ""))
+        if r.get("delivery"):
+            sn_bits.append(str(r["delivery"]))
+        out.append({
+            "title": str(r.get("title") or ""),
+            "url": link,
+            "snippet": " · ".join(x for x in sn_bits if x),
+            "date": "",
+            "offer": {
+                "title": str(r.get("title") or ""),
+                "merchant": merchant,
+                "price": price_val,
+                "currency": cur,
+                "price_raw": str(r.get("price") or ""),
+                "in_stock": True,
+                "rating": r.get("rating"),
+                "review_count": r.get("ratingCount"),
+                "delivery": str(r.get("delivery") or ""),
+                "url": link,
+                "verified_via": "serper_shopping",
+            },
+        })
+    return out[:n]
+
+
+def _exa(query: str, n: int, key: str) -> list[dict]:
+    raw, _, _ = fetch("https://api.exa.ai/search", timeout=25,
+                      data=json.dumps({"query": query, "numResults": n, "contents": {"text": {"maxCharacters": 500}}}).encode(),
+                      headers={"x-api-key": key, "Content-Type": "application/json"})
+    out = []
+    for r in json.loads(raw).get("results", []):
+        if not r.get("url"):
+            continue
+        out.append({
+            "title": str(r.get("title") or ""),
+            "url": str(r.get("url") or ""),
+            "snippet": _strip(str(r.get("text") or r.get("summary") or ""))[:420],
+            "date": fmt_date(r.get("publishedDate")),
+        })
+    return out[:n]
+
+
+def _reddit(query: str, n: int) -> list[dict]:
+    """Zero-key Reddit JSON search for real buyer reviews, deals & technical consensus."""
+    url = "https://www.reddit.com/search.json?" + urllib.parse.urlencode({"q": query, "sort": "relevance", "t": "year", "limit": min(n, 10)})
+    raw, _, _ = fetch(url, timeout=14, headers={"User-Agent": "sabha-research/1.0 (+https://github.com/Maverick-Ansh/SabhaForAll)"})
+    out = []
+    for ch in (json.loads(raw).get("data") or {}).get("children", []):
+        d = ch.get("data") or {}
+        perma = d.get("permalink") or ""
+        if not perma:
+            continue
+        ts = d.get("created_utc")
+        date_s = time.strftime("%d %b %Y", time.gmtime(float(ts))) if ts else ""
+        sub = d.get("subreddit_name_prefixed") or ""
+        score = d.get("score") or 0
+        comms = d.get("num_comments") or 0
+        body = _strip(d.get("selftext") or "")[:240]
+        sn = f"{sub} · {score}↑ · {comms} comments" + (f" — {body}" if body else "")
+        out.append({"title": _strip(d.get("title") or ""), "url": "https://www.reddit.com" + perma, "snippet": sn, "date": fmt_date(date_s)})
+    return out[:n]
+
+
+def _hn(query: str, n: int) -> list[dict]:
+    """Zero-key Algolia Hacker News search for fresh engineering/AI/product signal."""
+    url = "https://hn.algolia.com/api/v1/search?" + urllib.parse.urlencode({"query": query, "tags": "story", "hitsPerPage": min(n, 10)})
+    raw, _, _ = fetch(url, timeout=14)
+    out = []
+    for h in json.loads(raw).get("hits", []):
+        link = h.get("url") or (f"https://news.ycombinator.com/item?id={h['objectID']}" if h.get("objectID") else "")
+        if not link:
+            continue
+        pts = h.get("points") or 0
+        cm = h.get("num_comments") or 0
+        out.append({
+            "title": _strip(h.get("title") or ""),
+            "url": link,
+            "snippet": f"HN · {pts} pts · {cm} comments",
+            "date": fmt_date(h.get("created_at")),
+        })
+    return out[:n]
+
+
+KEYED = (("serper", "SERPER_API_KEY", _serper), ("tavily", "TAVILY_API_KEY", _tavily),
+         ("brave", "BRAVE_API_KEY", _brave), ("exa", "EXA_API_KEY", _exa))
 
 
 def keyed_engine() -> tuple[str, str, object] | None:
@@ -672,6 +773,393 @@ def _find(text: str, word: str, limit: int = 6) -> str:
     if not out:
         return f"'{word}' does not appear on this page."
     return "\n\n".join(f"[at char {a}]\n...{text[a:b].strip()}..." for a, b in out)
+
+
+def active_keyed_engines() -> list[tuple[str, str, object]]:
+    out = []
+    for name, var, fn in KEYED:
+        key = os.environ.get(var, "").strip()
+        if key:
+            out.append((name, key, fn))
+    return out
+
+
+# ---------------------------------------------------------------- SOTA URL norm, structured price/JSON-LD extraction & RRF fusion
+
+_TRACK_PARAMS = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid",
+    "mc_cid", "mc_eid", "ref", "ref_", "tag", "psc", "smid", "sprefix", "crid", "dib", "dib_tag",
+    "qid", "sr", "keywords", "pd_rd_r", "pd_rd_w", "pd_rd_wg", "pf_rd_p", "pf_rd_r",
+})
+_CUR_SYMBOL = {"₹": "INR", "rs": "INR", "rs.": "INR", "inr": "INR", "$": "USD", "us$": "USD", "usd": "USD",
+               "€": "EUR", "eur": "EUR", "£": "GBP", "gbp": "GBP", "¥": "JPY", "jpy": "JPY", "aed": "AED"}
+_PRICE_RX = re.compile(
+    r"(?P<cur>₹|Rs\.?|INR|US\$|\$|USD|€|EUR|£|GBP)\s*(?P<num>\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
+    re.I,
+)
+_JSONLD_BLOCK = re.compile(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', re.I | re.S)
+_META_TAG = re.compile(r"<meta\b([^>]+)>", re.I)
+
+
+def domain_of(url: str) -> str:
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def normalize_url(url: str) -> str:
+    try:
+        p = urllib.parse.urlparse(url.strip())
+        qs = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=False) if k.lower() not in _TRACK_PARAMS]
+        path = p.path.rstrip("/") or "/"
+        host = p.netloc.lower()
+        return urllib.parse.urlunparse((p.scheme.lower() or "https", host, path, "", urllib.parse.urlencode(qs), ""))
+    except Exception:
+        return url.strip()
+
+
+def parse_price(raw, default_currency: str = "") -> tuple[float | None, str]:
+    """Parse '₹24,990', 'Rs. 1,49,900', '$249.99', or 24990 -> (24990.0, 'INR')."""
+    if isinstance(raw, (int, float)) and raw > 0:
+        return round(float(raw), 2), (default_currency or "").upper()
+    s = str(raw or "").strip()
+    if not s:
+        return None, (default_currency or "").upper()
+    m = _PRICE_RX.search(s)
+    if m:
+        cur = _CUR_SYMBOL.get(m.group("cur").lower().strip(), default_currency.upper())
+        try:
+            val = float(m.group("num").replace(",", ""))
+            if val > 0:
+                return round(val, 2), cur
+        except ValueError:
+            pass
+    m2 = re.search(r"(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)", s)
+    if m2:
+        try:
+            val = float(m2.group(1).replace(",", ""))
+            if val > 0:
+                return round(val, 2), (default_currency or "").upper()
+        except ValueError:
+            pass
+    return None, (default_currency or "").upper()
+
+
+def _iter_ld_objs(obj):
+    if isinstance(obj, list):
+        for x in obj:
+            yield from _iter_ld_objs(x)
+    elif isinstance(obj, dict):
+        yield obj
+        if "@graph" in obj:
+            yield from _iter_ld_objs(obj["@graph"])
+
+
+def _avail_in_stock(val) -> bool | None:
+    s = str(val or "").lower()
+    if not s:
+        return None
+    if any(k in s for k in ("outofstock", "soldout", "discontinued", "unavailable")):
+        return False
+    if any(k in s for k in ("instock", "limitedavailability", "onlineonly", "preorder")):
+        return True
+    return None
+
+
+def extract_structured(raw_html: str, url: str = "") -> dict:
+    """Extract verified schema.org JSON-LD Product/Offer prices, ratings, stock & meta tags BEFORE stripping scripts."""
+    merchant = domain_of(url)
+    offers: list[dict] = []
+    meta_info: dict = {"merchant": merchant, "date": published_in_html(raw_html)}
+
+    # 1) JSON-LD Product / Offer blocks (gold standard used by shopping & price bots)
+    for m in _JSONLD_BLOCK.finditer(raw_html[:500_000]):
+        blob = m.group(1).strip()
+        if not blob:
+            continue
+        try:
+            parsed = json.loads(blob)
+        except ValueError:
+            continue
+        for node in _iter_ld_objs(parsed):
+            types = node.get("@type")
+            tset = {str(x).lower() for x in (types if isinstance(types, list) else [types]) if x}
+            if not (tset & {"product", "offer", "aggregateoffer", "softwareapplication", "book"}):
+                continue
+            pname = _strip(str(node.get("name") or ""))[:180]
+            rating_obj = node.get("aggregateRating") if isinstance(node.get("aggregateRating"), dict) else {}
+            rating = rating_obj.get("ratingValue")
+            rcount = rating_obj.get("reviewCount") or rating_obj.get("ratingCount")
+            raw_offers = node.get("offers")
+            if tset & {"offer", "aggregateoffer"}:
+                raw_offers = [node]
+            elif isinstance(raw_offers, dict):
+                raw_offers = [raw_offers]
+            elif not isinstance(raw_offers, list):
+                raw_offers = []
+            for of in raw_offers:
+                if not isinstance(of, dict):
+                    continue
+                cur = str(of.get("priceCurrency") or "").upper()
+                p_raw = of.get("price") if of.get("price") is not None else of.get("lowPrice")
+                pval, cur = parse_price(p_raw, cur)
+                if pval is None:
+                    continue
+                seller = of.get("seller")
+                sname = seller.get("name") if isinstance(seller, dict) else (str(seller) if isinstance(seller, str) else "")
+                offers.append({
+                    "title": pname or _strip(str(of.get("name") or ""))[:180],
+                    "merchant": (sname or merchant)[:80],
+                    "price": pval,
+                    "currency": cur,
+                    "price_raw": f"{cur} {pval:,.2f}".strip(),
+                    "in_stock": _avail_in_stock(of.get("availability")),
+                    "rating": rating,
+                    "review_count": rcount,
+                    "url": str(of.get("url") or url),
+                    "verified_via": "json_ld",
+                })
+
+    # 2) OpenGraph / Meta product price fallback
+    if not offers:
+        mp: dict[str, str] = {}
+        for tm in _META_TAG.finditer(raw_html[:180_000]):
+            attrs = tm.group(1)
+            pm = re.search(r'(?:property|name|itemprop)=["\']([^"\']+)["\']', attrs, re.I)
+            cm = re.search(r'content=["\']([^"\']+)["\']', attrs, re.I)
+            if pm and cm:
+                mp[pm.group(1).lower()] = html.unescape(cm.group(1)).strip()
+        p_amt = mp.get("product:price:amount") or mp.get("og:price:amount") or mp.get("price")
+        p_cur = mp.get("product:price:currency") or mp.get("og:price:currency") or mp.get("pricecurrency") or ""
+        if p_amt:
+            pval, cur = parse_price(p_amt, p_cur)
+            if pval is not None:
+                offers.append({
+                    "title": (mp.get("og:title") or mp.get("twitter:title") or "")[:180],
+                    "merchant": (mp.get("og:site_name") or merchant)[:80],
+                    "price": pval,
+                    "currency": cur,
+                    "price_raw": f"{cur} {pval:,.2f}".strip(),
+                    "in_stock": _avail_in_stock(mp.get("product:availability") or mp.get("availability")),
+                    "rating": None,
+                    "review_count": None,
+                    "url": url,
+                    "verified_via": "meta_og",
+                })
+
+    # Deduplicate offers keeping lowest verified price per merchant
+    offers.sort(key=lambda o: (o.get("price") is None, o.get("price") or 1e18))
+    meta_info["offers"] = offers[:5]
+    return meta_info
+
+
+def extract_prices_from_text(text: str, url: str = "", title: str = "") -> list[dict]:
+    """Fallback price extractor for Jina-rendered Markdown / plain text when JSON-LD was absent."""
+    merchant = domain_of(url)
+    seen: set[tuple[str, float]] = set()
+    out: list[dict] = []
+    for m in _PRICE_RX.finditer((text or "")[:18_000]):
+        cur = _CUR_SYMBOL.get(m.group("cur").lower().strip(), "")
+        try:
+            val = round(float(m.group("num").replace(",", "")), 2)
+        except ValueError:
+            continue
+        if val <= 1 or val > 100_000_000:
+            continue
+        key = (cur, val)
+        if key in seen:
+            continue
+        seen.add(key)
+        ctx = text[max(0, m.start() - 60):min(len(text), m.end() + 60)].lower()
+        in_stock = False if any(k in ctx for k in ("out of stock", "currently unavailable", "sold out")) else True
+        out.append({
+            "title": title[:180],
+            "merchant": merchant,
+            "price": val,
+            "currency": cur,
+            "price_raw": m.group(0).strip(),
+            "in_stock": in_stock,
+            "rating": None,
+            "review_count": None,
+            "url": url,
+            "verified_via": "page_text",
+        })
+        if len(out) >= 3:
+            break
+    return out
+
+
+def fetch_live_page(url: str, *, fresh: bool = True, timeout: float = 16, max_chars: int = 8000) -> dict:
+    """Fetch a live webpage, extract verified JSON-LD prices + clean text, and fallback to Jina Markdown for JS SPAs."""
+    if not re.match(r"^https?://", url):
+        url = "https://" + url
+    title, text, structured, via = "", "", {"merchant": domain_of(url), "offers": [], "date": ""}, "direct"
+    try:
+        raw, ctype, final = fetch(url, timeout=timeout, max_bytes=4_000_000)
+        if raw[:5] == b"%PDF-" or "pdf" in ctype.lower():
+            text = tidy(pdf_to_text(raw))
+            title = os.path.basename(urllib.parse.urlparse(final).path)
+            via = "pdf"
+        elif "html" in ctype.lower() or raw.lstrip()[:1] == b"<":
+            page = raw.decode("utf-8", "replace")
+            structured = extract_structured(page, final)
+            title, text = html_to_text(page)
+        else:
+            text = tidy(raw.decode("utf-8", "replace"))
+    except WebError:
+        text = ""
+
+    # JS SPA or anti-bot 403/empty fallback: use Jina free JS-rendered Markdown reader
+    if len(text) < 350 and not structured.get("offers"):
+        try:
+            raw2, _, _ = fetch("https://r.jina.ai/" + url, timeout=22, max_bytes=2_000_000)
+            md = tidy(raw2.decode("utf-8", "replace"))
+            if len(md) > len(text):
+                text = md
+                via = "jina_js"
+                if not title:
+                    tm = re.search(r"^Title:\s*(.+)$", md, re.M)
+                    if tm:
+                        title = tm.group(1).strip()[:180]
+        except WebError:
+            pass
+
+    if not structured.get("offers") and text:
+        structured["offers"] = extract_prices_from_text(text, url, title)
+
+    return {
+        "url": url,
+        "domain": domain_of(url),
+        "title": title,
+        "date": structured.get("date") or "",
+        "text": text[:max_chars],
+        "offers": structured.get("offers") or [],
+        "via": via,
+        "ok": bool(text or structured.get("offers")),
+    }
+
+
+def fetch_pages_parallel(urls: list[str], *, fresh: bool = True, max_pages: int = 8, max_chars: int = 6500) -> list[dict]:
+    """Fetch up to max_pages URLs concurrently so multi-source verification finishes in ~2-4s."""
+    uniq, seen = [], set()
+    for u in urls:
+        nu = normalize_url(u)
+        if nu and nu not in seen:
+            seen.add(nu)
+            uniq.append(u)
+        if len(uniq) >= max_pages:
+            break
+    if not uniq:
+        return []
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(uniq))) as ex:
+        futs = {ex.submit(fetch_live_page, u, fresh=fresh, max_chars=max_chars): u for u in uniq}
+        for fut in as_completed(futs):
+            u = futs[fut]
+            try:
+                out[u] = fut.result()
+            except Exception:
+                out[u] = {"url": u, "domain": domain_of(u), "title": "", "date": "", "text": "", "offers": [], "via": "error", "ok": False}
+    return [out[u] for u in uniq if u in out]
+
+
+def multi_search(queries: list[str], *, mode: str = "general", max_results: int = 16,
+                 per_engine: int = 6, max_per_domain: int = 2, gl: str = "") -> dict:
+    """SOTA parallel multi-engine search with Reciprocal Rank Fusion (RRF), Shopping/Community verticals & diversity cap."""
+    clean_qs = [q.strip()[:160] for q in queries if str(q or "").strip()][:6]
+    if not clean_qs:
+        return {"results": [], "offers": [], "engines": [], "queries": []}
+
+    keyed = active_keyed_engines()
+    tasks: list[tuple[str, str, float, object]] = []  # (engine_name, query, weight, callable)
+
+    serper_key = os.environ.get("SERPER_API_KEY", "").strip()
+    tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+
+    for qi, q in enumerate(clean_qs):
+        if serper_key and mode == "shopping" and qi < 3:
+            tasks.append(("serper_shopping", q, 1.45, lambda _q=q: _serper_shopping(_q, per_engine, serper_key, gl=gl)))
+        for name, key, fn in keyed[:2]:
+            w = 1.25 if name in ("serper", "tavily", "exa") else 1.15
+            if name == "tavily":
+                tasks.append((name, q, w, lambda _q=q, _k=key: _tavily(_q, per_engine, _k, depth="advanced")))
+            else:
+                tasks.append((name, q, w, lambda _q=q, _k=key, _fn=fn: _fn(_q, per_engine, _k)))
+        if not keyed:
+            tasks.append(("duckduckgo", q, 1.0, lambda _q=q: _ddg(_q, per_engine)))
+            if qi < 3:
+                tasks.append(("bing", q, 0.95, lambda _q=q: _bing(_q, per_engine)))
+        # High-signal community & tech verticals (zero-key!)
+        if qi == 0 and mode in ("shopping", "tech", "general"):
+            tasks.append(("reddit", q, 0.85, lambda _q=q: _reddit(_q, 5)))
+        if qi == 0 and mode == "tech":
+            tasks.append(("hn", q, 0.90, lambda _q=q: _hn(_q, 5)))
+
+    fused: dict[str, dict] = {}
+    engines_ok: set[str] = set()
+    direct_offers: list[dict] = []
+
+    with ThreadPoolExecutor(max_workers=min(10, max(1, len(tasks)))) as ex:
+        futs = {ex.submit(fn): (ename, q, weight) for ename, q, weight, fn in tasks}
+        for fut in as_completed(futs):
+            ename, _q, weight = futs[fut]
+            try:
+                hits = fut.result() or []
+            except Exception:
+                continue
+            if hits:
+                engines_ok.add(ename)
+            for rank, h in enumerate(hits, start=1):
+                url = str(h.get("url") or "").strip()
+                if not url:
+                    continue
+                if h.get("offer"):
+                    direct_offers.append(h["offer"])
+                key = normalize_url(url)
+                rrf = weight / (20.0 + rank)
+                if h.get("date") and any(y in str(h["date"]) for y in ("2025", "2026")):
+                    rrf *= 1.15
+                if h.get("offer"):
+                    rrf *= 1.25
+                rec = fused.get(key)
+                if rec is None:
+                    fused[key] = {
+                        "title": h.get("title") or "",
+                        "url": url,
+                        "domain": domain_of(url),
+                        "snippet": h.get("snippet") or "",
+                        "date": h.get("date") or "",
+                        "offer": h.get("offer"),
+                        "engines": [ename],
+                        "score": rrf,
+                    }
+                else:
+                    rec["score"] += rrf
+                    if ename not in rec["engines"]:
+                        rec["engines"].append(ename)
+                    if len(h.get("snippet") or "") > len(rec["snippet"]):
+                        rec["snippet"] = h["snippet"]
+                    if not rec["date"] and h.get("date"):
+                        rec["date"] = h["date"]
+                    if not rec.get("offer") and h.get("offer"):
+                        rec["offer"] = h["offer"]
+
+    ranked = sorted(fused.values(), key=lambda x: -x["score"])
+    # Domain diversity cap so one store/aggregator never hogs all slots
+    diverse, dom_cnt = [], {}
+    for r in ranked:
+        dom = r["domain"] or r["url"]
+        if dom_cnt.get(dom, 0) >= max_per_domain:
+            continue
+        dom_cnt[dom] = dom_cnt.get(dom, 0) + 1
+        diverse.append(r)
+        if len(diverse) >= max_results:
+            break
+
+    direct_offers.sort(key=lambda o: (o.get("price") is None, o.get("price") or 1e18))
+    return {"results": diverse, "offers": direct_offers[:12], "engines": sorted(engines_ok), "queries": clean_qs}
 
 
 def main(argv: list[str] | None = None) -> int:

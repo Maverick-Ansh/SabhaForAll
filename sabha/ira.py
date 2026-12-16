@@ -37,14 +37,15 @@ from aiohttp import web
 from . import webtools
 from .ira_lipsync import build_timeline, parse_acted_text
 from .ira_memory import IraMemory, _extract_json
+from .codex import _parse_json_obj
 from .models import auth_headers
 from .personal import agenda as cal_agenda
 from .util import ApiError, new_id, now, short
 
 log = logging.getLogger("sabha.ira")
 
-TASK_KINDS = ("code", "paper", "research", "errand", "reminder", "calendar", "workflow", "personal", "agent_config", "compute")
-RECURRENCES = ("once", "hourly", "daily", "weekly")
+TASK_KINDS = ("code", "paper", "research", "errand", "watch", "reminder", "calendar", "workflow", "personal", "agent_config", "compute")
+RECURRENCES = ("once", "hourly", "daily", "weekly", "adaptive")
 MAX_CONCURRENT_TASKS = 3
 AUTO_DREAM_MIN_EPISODES = 6
 AUTO_DREAM_IDLE_S = 180.0
@@ -96,6 +97,7 @@ DECOMPOSE_SYSTEM = (
     "- 'paper': reading/studying an arXiv paper or research PDF (put arXiv ID like '2309.06180' or URL in 'target')\n"
     "- 'research': multi-paper literature review or deep technical research question\n"
     "- 'errand': real-world web scouting (homes/apartments, restaurants, travel, shopping, comparisons, local spots)\n"
+    "- 'watch': ongoing autonomous monitoring / polling where Ira decides when and what to check next (price drops, stock alerts, new releases/papers, deal tracking — set recur='adaptive')\n"
     "- 'reminder': time-based reminder or alert to ring/ping the owner\n"
     "- 'calendar': event to add to the owner's calendar (include 'when_text' like 'today 20:00' or 'tomorrow 09:30')\n"
     "- 'workflow': running a multi-agent Nirmana play\n"
@@ -119,12 +121,12 @@ Return ONLY valid JSON:
   "tasks": [
     {{
       "title": "Short crisp task title (max 70 chars)",
-      "kind": "code|paper|research|errand|reminder|calendar|workflow|personal|agent_config|compute",
+      "kind": "code|paper|research|errand|watch|reminder|calendar|workflow|personal|agent_config|compute",
       "prompt": "Full clear instructions including any relevant preferences from memory",
       "target": "GitHub URL, arXiv ID, workflow name, preset id, or empty string",
       "delay_minutes": 0,
       "when_text": "Optional explicit local time like 'today 20:00' or 'tomorrow 09:00' or ''",
-      "recur": "once|hourly|daily|weekly",
+      "recur": "once|hourly|daily|weekly|adaptive",
       "priority": "high|normal|low",
       "notify_on_done": true
     }}
@@ -150,6 +152,22 @@ ERRAND_SYSTEM = (
     "Synthesize the gathered web search results into a crisp, genuinely helpful shortlist: "
     "include a quick top recommendation, a clean Markdown comparison table (name, highlights/price/rating, link), "
     "and 2-3 practical next steps tailored to the owner's memory/preferences. Never fabricate URLs."
+)
+
+WATCH_DECISION_SYSTEM = (
+    "You are Ira's Autonomous Polling Planner. You manage a live background watch for the owner and decide "
+    "BOTH what to research next AND when to poll next based on volatility, deltas, urgency, and owner quiet hours.\n"
+    "Rules:\n"
+    "1. If the trigger condition is hit or there is a meaningful drop/new release, set notify=true and write a crisp "
+    "phone alert with exact numbers & links.\n"
+    "2. If nothing meaningful changed, set notify=false (zero spam!) and lengthen next_check_in_min (e.g. 120-360 min).\n"
+    "3. If a price just moved, is within 8% of target, or a hot launch is unfolding, tighten next_check_in_min (15-45 min).\n"
+    "4. Respect quiet hours unless the trigger is genuinely hit.\n"
+    "5. Adapt next_queries (2-4 sharp queries) to drill into promising merchants/sources and drop dead leads.\n"
+    "6. Set escalate_deep=true ONLY when a major deal/breakthrough warrants an immediate multi-round Deep Web Research verification.\n"
+    "Return STRICT JSON ONLY:\n"
+    "{\"next_check_in_min\": 120, \"reason\": \"1 short sentence why\", \"next_queries\": [\"...\"], "
+    "\"notify\": false, \"notify_message\": \"\", \"escalate_deep\": false, \"achieved\": false, \"summary\": \"1-2 sentence status\"}"
 )
 
 SPINUP_SYSTEM = (
@@ -430,6 +448,9 @@ def _heuristic_decompose(text: str, tz_name: str) -> tuple[str, list[dict]]:
             kind = "reminder"
         elif any(k in low for k in ("calendar", "add event", "schedule meeting", "schedule a call", "book slot")):
             kind = "calendar"
+        elif any(k in low for k in ("watch ", "track price", "price drop", "monitor ", "keep checking", "poll ", "alert me when", "notify me if", "let me know when")):
+            kind = "watch"
+            recur = "adaptive"
         elif any(k in low for k in ("deep research", "literature review", "research mission", "survey papers")):
             kind = "research"
         elif any(k in low for k in ("spin up", "spin-up", "agent config", "recruit ", "new agent", "create agent", "create an agent", "build a squad", "agent squad")):
@@ -1308,7 +1329,7 @@ class IraManager:
                 "target": str(item.get("target") or "").strip()[:300],
                 "status": status,
                 "priority": str(item.get("priority") or "normal"),
-                "recur": recur,
+                "recur": "adaptive" if kind == "watch" and recur == "once" else recur,
                 "run_at": round(run_at, 1),
                 "when_text": str(item.get("when_text") or "").strip(),
                 "notify_on_done": bool(item.get("notify_on_done", True)),
@@ -1323,6 +1344,8 @@ class IraManager:
                 "error": "",
                 "steps": [],
             }
+            if kind == "watch":
+                t["watch"] = self._init_watch_state(item, t["prompt"])
             self.tasks[t["id"]] = t
             created.append(t)
 
@@ -1837,7 +1860,7 @@ class IraManager:
             "target": str(body.get("target") or "").strip()[:300],
             "status": "scheduled" if run_at > now() + 8 else "queued",
             "priority": str(body.get("priority") or "normal"),
-            "recur": recur,
+            "recur": "adaptive" if kind == "watch" and recur == "once" else recur,
             "run_at": round(run_at, 1),
             "when_text": str(body.get("when_text") or "").strip(),
             "notify_on_done": bool(body.get("notify_on_done", True)),
@@ -1852,6 +1875,8 @@ class IraManager:
             "error": "",
             "steps": [],
         }
+        if kind == "watch":
+            t["watch"] = self._init_watch_state(body, t["prompt"])
         self.tasks[t["id"]] = t
         self._save_tasks()
         self._kick_due_tasks()
@@ -2042,6 +2067,9 @@ class IraManager:
                 await self._exec_agent_config(t, step)
             elif kind == "compute":
                 await self._exec_compute(t, step)
+            elif kind == "watch":
+                await self._exec_watch(t, step)
+                return
             else:
                 await self._exec_errand(t, step)
 
@@ -2173,40 +2201,303 @@ class IraManager:
         t["result"] = synth or ("### Research Brief\n\n" + ("\n".join(evidence) if evidence else "No live sources returned; try adding a Tavily key or running a full wave in the Research tab."))
 
     async def _exec_errand(self, t: dict, step) -> None:
-        mem_ctx = self.memory.context_for(t["prompt"], max_chars=900)
+        mem_ctx = self.memory.context_for(t["prompt"], max_chars=700)
+        wr = getattr(self.hub, "web_research", None)
+        if wr is not None:
+            step("Launching SOTA multi-engine web research & live price verification…")
+            rec = await wr.run(
+                t["prompt"],
+                depth="deep",
+                max_rounds=2,
+                owner_context=mem_ctx,
+                save=True,
+                step_cb=step,
+            )
+            t["ref_id"] = rec["id"]
+            t["web_research"] = {
+                "id": rec["id"],
+                "mode": rec.get("mode"),
+                "stats": rec.get("stats"),
+                "offers": (rec.get("offers") or [])[:8],
+                "sources": (rec.get("sources") or [])[:8],
+            }
+            t["result"] = rec.get("report") or f"Completed web research for {t['title']}."
+            return
+        # Legacy fallback if web_research manager is absent
         step("Spinning up Ira Scout Agent for live web lookup…")
-        if self.hub.cfg.demo:
-            hits = [
-                {"title": "Top Curated Match #1", "url": "https://example.com/pick-1", "snippet": f"Matches '{t['title']}' with top ratings and owner preferences."},
-                {"title": "Top Curated Match #2", "url": "https://example.com/pick-2", "snippet": "Strong value option within budget and nearby."},
-                {"title": "Top Curated Match #3", "url": "https://example.com/pick-3", "snippet": "Popular local favorite with great reviews."},
-            ]
+        raw_hits = await asyncio.to_thread(webtools.search, t["prompt"][:120], 6)
+        hits = raw_hits[0] if isinstance(raw_hits, tuple) else (raw_hits or [])
+        t["result"] = "\n".join(f"- [{h.get('title','')}]({h.get('url','')})" for h in hits[:6]) or "No results."
+
+    # ------------------------------------------------------------ Autonomous Adaptive-Polling Watches
+
+    def _init_watch_state(self, body: dict, prompt: str) -> dict:
+        from .web_research import detect_mode, detect_region
+        mode = str(body.get("mode") or "").strip().lower()
+        if mode not in ("shopping", "tech", "news", "general"):
+            mode = detect_mode(prompt)
+        tp = body.get("target_price")
+        cur = str(body.get("currency") or "").upper()
+        if tp is None:
+            m = re.search(r"(?:under|below|less\s+than|<=|target|max)\s*(₹|Rs\.?|INR|US\$|\$|USD|€|£)?\s*(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)", prompt, re.I)
+            if m:
+                tp, cur_parsed = webtools.parse_price((m.group(1) or "") + m.group(2), cur)
+                if cur_parsed:
+                    cur = cur_parsed
         else:
-            q1 = t["prompt"][:120]
-            raw_hits = await asyncio.to_thread(webtools.search, q1, 6)
-            hits = raw_hits[0] if isinstance(raw_hits, tuple) else (raw_hits or [])
-            if not hits:
-                kw = " ".join(webtools.keywords(t["prompt"], 5))
-                if kw:
-                    raw_hits = await asyncio.to_thread(webtools.search, kw, 6)
-                    hits = raw_hits[0] if isinstance(raw_hits, tuple) else (raw_hits or [])
-            hits = [h for h in hits if isinstance(h, dict)]
-        step(f"Scouted {len(hits)} live result(s); building tailored shortlist…")
-        blob = "\n".join(
-            f"{i + 1}. **{h.get('title', '')}**\n   URL: {h.get('url', '')}\n   Snippet: {short(h.get('snippet', ''), 240)}"
-            for i, h in enumerate(hits[:6])
+            tp, cur_parsed = webtools.parse_price(tp, cur)
+            if cur_parsed:
+                cur = cur_parsed
+        if not cur and detect_region(prompt) == "in":
+            cur = "INR"
+        return {
+            "mode": mode,
+            "trigger": str(body.get("trigger") or prompt)[:400],
+            "target_price": tp,
+            "currency": cur,
+            "min_interval_min": max(5, min(120, int(body.get("min_interval_min") or 15))),
+            "max_interval_min": max(30, min(1440, int(body.get("max_interval_min") or 360))),
+            "quiet_hours": list(body.get("quiet_hours") or [23, 7]),
+            "next_queries": [str(q).strip()[:150] for q in (body.get("queries") or []) if str(q or "").strip()][:4],
+            "best_price": None,
+            "best_offer": None,
+            "seen_urls": [],
+            "polls": 0,
+            "history": [],
+            "last_decision": {},
+        }
+
+    def list_watches(self) -> list[dict]:
+        ws = [t for t in self.tasks.values() if t.get("kind") == "watch"]
+        ws.sort(key=lambda t: -(t.get("updated_ts") or t.get("created_ts") or 0))
+        return ws
+
+    def create_watch(self, body: dict) -> dict:
+        goal = str(body.get("goal") or body.get("prompt") or body.get("title") or "").strip()
+        if not goal:
+            raise ApiError(400, "give a goal for Ira to watch (e.g. 'Watch Sony XM5 under ₹22,000')")
+        t = self.create_task({
+            "title": str(body.get("title") or short(goal, 70)),
+            "kind": "watch",
+            "prompt": goal,
+            "recur": "adaptive",
+            "priority": str(body.get("priority") or "normal"),
+            "notify_on_done": True,
+            "mode": body.get("mode"),
+            "trigger": body.get("trigger") or goal,
+            "target_price": body.get("target_price"),
+            "currency": body.get("currency"),
+            "min_interval_min": body.get("min_interval_min"),
+            "max_interval_min": body.get("max_interval_min"),
+            "queries": body.get("queries"),
+        })
+        return t
+
+    def poll_watch_now(self, tid: str) -> dict:
+        t = self.tasks.get(tid)
+        if not t or t.get("kind") != "watch":
+            raise ApiError(404, "watch not found")
+        return self.run_now(tid)
+
+    async def _exec_watch(self, t: dict, step) -> None:
+        """One autonomous poll cycle: SOTA live check -> deterministic diff -> agent decides next time, queries & alert."""
+        w = t.setdefault("watch", self._init_watch_state({}, t["prompt"]))
+        wr = getattr(self.hub, "web_research", None)
+        if wr is None:
+            raise RuntimeError("web_research engine is not available")
+        mem_ctx = self.memory.context_for(t["prompt"], max_chars=500)
+        seed_qs = w.get("next_queries") or None
+        step(f"Poll #{w.get('polls', 0) + 1}: running live multi-engine scout…")
+        rec = await wr.run(
+            t["prompt"],
+            mode=w.get("mode") or "",
+            depth="quick",
+            max_rounds=1,
+            owner_context=mem_ctx,
+            seed_queries=seed_qs,
+            save=False,
+            step_cb=step,
         )
-        prompt = f"OWNER MEMORY:\n{mem_ctx}\n\nERRAND:\n{t['prompt']}\n\nSEARCH RESULTS:\n{blob or '(no live search hits returned)'}"
-        report = await self._llm(ERRAND_SYSTEM, prompt, max_tokens=1100, temperature=0.3)
-        if not report:
-            if hits:
-                lines = [f"### Shortlist for: {t['title']}\n"]
-                for i, h in enumerate(hits[:5], 1):
-                    lines.append(f"{i}. **[{h.get('title', 'Result')}]({h.get('url', '')})** — {short(h.get('snippet', ''), 180)}")
-                report = "\n".join(lines)
+        offers = rec.get("offers") or []
+        sources = rec.get("sources") or []
+        prev_best = w.get("best_price")
+        prev_urls = set(w.get("seen_urls") or [])
+        cur_best_offer = next((o for o in offers if o.get("price") is not None and o.get("in_stock") is not False), offers[0] if offers else None)
+        cur_best = cur_best_offer.get("price") if cur_best_offer else None
+        new_urls = [s["url"] for s in sources if s.get("url") and s["url"] not in prev_urls]
+
+        # Deterministic diffs
+        delta_parts = []
+        price_delta = None
+        if cur_best is not None and prev_best is not None:
+            price_delta = round(cur_best - prev_best, 2)
+            if abs(price_delta) >= 0.01:
+                pct = (price_delta / max(1.0, prev_best)) * 100.0
+                delta_parts.append(f"price {prev_best:,.2f} -> {cur_best:,.2f} ({price_delta:+,.2f} / {pct:+.1f}%)")
             else:
-                report = f"Scouted `{t['title']}` — add a free `TAVILY_API_KEY` in Profile for richer live local listings."
-        t["result"] = report
+                delta_parts.append(f"price unchanged at {cur_best:,.2f}")
+        elif cur_best is not None:
+            delta_parts.append(f"baseline lowest price {cur_best:,.2f}")
+        if new_urls:
+            delta_parts.append(f"{len(new_urls)} new source(s)")
+        delta_txt = "; ".join(delta_parts) or "no new changes"
+
+        target_price = w.get("target_price")
+        target_hit = bool(target_price is not None and cur_best is not None and cur_best <= float(target_price))
+
+        # Ask Ira's autonomous planner to decide next check time, next queries, alert & escalation
+        tz = self.owner_tz()
+        local_dt = dt.datetime.now(ZoneInfo(tz))
+        local_hour = local_dt.hour
+        qh = w.get("quiet_hours") or [23, 7]
+        in_quiet = (local_hour >= qh[0] or local_hour < qh[1]) if qh[0] > qh[1] else (qh[0] <= local_hour < qh[1])
+
+        step("Agent deciding next check time, follow-up queries & alert…")
+        decision = None
+        if not self.hub.cfg.demo:
+            dec_prompt = (
+                f"GOAL: {t['prompt']}\nTRIGGER: {w.get('trigger') or t['prompt']}\n"
+                f"MODE: {w.get('mode')} | TARGET PRICE: {target_price} {w.get('currency') or ''}\n"
+                f"LOCAL TIME: {local_dt.strftime('%Y-%m-%d %H:%M')} ({tz}) | IN QUIET HOURS: {in_quiet}\n"
+                f"POLL COUNT: {w.get('polls', 0) + 1} | ALLOWED INTERVAL: {w['min_interval_min']}..{w['max_interval_min']} min\n"
+                f"DELTA SINCE LAST POLL: {delta_txt} | TARGET HIT: {target_hit}\n"
+                f"TOP OFFERS NOW:\n"
+                + ("\n".join(f"- {o['merchant']}: {o['price_raw']} ({o.get('title','')[:60]}) {o.get('url','')}" for o in offers[:6]) or "(none)")
+                + "\nNEW SOURCES:\n"
+                + ("\n".join(f"- {s['title']} ({s['domain']}, {s.get('date','')}): {s.get('snippet','')[:120]}" for s in sources[:5]) or "(none)")
+                + "\nRECENT HISTORY:\n"
+                + ("\n".join(f"- {h.get('delta','')} -> next {h.get('next_in_min')}m ({h.get('reason','')})" for h in (w.get("history") or [])[-4:]) or "(first poll)")
+            )
+            raw_dec = await self._llm(WATCH_DECISION_SYSTEM, dec_prompt, max_tokens=360, temperature=0.2)
+            decision = _parse_json_obj(raw_dec) if raw_dec else None
+
+        if not isinstance(decision, dict):
+            # Smart deterministic adaptive cadence fallback (also used in --demo & offline tests)
+            if target_hit:
+                nxt_min = w["min_interval_min"]
+                reason = f"Target price hit ({cur_best:,.2f} <= {target_price:,.2f})!"
+                notify = True
+                notify_msg = f"Target hit for {t['title']}: {cur_best_offer.get('price_raw') or cur_best} at {cur_best_offer.get('merchant')} ({cur_best_offer.get('url','')})"
+                escalate = True
+                achieved = True
+            elif price_delta is not None and price_delta < 0:
+                nxt_min = max(w["min_interval_min"], 30)
+                reason = f"Price dropped ({delta_txt}); polling faster every {nxt_min}m to catch further drops."
+                notify = abs(price_delta) / max(1.0, prev_best) >= 0.05
+                notify_msg = f"Price drop on {t['title']}: {delta_txt}" if notify else ""
+                escalate = notify
+                achieved = False
+            elif w.get("polls", 0) == 0:
+                nxt_min = min(w["max_interval_min"], 60 if w.get("mode") == "shopping" else 120)
+                reason = f"Recorded baseline ({delta_txt}); agent scheduled next check in {nxt_min} min."
+                notify = False
+                notify_msg = ""
+                escalate = False
+                achieved = False
+            else:
+                prev_int = int((w.get("last_decision") or {}).get("next_check_in_min") or 60)
+                nxt_min = min(w["max_interval_min"], int(prev_int * 1.5))
+                if in_quiet:
+                    nxt_min = max(nxt_min, 240)
+                reason = f"Stable ({delta_txt}); backing off to {nxt_min} min to save compute."
+                notify = False
+                notify_msg = ""
+                escalate = False
+                achieved = False
+            decision = {
+                "next_check_in_min": nxt_min,
+                "reason": reason,
+                "next_queries": w.get("next_queries") or rec.get("queries_run") or [t["prompt"][:100]],
+                "notify": notify,
+                "notify_message": notify_msg,
+                "escalate_deep": escalate,
+                "achieved": achieved,
+                "summary": f"{delta_txt}. {reason}",
+            }
+
+        # Clamp interval & enforce target_hit safety
+        try:
+            nxt_min = int(decision.get("next_check_in_min") or 90)
+        except (TypeError, ValueError):
+            nxt_min = 90
+        nxt_min = max(w["min_interval_min"], min(w["max_interval_min"], nxt_min))
+        if target_hit:
+            decision["notify"] = True
+        achieved = bool(decision.get("achieved"))
+        notify = bool(decision.get("notify"))
+        escalate = bool(decision.get("escalate_deep"))
+        reason = str(decision.get("reason") or f"Next check in {nxt_min} min")[:240]
+        next_qs = [str(x).strip()[:150] for x in (decision.get("next_queries") or []) if str(x or "").strip()][:4]
+
+        # Optional autonomous escalation to full multi-round Deep Web Research!
+        if escalate:
+            step("Signal spotted — escalating to full multi-round Deep Web Research…")
+            deep_rec = await wr.run(t["prompt"], mode=w.get("mode") or "", depth="deep", max_rounds=2, owner_context=mem_ctx, save=True, step_cb=step)
+            rec = deep_rec
+            offers = rec.get("offers") or offers
+            sources = rec.get("sources") or sources
+            t["ref_id"] = deep_rec["id"]
+
+        # Update stateful watch ledger
+        w["polls"] = int(w.get("polls") or 0) + 1
+        if cur_best is not None and (w.get("best_price") is None or cur_best <= w["best_price"]):
+            w["best_price"] = cur_best
+            w["best_offer"] = cur_best_offer
+        elif cur_best is not None:
+            w["best_price"] = cur_best
+            w["best_offer"] = cur_best_offer
+        w["seen_urls"] = list(dict.fromkeys([*prev_urls, *(s["url"] for s in sources if s.get("url"))]))[-120:]
+        if next_qs:
+            w["next_queries"] = next_qs
+        w["last_decision"] = {
+            "ts": now(),
+            "next_check_in_min": nxt_min,
+            "reason": reason,
+            "notify": notify,
+            "escalate_deep": escalate,
+            "achieved": achieved,
+            "delta": delta_txt,
+        }
+        w["history"] = (w.get("history") or [])[-29:] + [{
+            "ts": now(),
+            "poll": w["polls"],
+            "best_price": cur_best,
+            "currency": (cur_best_offer or {}).get("currency") or w.get("currency") or "",
+            "merchant": (cur_best_offer or {}).get("merchant") or "",
+            "url": (cur_best_offer or {}).get("url") or "",
+            "offers_count": len(offers),
+            "new_sources": len(new_urls),
+            "delta": delta_txt,
+            "triggered": notify,
+            "next_in_min": 0 if achieved else nxt_min,
+            "reason": reason,
+        }]
+
+        t["result"] = (
+            f"**Autonomous Watch — Poll #{w['polls']}** ({delta_txt})\n"
+            f"- **Agent decision:** {reason}" + ("" if achieved else f" (next check in **{nxt_min} min**)") + "\n\n"
+            + (rec.get("report") or "")
+        )
+        t["finished_ts"] = now()
+        t["duration_s"] = round(max(0.0, t["finished_ts"] - float(t.get("started_ts") or t["finished_ts"])), 1)
+        t["updated_ts"] = t["finished_ts"]
+        if achieved:
+            t["status"] = "done"
+        else:
+            t["status"] = "scheduled"
+            t["run_at"] = round(now() + nxt_min * 60.0, 1)
+        self._save_tasks()
+        self.memory.record_episode("watch_poll", f"[watch] {t['title']}: {delta_txt} — {reason}")
+
+        if notify:
+            msg = str(decision.get("notify_message") or f"{t['title']}: {delta_txt}").strip()
+            self._append_chat({"role": "assistant", "text": f"Watch alert — **{t['title']}**: {msg}", "ts": now()})
+            await self.ring_owner(
+                title=f"Ira Watch Alert: {t['title']}",
+                body=_clip(msg + "\n\n" + (rec.get("report") or ""), 700),
+                task_id=t["id"],
+                urgent=target_hit,
+            )
 
     async def _exec_reminder(self, t: dict, step) -> None:
         step("Triggering timed reminder & ringing owner…")
@@ -2730,6 +3021,19 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     router.add_put("/api/ira/config", put_config)
     router.add_post("/api/ira/dump", post_dump)
     router.add_post("/api/ira/chat", post_chat)
+    async def get_watches(request):
+        return web.json_response({"watches": ira(request).list_watches()})
+
+    async def post_watch(request):
+        b = await body_of(request)
+        return web.json_response(ira(request).create_watch(b), status=201)
+
+    async def post_watch_poll(request):
+        return web.json_response(ira(request).poll_watch_now(request.match_info["id"]))
+
+    router.add_get("/api/ira/watches", get_watches)
+    router.add_post("/api/ira/watches", post_watch)
+    router.add_post("/api/ira/watches/{id}/poll", post_watch_poll)
     router.add_post("/api/ira/tasks", post_task)
     router.add_post("/api/ira/tasks/clear-done", post_task_clear_done)
     router.add_post("/api/ira/tasks/{id}/run", post_task_run)

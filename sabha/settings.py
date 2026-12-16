@@ -19,8 +19,9 @@ from pathlib import Path
 
 from .util import ApiError
 
-SECRET_FIELDS = ("tavily_key", "hf_token", "git_token", "brave_key", "serper_key")
-ENV_OF = {"tavily_key": "TAVILY_API_KEY", "hf_token": "HF_TOKEN", "brave_key": "BRAVE_API_KEY", "serper_key": "SERPER_API_KEY"}
+SECRET_FIELDS = ("tavily_key", "hf_token", "git_token", "brave_key", "serper_key", "exa_key")
+ENV_OF = {"tavily_key": "TAVILY_API_KEY", "hf_token": "HF_TOKEN", "brave_key": "BRAVE_API_KEY",
+          "serper_key": "SERPER_API_KEY", "exa_key": "EXA_API_KEY"}
 PROFILE_FIELDS = {"name": 60, "about": 240}  # the profile: plain text, shown back as is (not secret)
 GIT_REPO = re.compile(r"^(?:https://github\.com/)?([A-Za-z0-9][A-Za-z0-9._\-]*)/([A-Za-z0-9._\-]+?)(?:\.git)?/?$")
 ARXIV_ID = re.compile(r"(?<![\d.])(\d{4}\.\d{4,5})(?:v\d+)?(?![\d])")
@@ -77,9 +78,10 @@ class Settings:
             shown = value or env
             out[field] = {"set": bool(shown), "hint": ("…" + shown[-4:]) if len(shown) >= 12 else "",
                           "source": "settings" if value else "environment" if env else ""}
-        search = next((n for n, var in (("tavily", "TAVILY_API_KEY"), ("brave", "BRAVE_API_KEY"), ("serper", "SERPER_API_KEY"))
-                       if os.environ.get(var, "").strip()), "")
-        out["search"] = search or "free engines (DuckDuckGo, Bing, Wikipedia)"
+        active_search = [n for n, var in (("serper", "SERPER_API_KEY"), ("tavily", "TAVILY_API_KEY"),
+                                          ("brave", "BRAVE_API_KEY"), ("exa", "EXA_API_KEY"))
+                         if os.environ.get(var, "").strip()]
+        out["search"] = (" + ".join(active_search) + " + free engines") if active_search else "free engines (DDG, Bing, Reddit, HN, Wikipedia)"
         out["git_sync"] = bool(self.get("git_repo") and self.get("git_token"))
         return out
 

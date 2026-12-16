@@ -47,6 +47,7 @@ from .router import FleetRouter, add_routes as add_fleet_routes
 from .worldmodel import WorldModel, add_routes as add_worldmodel_routes
 from .codex import CodexManager, add_routes as add_codex_routes
 from .study import StudyManager, add_routes as add_study_routes
+from .web_research import WebResearchManager, add_routes as add_web_research_routes
 from .ira import IraManager, add_routes as add_ira_routes
 from . import exchanges
 from .research_feed import ResearchFeed
@@ -138,6 +139,7 @@ class Hub:
         self.worldmodel = WorldModel(self)  # ADITI Core v1.0 / Shrishti epistemic world model (sabha/worldmodel/)
         self.codex = CodexManager(self)  # 2-agent multi-pass hierarchical Code Codex (sabha/codex.py)
         self.study = StudyManager(self)  # four guides read a paper with the learner (sabha/study.py)
+        self.web_research = WebResearchManager(self)  # SOTA iterative deep web research & verified price scout
         self.ira = IraManager(self)  # Ira: personal executive agent, scheduler & self-refining memory (sabha/ira.py)
         os.environ["SABHA_HUB"] = f"http://127.0.0.1:{cfg.port}"  # the `models` command (sabha/modeltools.py) calls the hub
         os.environ["SABHA_AGENT_TOKEN"] = agent_token(cfg.token)  # it opens /api/provision only
@@ -1057,6 +1059,7 @@ def create_app(hub: Hub) -> web.Application:
     add_worldmodel_routes(r, _hub, _body)
     add_codex_routes(r, _hub, _body)
     add_study_routes(r, _hub, _body)
+    add_web_research_routes(r, _hub, _body)
     add_ira_routes(r, _hub, _body)
     r.add_get("/api/exchanges/{scope}/{id}", get_exchanges)
     r.add_get("/api/exchanges/{scope}/{id}/{n}", get_exchange)
