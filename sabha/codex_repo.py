@@ -64,11 +64,15 @@ CODE_EXT = {
     ".sh": "bash", ".bash": "bash", ".zsh": "bash", ".ps1": "powershell", ".sql": "sql", ".proto": "proto",
     ".v": "verilog", ".sv": "verilog", ".svh": "verilog", ".vh": "verilog", ".vhd": "vhdl", ".vhdl": "vhdl",
     ".tcl": "tcl", ".zig": "zig", ".nim": "nim", ".sol": "solidity", ".glsl": "glsl", ".wgsl": "wgsl",
-    ".triton": "python", ".mojo": "mojo",
+    ".triton": "python", ".mojo": "mojo", ".nix": "nix", ".mk": "make", ".asm": "asm", ".s": "asm", ".S": "asm",
+    ".ld": "c", ".dts": "c", ".dtsi": "c", ".graphql": "graphql", ".gql": "graphql", ".prisma": "prisma",
+    ".tf": "hcl", ".hcl": "hcl", ".bat": "batch", ".cmd": "batch", ".fish": "bash", ".awk": "awk", ".sed": "bash",
+    ".p4": "c",
 }
 CONFIG_EXT = {".json": "json", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini",
-              ".cfg": "ini", ".conf": "ini", ".gradle": "gradle", ".cmake": "cmake", ".xml": "xml"}
-DOC_EXT = {".md": "markdown", ".rst": "rst", ".txt": "text", ".adoc": "text"}
+              ".cfg": "ini", ".conf": "ini", ".gradle": "gradle", ".cmake": "cmake", ".xml": "xml",
+              ".env": "ini", ".properties": "ini"}
+DOC_EXT = {".md": "markdown", ".rst": "rst", ".txt": "text", ".adoc": "text", ".tex": "latex", ".bib": "bibtex"}
 NAMED = {"Makefile": "make", "makefile": "make", "GNUmakefile": "make", "Dockerfile": "docker",
          "CMakeLists.txt": "cmake", "Justfile": "make", "Procfile": "text", "Rakefile": "ruby",
          "Gemfile": "ruby", "BUILD": "bazel", "WORKSPACE": "bazel", "BUILD.bazel": "bazel"}
@@ -464,9 +468,11 @@ class RepoCache:
         raw_cells: list[dict] = []
         meta: list[tuple[str, bool]] = []
         files_meta = []
+        skipped_files = []
         for path, mode in chosen:
             text = texts.get(path)
             if text is None:
+                skipped_files.append(path)
                 continue
             explain = mode == "lines"
             if path.lower().endswith(".ipynb"):
@@ -499,6 +505,7 @@ class RepoCache:
                                 f"{MAX_EXPLAIN_LINES:,} and set the rest to Overview")
         stats["explain_lines"] = explain_lines
         stats["files"] = len(files_meta)
+        stats["skipped_files"] = len(skipped_files)
         name = f"{rec['owner']}/{rec['repo']}"
         ctx = [f"GitHub repository {name} at {rec['sha'][:7]} ({rec['ref']}). {len(files_meta)} files picked "
                f"out of {rec['total_files']}."]
@@ -511,7 +518,8 @@ class RepoCache:
             "title": title,
             "source_type": "repo", "pages": 1, "doc_context": "\n".join(ctx), "stats": stats, "cells": cells,
             "repo": {"owner": rec["owner"], "repo": rec["repo"], "ref": rec["ref"], "sha": rec["sha"],
-                     "url": rec["url"], "prefix": rec.get("prefix") or "", "files": files_meta},
+                     "url": rec["url"], "prefix": rec.get("prefix") or "", "files": files_meta,
+                     "skipped_files": skipped_files},
         }
 
 
@@ -520,7 +528,7 @@ def _decode(data: bytes) -> str | None:
         return None
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
-    if lines and max((len(x) for x in lines[:400]), default=0) > 3000 and len(lines) < 30:
+    if lines and max((len(x) for x in lines[:400]), default=0) > 6000 and len(lines) < 20:
         return None  # minified or generated: one huge line explains nothing
     return text
 

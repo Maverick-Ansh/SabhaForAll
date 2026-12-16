@@ -25,11 +25,13 @@ Files: <data>/studies/<id>/{study.json, paper.json, explains.json}.
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import json
 import logging
 import random
 import re
 import shutil
+import time
 from pathlib import Path
 
 from aiohttp import web
@@ -255,6 +257,9 @@ class StudyManager:
         self.explaining: dict[tuple[str, int], asyncio.Task] = {}
         self._papers: dict[str, dict] = {}
         self._explains: dict[str, dict] = {}
+        self._remote: dict[str, dict] = {}
+        self._remote_ts: float = 0.0
+        self._remote_err: str = ""
         for f in sorted(self.home.glob("*/study.json")):
             try:
                 st = json.loads(f.read_text("utf-8"))
@@ -303,16 +308,184 @@ class StudyManager:
                 self._explains[sid] = {}
         return self._explains[sid]
 
+    def _summary(self, s: dict) -> dict:
+        return (
+            {k: s.get(k) for k in ("id", "title", "status", "created_ts")}
+            | {
+                "guides": {g: v.get("state") for g, v in (s.get("guides") or {}).items()},
+                "on_box": s["id"] in self.studies,
+                "in_cloud": s["id"] in self._remote,
+            }
+        )
+
+    def _sync(self):
+        return getattr(getattr(self.hub, "drive", None), "sync", None)
+
+    def _sync_token(self) -> str:
+        s = self._sync()
+        return s.token() if s else ""
+
+    def _cloud_status(self) -> dict:
+        s = self._sync()
+        st = s.status() if s else {"linked": False, "repo": "", "has_token": False}
+        return {
+            "linked": bool(st.get("linked")),
+            "repo": st.get("repo") or "",
+            "has_token": bool(st.get("has_token")),
+            "count": len(self._remote),
+            "error": self._remote_err or st.get("error") or "",
+        }
+
+    def _cloud_mirror(self, st: dict) -> bool:
+        """Persist an analyzed paper (study.json, paper.json, explains.json, studies/index.json) to private HF dataset."""
+        if getattr(self.hub.cfg, "demo", False):
+            return False
+        sync = self._sync()
+        if not sync or not sync.token():
+            return False
+        sid = st["id"]
+        meta = {**self._summary(st), "in_cloud": True, "on_box": False}
+        self._remote[sid] = meta
+        index_rows = sorted(self._remote.values(), key=lambda x: -(x.get("created_ts") or 0))
+        d = self._dir(sid)
+        items: dict[str, object] = {
+            f"studies/{sid}/study.json": d / "study.json",
+            "studies/index.json": json.dumps(index_rows, indent=1, ensure_ascii=False).encode("utf-8"),
+        }
+        if (d / "paper.json").is_file():
+            items[f"studies/{sid}/paper.json"] = d / "paper.json"
+        if (d / "explains.json").is_file():
+            items[f"studies/{sid}/explains.json"] = d / "explains.json"
+        sync.mirror_later(items, f"sabha study: {st.get('title') or sid}")
+        return True
+
+    def _cloud_delete(self, sid: str) -> None:
+        if getattr(self.hub.cfg, "demo", False):
+            return
+        sync = self._sync()
+        if not sync or not sync.token():
+            return
+        index_rows = sorted(self._remote.values(), key=lambda x: -(x.get("created_ts") or 0))
+        paths = [f"studies/{sid}/study.json", f"studies/{sid}/paper.json", f"studies/{sid}/explains.json"]
+        extra = {"studies/index.json": json.dumps(index_rows, indent=1, ensure_ascii=False).encode("utf-8")}
+        if hasattr(sync, "delete_paths_later"):
+            sync.delete_paths_later(paths, extra_adds=extra, message=f"sabha study: remove {sid}")
+        else:
+            sync.mirror_later(extra, f"sabha study: remove {sid}")
+
+    def refresh_cloud(self, force: bool = False) -> dict:
+        """Fetch studies/index.json from the owner's private HF dataset so saved papers outlive any Colab/Kaggle box."""
+        if getattr(self.hub.cfg, "demo", False):
+            return self._cloud_status()
+        sync = self._sync()
+        if not sync or not sync.token():
+            return self._cloud_status()
+        if not force and time.time() - self._remote_ts < 90 and self._remote:
+            return self._cloud_status()
+        try:
+            from .drive import _hf_symbols
+
+            _, _, hf_hub_download = _hf_symbols()
+            if not sync.state.get("linked"):
+                sync.link()
+            repo = sync.state.get("repo")
+            if not repo:
+                return self._cloud_status()
+            tok = sync.token()
+            cache_dir = self.home / "_cloud_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            rows = []
+            try:
+                p = hf_hub_download(repo, "studies/index.json", repo_type="dataset", token=tok,
+                                    local_dir=str(cache_dir), force_download=force)
+                data = json.loads(Path(p).read_text("utf-8"))
+                if isinstance(data, list):
+                    rows = data
+            except Exception:
+                api = sync.api()
+                files = [f for f in api.list_repo_files(repo, repo_type="dataset") if re.fullmatch(r"studies/[^/]+/study\.json", f)]
+                for f in files[:40]:
+                    try:
+                        sp = hf_hub_download(repo, f, repo_type="dataset", token=tok, local_dir=str(cache_dir), force_download=force)
+                        raw = json.loads(Path(sp).read_text("utf-8"))
+                        if isinstance(raw, dict) and raw.get("id"):
+                            rows.append(self._summary(raw))
+                    except Exception:
+                        continue
+            next_map: dict[str, dict] = {}
+            for r in rows:
+                if isinstance(r, dict) and r.get("id"):
+                    next_map[r["id"]] = {**r, "in_cloud": True}
+            self._remote = next_map
+            self._remote_ts = time.time()
+            self._remote_err = ""
+        except Exception as e:
+            self._remote_err = str(e)[:220]
+            log.warning("study cloud refresh: %s", e)
+        return self._cloud_status()
+
+    def pull_from_cloud(self, sid: str) -> dict:
+        if sid in self.studies:
+            return self.studies[sid]
+        sync = self._sync()
+        if not sync or not sync.token():
+            raise ApiError(404, "study not found")
+        from .drive import _hf_symbols
+
+        _, _, hf_hub_download = _hf_symbols()
+        if not sync.state.get("linked"):
+            sync.link()
+        repo = sync.state.get("repo")
+        tok = sync.token()
+        dest = self._dir(sid)
+        dest.mkdir(parents=True, exist_ok=True)
+        cache_dir = self.home / "_cloud_cache"
+        try:
+            sp = hf_hub_download(repo, f"studies/{sid}/study.json", repo_type="dataset", token=tok, local_dir=str(cache_dir))
+            shutil.copy2(sp, dest / "study.json")
+        except Exception as e:
+            raise ApiError(404, f"could not pull study {sid} from cloud: {str(e)[:160]}") from None
+        for fname in ("paper.json", "explains.json"):
+            try:
+                fp = hf_hub_download(repo, f"studies/{sid}/{fname}", repo_type="dataset", token=tok, local_dir=str(cache_dir))
+                shutil.copy2(fp, dest / fname)
+            except Exception:
+                pass
+        st = json.loads((dest / "study.json").read_text("utf-8"))
+        self.studies[sid] = st
+        return st
+
     def get(self, sid: str) -> dict:
         st = self.studies.get(sid)
         if st is None:
             raise ApiError(404, "study not found")
         return st
 
+    def get_or_pull(self, sid: str) -> dict:
+        if sid in self.studies:
+            return self.studies[sid]
+        if sid in self._remote or self._sync_token():
+            return self.pull_from_cloud(sid)
+        raise ApiError(404, "study not found")
+
+    def save_now(self, sid: str) -> dict:
+        """Explicitly save study, paper, and Lantern explanations to disk and mirror to HF cloud if linked."""
+        st = self.get_or_pull(sid)
+        self._save(st)
+        d = self._dir(sid)
+        if sid in self._explains:
+            (d / "explains.json").write_text(json.dumps(self._explains[sid], ensure_ascii=False), encoding="utf-8")
+        mirrored = self._cloud_mirror(st)
+        cl = self._cloud_status()
+        return {"ok": True, "id": sid, "saved_local": True, "in_cloud": mirrored or (sid in self._remote), "cloud": cl}
+
     def list(self) -> list[dict]:
-        out = sorted(self.studies.values(), key=lambda s: s.get("created_ts", 0), reverse=True)
-        return [{k: s.get(k) for k in ("id", "title", "status", "created_ts")}
-                | {"guides": {g: v.get("state") for g, v in s.get("guides", {}).items()}} for s in out]
+        merged: dict[str, dict] = {}
+        for sid, r in self._remote.items():
+            merged[sid] = {**r, "in_cloud": True, "on_box": False}
+        for sid, s in self.studies.items():
+            merged[sid] = {**merged.get(sid, {}), **self._summary(s), "on_box": True, "in_cloud": sid in self._remote}
+        return sorted(merged.values(), key=lambda s: s.get("created_ts", 0), reverse=True)
 
     # ------------------------------------------------------------ REST actions
 
@@ -362,11 +535,19 @@ class StudyManager:
         return st
 
     async def delete(self, sid: str) -> None:
-        await self.stop(sid)
-        self.studies.pop(sid, None)
+        in_local = sid in self.studies
+        in_remote = sid in self._remote
+        if not in_local and not in_remote:
+            raise ApiError(404, "study not found")
+        if in_local:
+            await self.stop(sid)
+            self.studies.pop(sid, None)
+        self._remote.pop(sid, None)
         self._papers.pop(sid, None)
         self._explains.pop(sid, None)
         shutil.rmtree(self._dir(sid), ignore_errors=True)
+        if in_remote:
+            self._cloud_delete(sid)
 
     # ------------------------------------------------------------ fetch, then the guides start
 
@@ -386,6 +567,7 @@ class StudyManager:
             st["title"] = short(paper["title"], 120)
             st["status"], st["note"] = "ready", ""
             self._save(st)
+            self._cloud_mirror(st)
         except asyncio.CancelledError:
             st["status"], st["error"], st["note"] = "failed", "stopped while getting the paper", ""
             self._save(st)
@@ -422,6 +604,7 @@ class StudyManager:
         finally:
             g["ended_ts"] = now()
             self._save(st)
+            self._cloud_mirror(st)
 
     # ------------------------------------------------------------ models
 
@@ -727,6 +910,8 @@ class StudyManager:
             if self._dir(st["id"]).is_dir():
                 (self._dir(st["id"]) / "explains.json").write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
             st["guides"]["lantern"]["extra"] = {"explained": len(cache)}
+            self._save(st)
+            self._cloud_mirror(st)
             return text
         finally:
             self.explaining.pop((st["id"], i), None)
@@ -769,6 +954,180 @@ class StudyManager:
                 + "\nTHE PAPER (shortened):\n\n" + self._body(st, 16000) + "\n\n=== END OF THE PAPER ===\n" + here
                 + f"\nTHE LEARNER ASKS: {q.strip()[:1200]}\n\n{ASK_TASK}")
         return {"guide": guide, "answer": await self._ask(st, guide, user, 500, "ask")}
+
+    # ------------------------------------------------------------ offline export (Markdown + standalone HTML)
+
+    def render_markdown(self, sid: str) -> str:
+        st = self.get_or_pull(sid)
+        p = st.get("paper") or {}
+        try:
+            paper = self.paper(sid)
+        except ApiError:
+            paper = {"sections": [], "paras": []}
+        explains = self._explained(sid)
+        title = p.get("title") or st.get("title") or "Research Paper"
+        lines = [f"# {title}", ""]
+        if p.get("authors"):
+            lines.append(f"**Authors:** {', '.join(p['authors'])}")
+        if p.get("url"):
+            lines.append(f"**Source:** {p['url']}")
+        if st.get("question"):
+            lines.append(f"**Reader's Question:** {st['question']}")
+        if p.get("n_words"):
+            lines.append(f"**Length:** {p['n_words']:,} words · {p.get('n_paras', 0)} paragraphs")
+        lines.append("")
+        if p.get("abstract"):
+            lines.extend(["## Abstract", "", p["abstract"], ""])
+
+        for gid in ("atlas", "vernier", "horizon"):
+            g = (st.get("guides") or {}).get(gid) or {}
+            tour = g.get("tour") or []
+            if not tour:
+                continue
+            lines.extend([f"## {NAMES[gid]} — {ROLES[gid].capitalize()}", ""])
+            for stop in tour:
+                stitle = stop.get("title") or ""
+                if stitle:
+                    lines.append(f"### {stitle}")
+                kind = stop.get("kind") or "text"
+                if kind == "value":
+                    lines.append(f"- **Value:** `{stop.get('value', '')}` — {stop.get('what', '')}")
+                    if stop.get("compare"):
+                        lines.append(f"- **Compared with:** {stop['compare']}")
+                    if stop.get("say"):
+                        lines.append("")
+                        lines.append(stop["say"])
+                elif kind == "idea":
+                    if stop.get("say"):
+                        lines.append(stop["say"])
+                    if stop.get("why"):
+                        lines.append(f"- **Why it could work:** {stop['why']}")
+                    if stop.get("try"):
+                        lines.append(f"- **Smallest test:** {stop['try']}")
+                elif kind == "list":
+                    for item in stop.get("items") or []:
+                        lines.append(f"- {item}")
+                elif kind == "fixes":
+                    for item in stop.get("items") or []:
+                        lines.append(f"- **Limit:** {item.get('limit', '')} → **Workaround:** {item.get('fix', '')}")
+                elif kind == "papers":
+                    for item in stop.get("items") or []:
+                        meta = " · ".join(x for x in (item.get("date"), ", ".join(item.get("authors") or [])) if x)
+                        lines.append(f"- [{item.get('title', 'Paper')}]({item.get('url', '')})" + (f" ({meta})" if meta else ""))
+                        if item.get("why"):
+                            lines.append(f"  - {item['why']}")
+                else:
+                    if stop.get("say"):
+                        lines.append(stop["say"])
+                if stop.get("quote"):
+                    lines.append(f"\n> \"{stop['quote']}\"")
+                lines.append("")
+
+        if explains:
+            lines.extend([f"## Lantern — Paragraph-by-Paragraph Notes ({len(explains)} explained)", ""])
+            paras_by_i = {x["i"]: x for x in (paper.get("paras") or [])}
+            for k in sorted(explains.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+                pi = int(k) if str(k).isdigit() else -1
+                para = paras_by_i.get(pi)
+                lines.append(f"### Paragraph {pi + 1}")
+                if para and para.get("text"):
+                    lines.append(f"> {para['text']}")
+                    lines.append("")
+                lines.append(str(explains[k]))
+                lines.append("")
+        return "\n".join(lines).strip() + "\n"
+
+    def render_html(self, sid: str) -> str:
+        st = self.get_or_pull(sid)
+        p = st.get("paper") or {}
+        md = self.render_markdown(sid)
+        title = html_lib.escape(p.get("title") or st.get("title") or "Research Paper")
+        # Render clean readable standalone HTML from the structured study
+        body_parts = [f"<h1>{title}</h1>"]
+        meta_bits = []
+        if p.get("authors"):
+            meta_bits.append(html_lib.escape(", ".join(p["authors"])))
+        if p.get("url"):
+            u = html_lib.escape(p["url"])
+            meta_bits.append(f'<a href="{u}" target="_blank" rel="noopener">{u}</a>')
+        if meta_bits:
+            body_parts.append(f'<p class="meta">{" · ".join(meta_bits)}</p>')
+        if p.get("abstract"):
+            body_parts.append(f'<section class="card"><h2>Abstract</h2><p>{html_lib.escape(p["abstract"])}</p></section>')
+
+        for gid, color in (("atlas", "#52A9FF"), ("vernier", "#3DD68C"), ("horizon", "#FF6BB5")):
+            g = (st.get("guides") or {}).get(gid) or {}
+            tour = g.get("tour") or []
+            if not tour:
+                continue
+            cards = [f'<section class="card" style="border-top:3px solid {color}"><h2>{NAMES[gid]} — {html_lib.escape(ROLES[gid])}</h2>']
+            for stop in tour:
+                cards.append(f'<div class="stop"><h3>{html_lib.escape(stop.get("title") or "")}</h3>')
+                kind = stop.get("kind") or "text"
+                if kind == "value":
+                    cards.append(f'<div class="val"><strong>{html_lib.escape(stop.get("value") or "")}</strong> — {html_lib.escape(stop.get("what") or "")}</div>')
+                    if stop.get("compare"):
+                        cards.append(f'<p class="dim">Compared with: {html_lib.escape(stop["compare"])}</p>')
+                    if stop.get("say"):
+                        cards.append(f'<p>{html_lib.escape(stop["say"])}</p>')
+                elif kind == "idea":
+                    if stop.get("say"):
+                        cards.append(f'<p>{html_lib.escape(stop["say"])}</p>')
+                    if stop.get("why"):
+                        cards.append(f'<p class="dim"><b>Why it could work:</b> {html_lib.escape(stop["why"])}</p>')
+                    if stop.get("try"):
+                        cards.append(f'<p class="dim"><b>Smallest test:</b> {html_lib.escape(stop["try"])}</p>')
+                elif kind == "list":
+                    cards.append("<ul>" + "".join(f"<li>{html_lib.escape(str(x))}</li>" for x in (stop.get("items") or [])) + "</ul>")
+                elif kind == "fixes":
+                    cards.append("<ul>" + "".join(f"<li><b>{html_lib.escape(x.get('limit',''))}</b> → {html_lib.escape(x.get('fix',''))}</li>" for x in (stop.get("items") or [])) + "</ul>")
+                elif kind == "papers":
+                    cards.append("<ul>" + "".join(f'<li><a href="{html_lib.escape(x.get("url",""))}" target="_blank" rel="noopener">{html_lib.escape(x.get("title",""))}</a> — {html_lib.escape(x.get("why",""))}</li>' for x in (stop.get("items") or [])) + "</ul>")
+                elif stop.get("say"):
+                    cards.append(f'<p>{html_lib.escape(stop["say"])}</p>')
+                if stop.get("quote"):
+                    cards.append(f'<blockquote>{html_lib.escape(stop["quote"])}</blockquote>')
+                cards.append("</div>")
+            cards.append("</section>")
+            body_parts.append("\n".join(cards))
+
+        explains = self._explained(sid)
+        if explains:
+            try:
+                paper = self.paper(sid)
+            except ApiError:
+                paper = {"paras": []}
+            paras_by_i = {x["i"]: x for x in (paper.get("paras") or [])}
+            lparts = ['<section class="card" style="border-top:3px solid #FFB224"><h2>Lantern — Explained Paragraphs</h2>']
+            for k in sorted(explains.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+                pi = int(k) if str(k).isdigit() else -1
+                para = paras_by_i.get(pi)
+                lparts.append(f'<div class="stop"><h3>Paragraph {pi + 1}</h3>')
+                if para and para.get("text"):
+                    lparts.append(f'<blockquote>{html_lib.escape(para["text"])}</blockquote>')
+                lparts.append(f'<pre class="md">{html_lib.escape(str(explains[k]))}</pre></div>')
+            lparts.append("</section>")
+            body_parts.append("\n".join(lparts))
+
+        raw_md_b64 = html_lib.escape(md)
+        return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} — Sabha Study</title>
+<style>
+:root{{--bg:#0b0c10;--card:#13151d;--ink:#f3f4f7;--dim:#9ea3b0;--line:#252836;--link:#6bb6ff}}
+@media(prefers-color-scheme:light){{:root{{--bg:#f6f7f9;--card:#fff;--ink:#111319;--dim:#5b6070;--line:#e3e5ec;--link:#1d6de0}}}}
+body{{margin:0;padding:28px 18px 80px;background:var(--bg);color:var(--ink);font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}}
+main{{max-width:860px;margin:0 auto}} h1{{font-size:clamp(24px,4vw,36px);line-height:1.18;margin:0 0 10px}}
+.meta{{color:var(--dim);font-size:14px;margin:0 0 22px}} a{{color:var(--link)}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:0 0 18px}}
+.card h2{{margin:0 0 12px;font-size:20px}} .stop{{padding:12px 0;border-top:1px solid var(--line)}} .stop:first-of-type{{border-top:0;padding-top:0}}
+.stop h3{{margin:0 0 6px;font-size:16.5px}} .val strong{{font-size:24px;color:#3DD68C}} .dim{{color:var(--dim);font-size:14px}}
+blockquote{{margin:8px 0;padding:8px 14px;border-left:3px solid var(--line);color:var(--dim);font-style:italic}}
+pre.md{{white-space:pre-wrap;font:14.5px/1.6 inherit;margin:8px 0 0}}
+</style></head><body><main>
+{"".join(body_parts)}
+<details class="card"><summary>Raw Markdown</summary><pre class="md">{raw_md_b64}</pre></details>
+</main></body></html>"""
 
     # ------------------------------------------------------------ mock guides (demo, no GPU)
 
@@ -815,17 +1174,53 @@ def add_routes(router, hub_of, body_of) -> None:
         return hub_of(request).study
 
     async def list_(request):
-        return web.json_response({"studies": mgr(request).list()})
+        m = mgr(request)
+        if m._remote_ts == 0 and m._sync_token() and not getattr(m.hub.cfg, "demo", False):
+            await asyncio.to_thread(m.refresh_cloud, False)
+        return web.json_response({"studies": m.list(), "cloud": m._cloud_status()})
+
+    async def sync_(request):
+        m = mgr(request)
+        cl = await asyncio.to_thread(m.refresh_cloud, True)
+        return web.json_response({"studies": m.list(), "cloud": cl})
 
     async def create(request):
         return web.json_response(mgr(request).create(await body_of(request)))
 
     async def get_(request):
-        return web.json_response(mgr(request).get(request.match_info["id"]))
+        return web.json_response(await asyncio.to_thread(mgr(request).get_or_pull, request.match_info["id"]))
 
     async def paper(request):
-        p = mgr(request).paper(request.match_info["id"])
-        return web.json_response({"sections": p["sections"], "paras": p["paras"]})
+        m = mgr(request)
+        sid = request.match_info["id"]
+        await asyncio.to_thread(m.get_or_pull, sid)
+        p = m.paper(sid)
+        return web.json_response({"sections": p["sections"], "paras": p["paras"], "explains": m._explained(sid)})
+
+    async def save_(request):
+        return web.json_response(await asyncio.to_thread(mgr(request).save_now, request.match_info["id"]))
+
+    async def export_md(request):
+        m = mgr(request)
+        sid = request.match_info["id"]
+        st = await asyncio.to_thread(m.get_or_pull, sid)
+        md = await asyncio.to_thread(m.render_markdown, sid)
+        safe = re.sub(r"[^A-Za-z0-9._\-]+", "_", st.get("title") or sid).strip("_") or sid
+        headers = {"Cache-Control": "no-cache"}
+        if request.query.get("download") == "1":
+            headers["Content-Disposition"] = f'attachment; filename="{safe}-study.md"'
+        return web.Response(text=md, content_type="text/markdown", charset="utf-8", headers=headers)
+
+    async def export_html(request):
+        m = mgr(request)
+        sid = request.match_info["id"]
+        st = await asyncio.to_thread(m.get_or_pull, sid)
+        doc = await asyncio.to_thread(m.render_html, sid)
+        safe = re.sub(r"[^A-Za-z0-9._\-]+", "_", st.get("title") or sid).strip("_") or sid
+        headers = {"Cache-Control": "no-cache"}
+        if request.query.get("download") == "1":
+            headers["Content-Disposition"] = f'attachment; filename="{safe}-study.html"'
+        return web.Response(text=doc, content_type="text/html", charset="utf-8", headers=headers)
 
     async def explain(request):
         return web.json_response(await mgr(request).explain(request.match_info["id"], await body_of(request)))
@@ -844,9 +1239,13 @@ def add_routes(router, hub_of, body_of) -> None:
         return web.json_response({"ok": True})
 
     router.add_get("/api/studies", list_)
+    router.add_post("/api/studies/sync", sync_)
     router.add_post("/api/studies", create)
     router.add_get("/api/studies/{id}", get_)
     router.add_get("/api/studies/{id}/paper", paper)
+    router.add_post("/api/studies/{id}/save", save_)
+    router.add_get("/api/studies/{id}/export.md", export_md)
+    router.add_get("/api/studies/{id}/export.html", export_html)
     router.add_post("/api/studies/{id}/explain", explain)
     router.add_post("/api/studies/{id}/ask", ask)
     router.add_post("/api/studies/{id}/guides/{g}/run", run)

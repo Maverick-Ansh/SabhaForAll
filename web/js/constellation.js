@@ -174,7 +174,7 @@ function buildLens(groups, rels, blockGroup) {
 
 // ---------------------------------------------------------------- component
 
-export function createConstellation({ art, search = '', onJumpBlock, ask }) {
+export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, ask }) {
   let A = art;
   let blocks = [], blockById = new Map(), cellsByIdx = new Map(), rels = [], mbs = [], mbById = new Map();
   let lenses = { systems: null, files: null };
@@ -281,6 +281,24 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
   const askClear = h('button.se-ask-x', { hidden: true, title: 'Clear', onclick: () => clearAsk() }, icon('x', 13));
   const askGo = h('button.se-ask-go', { title: 'Ask', onclick: () => runAsk() }, icon('spark', 14));
   const zoomLbl = h('span.se-zoom-l', null, '60%');
+  const isPhone = () => matchMedia('(max-width: 760px)').matches;
+  let legendOpen = !isPhone(); // hidden by default on phones so graphs stay 100% clear
+  let fullScreen = false;
+  const legendBtn = h('button', {
+    class: 'se-ic wide' + (legendOpen ? ' on' : ''),
+    title: 'Show or hide link legend',
+    onclick: () => { legendOpen = !legendOpen; legend.hidden = !legendOpen; legendBtn.classList.toggle('on', legendOpen); },
+  }, 'Legend');
+  const fullBtn = h('button.se-ic.wide', {
+    title: 'Expand map fullscreen',
+    onclick: () => {
+      fullScreen = !fullScreen;
+      el.classList.toggle('se-full', fullScreen);
+      fullBtn.classList.toggle('on', fullScreen);
+      fullBtn.textContent = fullScreen ? 'Exit' : 'Full';
+      setTimeout(() => { resize(); fitAll(true); }, 60);
+    },
+  }, 'Full');
   const bar = h('div.se-bar', null,
     h('div.se-seg', null, lensBtns.systems, lensBtns.files),
     h('div.se-ask', null, icon('search', 14), askIn, askClear, askGo),
@@ -288,8 +306,10 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
       h('button.se-ic', { title: 'Zoom out (-)', onclick: () => zoomBy(1 / 1.5) }, '−'),
       zoomLbl,
       h('button.se-ic', { title: 'Zoom in (+)', onclick: () => zoomBy(1.5) }, '+'),
-      h('button.se-ic.wide', { title: 'Fit everything (0)', onclick: () => fitAll() }, 'Fit')));
-  const legend = h('div.se-legend');
+      h('button.se-ic.wide', { title: 'Fit everything (0)', onclick: () => fitAll() }, 'Fit'),
+      legendBtn,
+      fullBtn));
+  const legend = h('div.se-legend', { hidden: !legendOpen });
   const hud = h('div.se-hud', null, 'Scroll or pinch to zoom · drag to move · click a block to trace it');
   const mini = h('canvas.se-mini', { width: 180, height: 120, title: 'Overview: click to move there' });
   const insp = h('aside.se-insp', { hidden: true });
@@ -898,6 +918,12 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
   let drag = null;
   let pinch = null;
   let moved = false;
+  let downAt = 0;
+  let peeking = false;
+  function setPeek(on) {
+    peeking = !!on;
+    stage.classList.toggle('se-peeking', peeking);
+  }
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
     userMoved = true;
@@ -921,6 +947,8 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     fly = null; goal = null; vel = null;
     moved = false;
+    downAt = performance.now();
+    if (!insp.hidden) setPeek(true);
     if (pointers.size === 2) {
       const [p, q] = Array.from(pointers.values());
       pinch = { d: Math.hypot(p.x - q.x, p.y - q.y), z: cam.z, cx: (p.x + q.x) / 2, cy: (p.y + q.y) / 2, cam: { ...cam } };
@@ -968,6 +996,8 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
   const end = (e) => {
     const r = canvas.getBoundingClientRect();
     pointers.delete(e.pointerId);
+    const wasPeeking = peeking;
+    if (pointers.size === 0 && peeking) setPeek(false);
     if (pinch) { if (pointers.size < 2) pinch = null; return; }
     canvas.style.cursor = 'grab';
     if (drag && moved && drag.hist.length >= 2) {
@@ -976,8 +1006,10 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
       if (performance.now() - b.t < 80) vel = { x: ((b.x - a.x) / dt) * 1000 / cam.z, y: ((b.y - a.y) / dt) * 1000 / cam.z };
     }
     const wasDrag = moved;
+    const heldMs = performance.now() - downAt;
     drag = null;
     if (wasDrag || e.type === 'pointercancel') return;
+    if (wasPeeking && heldMs >= 180) return; // held to peek at the graph: keep the inspector open when finger lifts
     const hv = hit(e.clientX - r.left, e.clientY - r.top);
     if (askHits && !hv) { clearAsk(); return; }
     select(hv);
@@ -1098,6 +1130,7 @@ export function createConstellation({ art, search = '', onJumpBlock, ask }) {
       b.codebase_role ? h('p.se-insp-p.dim', null, b.codebase_role) : null,
       h('div.se-acts', null,
         h('button.btn.brand.sm', { onclick: () => onJumpBlock && onJumpBlock(b.id) }, 'Open in code'),
+        onAddIdea ? h('button.btn.ghost.sm', { onclick: () => onAddIdea(b) }, '+ Write idea') : null,
         h('button.btn.ghost.sm', { onclick: () => fitBlocks(neighbors(b.id), 1.6) }, 'Zoom to its links')),
       ins.length ? h('div.se-sec', null, h('div.se-sec-h', null, `Gets from (${ins.length})`),
         ...ins.map((r) => h('div.se-rel', null, chipFor(r.from, (KIND[r.kind] || KIND.feeds).verb, r.kind), r.why ? h('div.se-why', null, r.why, h('span.se-src', null, ' · ' + src(r))) : null))) : null,

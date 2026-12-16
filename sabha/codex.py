@@ -756,6 +756,7 @@ class CodexManager:
                 "blocks": len(art.get("blocks") or []),
                 "multiblocks": len(art.get("multiblocks") or []),
                 "relations": len(art.get("relations") or []),
+                "notes": len(art.get("notes") or []),
             },
             "repo": (doc.get("repo") or {}).get("url") or "",
             "files": len((doc.get("repo") or {}).get("files") or []),
@@ -805,6 +806,21 @@ class CodexManager:
         if hp.is_file():
             items[f"codex/{cid}/artifact.html"] = hp
         sync.mirror_later(items, f"sabha codex: {art.get('title') or cid}")
+
+    def _cloud_delete(self, cid: str) -> None:
+        """Remove a deleted Codex job from the HF cloud archive and update codex/index.json."""
+        if self.hub.cfg.demo:
+            return
+        sync = self._sync()
+        if not sync or not sync.token():
+            return
+        index_rows = sorted(self._remote.values(), key=lambda x: -(x.get("created") or 0))
+        paths = [f"codex/{cid}/meta.json", f"codex/{cid}/artifact.json", f"codex/{cid}/artifact.html"]
+        extra = {"codex/index.json": json.dumps(index_rows, indent=1, ensure_ascii=False).encode("utf-8")}
+        if hasattr(sync, "delete_paths_later"):
+            sync.delete_paths_later(paths, extra_adds=extra, message=f"sabha codex: remove {cid}")
+        else:
+            sync.mirror_later(extra, f"sabha codex: remove {cid}")
 
     def refresh_cloud(self, force: bool = False) -> dict:
         """Fetch codex/index.json from the owner's private HF dataset (cached 90s)."""
@@ -908,6 +924,7 @@ class CodexManager:
         art = self.jobs.get(cid)
         if art is None:
             raise ApiError(404, "no such codex job")
+        art.setdefault("notes", [])
         return {**art, "has_html": self._html_path(cid).is_file(), "on_box": True, "in_cloud": cid in self._remote}
 
     def get_or_pull(self, cid: str) -> dict:
@@ -938,8 +955,14 @@ class CodexManager:
             ]
         except Exception:
             pass
+        studies_list = []
+        try:
+            studies_list = self.hub.study.list() or []
+        except Exception:
+            pass
         return {
             "codex": codex_list["jobs"],
+            "studies": studies_list,
             "desk": desk_jobs,
             "research": research_lib,
             "drive": drive_files[:30],
@@ -1073,6 +1096,7 @@ class CodexManager:
             "multiblocks": [],        # list of nested Multi-Blocks (Pass 2)
             "relations": [],          # list of cross-block relationships (Pass 2 + Pass 3)
             "architecture": None,     # global headline, summary, layers (Pass 2)
+            "notes": [],              # reader's anchored ideas/change notes for frontier AI export
             "pass1_done_cells": [],   # checkpoint for resume
             "pass1_state": "",        # rolling forward-pass state
             "pass2_done": False,
@@ -1141,14 +1165,330 @@ class CodexManager:
         return self._summary(art)
 
     async def delete(self, cid: str) -> None:
-        if cid not in self.jobs:
+        in_local = cid in self.jobs
+        in_remote = cid in self._remote
+        if not in_local and not in_remote:
             raise ApiError(404, "no such codex job")
-        self.stop(cid)
-        self.jobs.pop(cid, None)
+        self.cancel_flags.add(cid)
+        et = self.explain_tasks.pop(cid, None)
+        if et and not et.done():
+            et.cancel()
+        if in_local:
+            self.stop(cid)
+            self.jobs.pop(cid, None)
+        self._remote.pop(cid, None)
         d = self._job_dir(cid)
         if d.is_dir():
             await asyncio.to_thread(shutil.rmtree, d, True)
+        if in_remote:
+            self._cloud_delete(cid)
         self.hub.bus.emit("codex.removed", {"id": cid}, ephemeral=True)
+
+    # ---------------------------------------------------------------- remove / clear code explanations
+
+    def clear_explanations(self, cid: str, cells: list | None = None) -> dict:
+        """Remove line explanations for specific cells (files) or the entire analysis."""
+        art = self.jobs.get(cid)
+        if art is None:
+            raise ApiError(404, "no such codex job")
+        et = self.explain_tasks.pop(cid, None)
+        if et and not et.done():
+            et.cancel()
+        all_cells = art["doc"].get("cells") or []
+        idx = {c["index"]: c for c in all_cells}
+        if cells:
+            target_idxs = {int(x) for x in cells if str(x).isdigit() and int(x) in idx}
+        else:
+            target_idxs = set(idx.keys())
+        if not target_idxs:
+            raise ApiError(400, "no matching files or cells to clear")
+        lex = art.setdefault("line_explanations", {})
+        removed = 0
+        for ci in target_idxs:
+            c = idx[ci]
+            c["explain"] = False
+            for ln in c.get("lines") or []:
+                if lex.pop(str(ln["n"]), None) is not None:
+                    removed += 1
+        for f in (art["doc"].get("repo") or {}).get("files") or []:
+            fcells = f.get("cells") or []
+            if fcells and all(ci in target_idxs for ci in fcells):
+                f["mode"] = "map"
+        q = [ci for ci in (art.get("explain_queue") or []) if ci not in target_idxs]
+        art["explain_queue"] = q
+        ag = art["agents"]["line_explainer"]
+        ag["total"] = self._explain_total(art)
+        ag["done"] = len(lex)
+        art["doc"]["stats"]["explain_lines"] = ag["total"]
+        if ag["total"] == 0:
+            ag["status"] = "off"
+            ag["detail"] = "Explanations removed. Open any file and tap Explain every line to add them back."
+        else:
+            ag["status"] = "done" if ag["done"] >= ag["total"] else ag.get("status", "done")
+            ag["detail"] = f"{ag['done']:,}/{ag['total']:,} lines explained"
+        self._save(art)
+        self._cloud_mirror(art)
+        return {**self._summary(art), "removed": removed}
+
+    # ---------------------------------------------------------------- anchored codebase ideas & frontier export
+
+    def _snippet_for(self, art: dict, *, file_path: str = "", line_start: int | None = None,
+                     line_end: int | None = None, global_line: int | None = None,
+                     block_id: str = "") -> dict:
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        is_repo = doc.get("source_type") == "repo"
+        blocks = art.get("blocks") or []
+        mbs = {m["id"]: m for m in (art.get("multiblocks") or [])}
+        blk = next((b for b in blocks if b["id"] == block_id), None) if block_id else None
+        cell = None
+        if blk is not None:
+            cell = next((c for c in cells if c["index"] == blk.get("cell_index")), None)
+        if cell is None and global_line is not None:
+            cell = next((c for c in cells if c["start_line"] <= global_line <= c["end_line"]), None)
+        if cell is None and file_path:
+            cell = next((c for c in cells if (c.get("path") or c.get("label")) == file_path), None)
+
+        resolved_file = file_path or ((cell.get("path") or cell.get("label")) if cell else "")
+        lang = (cell.get("language") if cell else "") or ""
+        off = (cell["start_line"] - 1) if (cell and is_repo) else 0
+
+        gs, ge = None, None
+        if global_line is not None:
+            gs = ge = int(global_line)
+        elif blk is not None and line_start is None:
+            gs, ge = int(blk["start_line"]), int(blk["end_line"])
+        elif cell is not None and line_start is not None:
+            ls = int(line_start)
+            le = int(line_end if line_end is not None else ls)
+            gs, ge = ls + off, le + off
+        if blk is None and gs is not None:
+            blk = next((b for b in blocks if b["start_line"] <= gs <= b["end_line"]), None)
+        if cell is None and blk is not None:
+            cell = next((c for c in cells if c["index"] == blk.get("cell_index")), None)
+            if cell:
+                resolved_file = resolved_file or (cell.get("path") or cell.get("label") or "")
+                lang = lang or (cell.get("language") or "")
+                off = (cell["start_line"] - 1) if is_repo else 0
+
+        local_s = (gs - off) if gs is not None else line_start
+        local_e = (ge - off) if ge is not None else line_end
+        snippet = ""
+        if cell is not None and gs is not None and ge is not None:
+            ctx_pad = 2 if (ge - gs) <= 6 else 1
+            win_s = max(cell["start_line"], gs - ctx_pad)
+            win_e = min(cell["end_line"], min(ge + ctx_pad, gs + 28))
+            rows = []
+            for ln in cell.get("lines") or []:
+                n = ln["n"]
+                if win_s <= n <= win_e:
+                    mark = ">>>" if gs <= n <= ge else "   "
+                    rows.append(f"{mark} {n - off:4d} | {ln['text']}")
+            if ge > win_e:
+                rows.append(f"    ... ({ge - win_e} more lines in block)")
+            snippet = "\n".join(rows)
+
+        mb = mbs.get(blk.get("multiblock_id") or "") if blk else None
+        return {
+            "file": resolved_file,
+            "lang": lang,
+            "line_start": local_s,
+            "line_end": local_e,
+            "global_line": gs,
+            "block_id": blk["id"] if blk else "",
+            "block_title": blk.get("title") or "" if blk else "",
+            "block_purpose": blk.get("core_purpose") or "" if blk else "",
+            "system_title": mb.get("title") or "" if mb else "",
+            "code_snippet": snippet,
+        }
+
+    def list_notes(self, cid: str) -> dict:
+        art = self.get_or_pull(cid)
+        return {"id": cid, "title": art.get("title") or "", "notes": list(art.get("notes") or [])}
+
+    def add_note(self, cid: str, body: dict) -> dict:
+        art = self.jobs.get(cid)
+        if art is None:
+            art = self.get_or_pull(cid)
+            art = self.jobs[cid]
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise ApiError(400, "write an idea or note first")
+        scope = str(body.get("scope") or "codebase").strip().lower()
+        if scope not in ("line", "block", "file", "codebase"):
+            scope = "codebase"
+        kind = str(body.get("kind") or "idea").strip().lower()
+        if kind not in ("idea", "change", "bug", "question"):
+            kind = "idea"
+        def _opt_int(v):
+            try:
+                return int(v) if v is not None and str(v).strip() != "" else None
+            except (TypeError, ValueError):
+                return None
+        ctx = self._snippet_for(
+            art,
+            file_path=str(body.get("file") or "").strip(),
+            line_start=_opt_int(body.get("line_start")),
+            line_end=_opt_int(body.get("line_end")),
+            global_line=_opt_int(body.get("global_line")),
+            block_id=str(body.get("block_id") or "").strip(),
+        )
+        note = {
+            "id": new_id("nt"),
+            "created": now(),
+            "updated": now(),
+            "scope": scope,
+            "kind": kind,
+            "text": text[:6000],
+            **ctx,
+        }
+        art.setdefault("notes", []).append(note)
+        self._save(art)
+        self._cloud_mirror(art)
+        return note
+
+    def update_note(self, cid: str, nid: str, body: dict) -> dict:
+        art = self.jobs.get(cid)
+        if art is None:
+            raise ApiError(404, "no such codex job")
+        note = next((n for n in (art.get("notes") or []) if n.get("id") == nid), None)
+        if note is None:
+            raise ApiError(404, "no such note")
+        if "text" in body:
+            t = str(body.get("text") or "").strip()
+            if not t:
+                raise ApiError(400, "note text cannot be empty")
+            note["text"] = t[:6000]
+        if "kind" in body and str(body["kind"]).lower() in ("idea", "change", "bug", "question"):
+            note["kind"] = str(body["kind"]).lower()
+        note["updated"] = now()
+        self._save(art)
+        self._cloud_mirror(art)
+        return note
+
+    def delete_note(self, cid: str, nid: str) -> None:
+        art = self.jobs.get(cid)
+        if art is None:
+            raise ApiError(404, "no such codex job")
+        notes = art.get("notes") or []
+        before = len(notes)
+        art["notes"] = [n for n in notes if n.get("id") != nid]
+        if len(art["notes"]) == before:
+            raise ApiError(404, "no such note")
+        self._save(art)
+        self._cloud_mirror(art)
+
+    def render_ideas_markdown(self, art: dict) -> str:
+        """Render a frontier-AI-ready marked Markdown change/idea spec anchored to exact files, blocks & lines."""
+        doc = art.get("doc") or {}
+        repo = doc.get("repo") or {}
+        arch = art.get("architecture") or {}
+        notes = art.get("notes") or []
+        by_block = {b["id"]: b for b in (art.get("blocks") or [])}
+        kind_tag = {"idea": "IDEA", "change": "CHANGE", "bug": "BUG", "question": "QUESTION"}
+
+        lines = [f"# Codebase Change & Idea Spec — {art.get('title') or doc.get('title') or 'Codebase'}", ""]
+        lines.append("> Generated from **Sabha Code Codex**. Each item below is anchored to its exact file, line span, block, and code context so you can hand this document directly to a frontier coding model to plan and apply the changes.")
+        lines.append("")
+        lines.append("## Codebase Context")
+        if repo.get("url"):
+            lines.append(f"- **Repository:** {repo['url']}")
+        if repo.get("ref") or repo.get("sha"):
+            lines.append(f"- **Ref / Commit:** `{repo.get('ref') or ''}` @ `{str(repo.get('sha') or '')[:12]}`")
+        stats = doc.get("stats") or {}
+        lines.append(f"- **Analyzed Scope:** {stats.get('files') or stats.get('cells') or 0} files/cells · {stats.get('total_lines') or 0:,} lines · {len(art.get('blocks') or [])} blocks · {len(art.get('multiblocks') or [])} systems")
+        if arch.get("headline"):
+            lines.append(f"- **Architecture:** {arch['headline']}")
+        if arch.get("summary"):
+            lines.append("")
+            lines.append(arch["summary"])
+        lines.append("")
+
+        if not notes:
+            lines.append("## Marked Ideas")
+            lines.append("")
+            lines.append("_No ideas have been written for this codebase yet._")
+            return "\n".join(lines) + "\n"
+
+        # Group: codebase-wide first, then by file path
+        grouped: dict[str, list[dict]] = {}
+        for n in notes:
+            key = n.get("file") or "(Codebase-wide)"
+            grouped.setdefault(key, []).append(n)
+
+        lines.append(f"## Index of Marked Items ({len(notes)})")
+        lines.append("")
+        idx_num = 1
+        ordered_groups = sorted(grouped.items(), key=lambda kv: ("" if kv[0] == "(Codebase-wide)" else kv[0]))
+        for grp, items in ordered_groups:
+            for n in items:
+                tag = kind_tag.get(n.get("kind") or "idea", "IDEA")
+                loc = grp
+                if n.get("line_start") is not None:
+                    le = n.get("line_end")
+                    span = f"L{n['line_start']}" if (le is None or le == n["line_start"]) else f"L{n['line_start']}–L{le}"
+                    loc += f" ({span})"
+                if n.get("block_id"):
+                    loc += f" · {n['block_id']} {n.get('block_title') or ''}".rstrip()
+                first_line = (n.get("text") or "").splitlines()[0][:110]
+                lines.append(f"{idx_num}. **[{tag}]** `{loc}` — {first_line}")
+                idx_num += 1
+        lines.append("")
+
+        lines.append("## Detailed Marked Locations & Instructions")
+        lines.append("")
+        idx_num = 1
+        for grp, items in ordered_groups:
+            lines.append(f"### `{grp}`")
+            lines.append("")
+            for n in items:
+                tag = kind_tag.get(n.get("kind") or "idea", "IDEA")
+                meta_parts = [f"**Type:** `{tag}`", f"**Scope:** `{n.get('scope') or 'codebase'}`"]
+                if n.get("file"):
+                    meta_parts.append(f"**File:** `{n['file']}`")
+                if n.get("line_start") is not None:
+                    le = n.get("line_end")
+                    span = f"L{n['line_start']}" if (le is None or le == n["line_start"]) else f"L{n['line_start']}–L{le}"
+                    meta_parts.append(f"**Lines:** `{span}`")
+                if n.get("block_id"):
+                    meta_parts.append(f"**Block:** `{n['block_id']}` ({n.get('block_title') or ''})")
+                if n.get("system_title"):
+                    meta_parts.append(f"**System:** {n['system_title']}")
+                lines.append(f"#### {idx_num}. [{tag}] {n.get('block_title') or n.get('file') or 'Codebase Idea'}")
+                lines.append(" · ".join(meta_parts))
+                lines.append("")
+                lines.append("**Author's Idea / Requested Change:**")
+                for ln in (n.get("text") or "").splitlines():
+                    lines.append(f"> {ln}")
+                lines.append("")
+                if n.get("code_snippet"):
+                    lang = n.get("lang") or ""
+                    lines.append("**Anchored Code Context** (`>>>` marks the target line(s)):")
+                    lines.append(f"```{lang}")
+                    lines.append(n["code_snippet"])
+                    lines.append("```")
+                    lines.append("")
+                blk = by_block.get(n.get("block_id") or "")
+                if blk:
+                    if blk.get("core_purpose"):
+                        lines.append(f"- **Block purpose:** {blk['core_purpose']}")
+                    ups = [f"`{r['id']}` ({r['title']})" for r in (blk.get("upstream") or [])[:5]]
+                    dns = [f"`{r['id']}` ({r['title']})" for r in (blk.get("downstream") or [])[:5]]
+                    if ups:
+                        lines.append(f"- **Upstream dependencies:** {', '.join(ups)}")
+                    if dns:
+                        lines.append(f"- **Downstream consumers:** {', '.join(dns)}")
+                    lines.append("")
+                idx_num += 1
+
+        lines.append("## Instructions for Frontier Coding Model")
+        lines.append("")
+        lines.append("Please review each marked item above in its exact file, line span, and dependency context:")
+        lines.append("1. Verify the current implementation around every `>>>` anchor before editing.")
+        lines.append("2. Propose or apply concrete, minimal, clean changes addressing every `[CHANGE]`, `[IDEA]`, and `[BUG]` item.")
+        lines.append("3. Check listed upstream/downstream blocks so interfaces and invariants stay intact.")
+        lines.append("4. Answer any `[QUESTION]` items inline with concrete file/line references.")
+        return "\n".join(lines) + "\n"
 
     async def close(self) -> None:
         for t in list(self.explain_tasks.values()):
@@ -2528,6 +2868,10 @@ def add_routes(router, hub_of, body_of) -> None:
 
     async def archive_sync(request):
         await asyncio.to_thread(cx(request).refresh_cloud, True)
+        try:
+            await asyncio.to_thread(hub_of(request).study.refresh_cloud, True)
+        except Exception:
+            pass
         return web.json_response(await asyncio.to_thread(cx(request).archive_overview))
 
     async def codex_stop(request):
@@ -2539,6 +2883,35 @@ def add_routes(router, hub_of, body_of) -> None:
     async def codex_delete(request):
         await cx(request).delete(request.match_info["id"])
         return web.json_response({"ok": True})
+
+    async def codex_clear_explanations(request):
+        b = await body_of(request) if request.can_read_body else {}
+        return web.json_response(cx(request).clear_explanations(request.match_info["id"], (b or {}).get("cells")))
+
+    async def codex_notes_list(request):
+        return web.json_response(await asyncio.to_thread(cx(request).list_notes, request.match_info["id"]))
+
+    async def codex_notes_add(request):
+        b = await body_of(request)
+        return web.json_response(await asyncio.to_thread(cx(request).add_note, request.match_info["id"], b), status=201)
+
+    async def codex_notes_update(request):
+        b = await body_of(request)
+        return web.json_response(cx(request).update_note(request.match_info["id"], request.match_info["nid"], b))
+
+    async def codex_notes_delete(request):
+        cx(request).delete_note(request.match_info["id"], request.match_info["nid"])
+        return web.json_response({"ok": True})
+
+    async def codex_ideas_md(request):
+        mgr = cx(request)
+        art = await asyncio.to_thread(mgr.get_or_pull, request.match_info["id"])
+        md = mgr.render_ideas_markdown(art)
+        safe_title = re.sub(r"[^A-Za-z0-9._\-]+", "_", art.get("title") or art["id"]).strip("_") or art["id"]
+        headers = {"Cache-Control": "no-cache"}
+        if request.query.get("download") == "1":
+            headers["Content-Disposition"] = f'attachment; filename="{safe_title}-ideas.md"'
+        return web.Response(text=md, content_type="text/markdown", charset="utf-8", headers=headers)
 
     async def codex_html(request):
         mgr = cx(request)
@@ -2577,6 +2950,13 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/codex/{id}/find", codex_find)
     router.add_post("/api/codex/{id}/remap", codex_remap)
     router.add_post("/api/codex/{id}/explain", codex_explain)
+    router.add_post("/api/codex/{id}/explanations/clear", codex_clear_explanations)
+    router.add_delete("/api/codex/{id}/explanations", codex_clear_explanations)
+    router.add_get("/api/codex/{id}/notes", codex_notes_list)
+    router.add_post("/api/codex/{id}/notes", codex_notes_add)
+    router.add_patch("/api/codex/{id}/notes/{nid}", codex_notes_update)
+    router.add_delete("/api/codex/{id}/notes/{nid}", codex_notes_delete)
+    router.add_get("/api/codex/{id}/ideas.md", codex_ideas_md)
     router.add_delete("/api/codex/{id}", codex_delete)
     router.add_get("/api/codex/{id}/artifact.html", codex_html)
     router.add_get("/api/codex/{id}/artifact.json", codex_json)

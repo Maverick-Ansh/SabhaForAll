@@ -4,8 +4,9 @@
 // From GitHub you choose, file by file, Off, Overview (mapped) or Lines (mapped and explained line by line).
 
 import { h, icon, clear, replace } from './dom.js';
-import { get, post, del, enc, getToken } from './api.js';
+import { get, post, patch, del, enc, getToken } from './api.js';
 import { subscribe } from './store.js';
+import { toast } from './notify.js';
 import { createConstellation } from './constellation.js';
 
 const HUE_VAR = { sky: 'var(--sky)', mint: 'var(--mint)', lilac: 'var(--lilac)', sun: 'var(--sun)', rose: 'var(--rose)', coral: 'var(--coral)' };
@@ -29,9 +30,14 @@ export function createCodex() {
   let models = { deep: '', reader: '', same: false, demo: false };
   let selectedId = null;
   let art = null;
-  let subView = 'code'; // code | overview | relations | see
+  let subView = 'code'; // code | overview | relations | see | ideas
   let constellationInst = null;
   let search = '';
+  let cleanCode = store('sabha.codex.clean') === true;
+  let ideaDraft = null;   // { key, scope, file, line_start, line_end, global_line, block_id, label }
+  let editingNoteId = null;
+  let previewMd = false;
+  let cachedMd = '';
   let source = store('sabha.codex.source') || 'github';
   let seats = store('sabha.codex.seats') || { line_explainer: 'auto', architect: 'auto' };
   let pendingFile = null;
@@ -296,16 +302,19 @@ export function createCodex() {
     const rows = h('div.cx-tree');
     const quick = (label, fn, title) => h('button.cx-chip-b', { title, onclick: () => { fn(); renderPicker(); } }, label);
 
+    const codeFilesTotal = scan.files.filter((f) => f.ok && ['source', 'notebook', 'test', 'config'].includes(f.kind)).length;
+    const readableTotal = scan.files.filter((f) => f.ok && f.kind !== 'vendor').length;
     picker.append(
       h('div.cx-pick-hd', null,
         h('div.cx-pick-t', null,
           h('strong', null, `${scan.owner}/${scan.repo}`),
           h('span.cx-pick-ref', null, `${scan.ref} · ${String(scan.sha || '').slice(0, 7)}`),
           scan.prefix ? h('span.cx-pick-ref', null, `${scan.prefix}/`) : null,
-          h('span.cx-pick-meta', null, `${fmtN(scan.files.length)} files${scan.truncated ? ' (list cut short)' : ''} · listed in ${scan.seconds}s`)),
+          h('span.cx-pick-meta', null, `${fmtN(scan.files.length)} files (${fmtN(codeFilesTotal)} code · ${fmtN(readableTotal)} readable)${scan.truncated ? ' (list cut short)' : ''} · listed in ${scan.seconds}s`)),
         h('div.cx-pick-acts', null,
           quick('Suggested', () => { picks = new Map(); for (const p of scan.suggested || []) picks.set(p, 'map'); for (const p of scan.suggested_lines || []) picks.set(p, 'lines'); }, 'A sensible first pick: the main source files'),
-          quick('All source', () => { for (const f of scan.files) if (f.ok && (f.kind === 'source' || f.kind === 'notebook') && !picks.has(f.path)) picks.set(f.path, 'map'); }, 'Every source file (tests, docs and vendored code stay out)'),
+          quick('All code', () => { for (const f of scan.files) if (f.ok && ['source', 'notebook', 'test', 'config'].includes(f.kind) && !picks.has(f.path)) picks.set(f.path, 'map'); }, 'Every source, notebook, test, and config file in this repository'),
+          quick('All files', () => { for (const f of scan.files) if (f.ok && f.kind !== 'vendor' && !picks.has(f.path)) picks.set(f.path, 'map'); }, 'Every readable non-vendor file in this repository (code, tests, configs, docs)'),
           quick('Clear', () => { picks = new Map(); }, 'Pick nothing'),
           filterIn)),
       h('div.cx-pick-legend', null,
@@ -501,6 +510,23 @@ export function createCodex() {
     }, 900);
   }
 
+  async function deleteJob(id, title) {
+    try {
+      await del(`/api/codex/${enc(id)}`);
+      if (selectedId === id) {
+        selectedId = null;
+        art = null;
+        ideaDraft = null;
+        if (store('sabha.codex.job') === id) store('sabha.codex.job', '');
+      }
+      jobs = jobs.filter((x) => x.id !== id);
+      toast(`Deleted ${title || 'analysis'}`);
+      await refreshList();
+    } catch (e) {
+      toast('Could not delete', { sub: String((e && e.message) || e), tone: 'coral' });
+    }
+  }
+
   function renderJobsBar() {
     clear(jobsBar);
     railCount.textContent = String(jobs.length);
@@ -511,19 +537,40 @@ export function createCodex() {
     }
     for (const j of jobs) {
       const done = j.counts ? j.counts.lines_done : 0, tot = j.counts ? j.counts.lines_total : 0;
-      const meta = j.source_type === 'repo'
+      const nNotes = (j.counts && j.counts.notes) || 0;
+      const meta = (j.source_type === 'repo'
         ? `${j.files || 0} files${tot ? ` · ${done}/${tot} LOC` : ''}`
-        : `${done}/${tot} LOC`;
-      jobsBar.appendChild(h('button', {
-        class: 'cx-job-chip' + (j.id === selectedId ? ' active' : ''),
-        'data-id': j.id,
-        title: `${j.title}${j.note ? ' — ' + j.note : ''}`,
-        onclick: () => { loadJob(j.id); if (narrow()) setRail(false); },
-      },
-      h('span', { class: 'cx-dot ' + (j.status || '') }),
-      h('div.cx-jbody', null,
-        h('div.cx-jname', null, j.title),
-        h('div.cx-jmeta.mono', null, j.source_type === 'repo' ? 'repo · ' + meta : meta))));
+        : `${done}/${tot} LOC`) + (nNotes ? ` · ${nNotes} idea${nNotes > 1 ? 's' : ''}` : '');
+      let armed = false;
+      let armTimer = 0;
+      const delBtn = h('button.cx-jdel', {
+        title: `Delete "${j.title}"`,
+        onclick: async (e) => {
+          e.stopPropagation();
+          if (!armed) {
+            armed = true;
+            delBtn.classList.add('armed');
+            delBtn.textContent = 'delete?';
+            armTimer = setTimeout(() => { armed = false; delBtn.classList.remove('armed'); clear(delBtn); delBtn.appendChild(icon('x', 12)); }, 2800);
+            return;
+          }
+          clearTimeout(armTimer);
+          delBtn.disabled = true;
+          await deleteJob(j.id, j.title);
+        },
+      }, icon('x', 12));
+      jobsBar.appendChild(h('div', { class: 'cx-job-row' + (j.id === selectedId ? ' active' : '') },
+        h('button', {
+          class: 'cx-job-chip' + (j.id === selectedId ? ' active' : ''),
+          'data-id': j.id,
+          title: `${j.title}${j.note ? ' — ' + j.note : ''}`,
+          onclick: () => { loadJob(j.id); if (narrow()) setRail(false); },
+        },
+        h('span', { class: 'cx-dot ' + (j.status || '') }),
+        h('div.cx-jbody', null,
+          h('div.cx-jname', null, j.title),
+          h('div.cx-jmeta.mono', null, j.source_type === 'repo' ? 'repo · ' + meta : meta))),
+        delBtn));
     }
   }
 
@@ -628,24 +675,65 @@ export function createCodex() {
       }, icon('refresh', 13), 'Rebuild map'));
     }
     actions.push(
+      h('button', {
+        class: 'btn ghost sm' + (cleanCode ? ' cx-clean-on' : ''),
+        title: cleanCode ? 'Show code explanations & block brackets' : 'Hide explanations to read clean code',
+        onclick: () => { cleanCode = !cleanCode; store('sabha.codex.clean', cleanCode); renderWorkspace(); },
+      }, cleanCode ? 'Show explanations' : 'Hide explanations'));
+    const hasLex = Object.keys(art.line_explanations || {}).length > 0;
+    if (hasLex) {
+      let clrArmed = false, clrTimer = 0;
+      const clrBtn = h('button.btn.ghost.sm', {
+        title: 'Remove all generated line explanations from this codebase',
+        onclick: async () => {
+          if (!clrArmed) {
+            clrArmed = true;
+            clrBtn.classList.add('cx-arm');
+            clrBtn.textContent = 'Remove all?';
+            clrTimer = setTimeout(() => { clrArmed = false; clrBtn.classList.remove('cx-arm'); clrBtn.textContent = 'Clear explanations'; }, 2800);
+            return;
+          }
+          clearTimeout(clrTimer);
+          clrBtn.disabled = true;
+          try {
+            await post(`/api/codex/${enc(art.id)}/explanations/clear`, {});
+            toast('Code explanations removed');
+            await loadJob(art.id);
+          } catch (e) { toast('Could not remove explanations', { sub: e.message, tone: 'coral' }); clrBtn.disabled = false; }
+        },
+      }, 'Clear explanations');
+      actions.push(clrBtn);
+    }
+    let delArmed = false, delTimer = 0;
+    const delBtn = h('button.btn.ghost.sm', {
+      title: 'Delete this analyzed codebase',
+      onclick: async () => {
+        if (!delArmed) {
+          delArmed = true;
+          delBtn.classList.add('cx-arm');
+          replace(delBtn, icon('trash', 13), 'Delete?');
+          delTimer = setTimeout(() => { delArmed = false; delBtn.classList.remove('cx-arm'); replace(delBtn, icon('trash', 14)); }, 2800);
+          return;
+        }
+        clearTimeout(delTimer);
+        delBtn.disabled = true;
+        await deleteJob(art.id, art.title);
+      },
+    }, icon('trash', 14));
+    actions.push(
       h('button.btn.ghost.sm', { title: 'A single HTML file that works offline', onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/artifact.html`) }, icon('eye', 14), 'Artifact'),
       h('button.btn.ghost.sm', { onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/artifact.json`) }, 'JSON'),
-      h('button.btn.ghost.sm.icon', {
-        title: 'Delete this analysis',
-        onclick: async () => {
-          if (!confirm(`Delete the Codex analysis "${art.title}"?`)) return;
-          await del(`/api/codex/${enc(art.id)}`);
-          selectedId = null; art = null;
-          await refreshList();
-        },
-      }, icon('trash', 14)));
+      delBtn);
     const nRel = (art.relations || []).length;
+    const nNotes = (art.notes || []).length;
+    workspace.classList.toggle('cx-clean', cleanCode);
     workspace.appendChild(h('div.cx-toolbar', null,
       h('div.cx-tabs', null,
         viewBtn('code', isRepo() ? `Code · ${stats.files || 0} files` : `Code · ${stats.cells || 0} cells`),
         viewBtn('overview', `Overview · ${(art.multiblocks || []).length} systems`),
         viewBtn('relations', `Relations · ${nRel}`),
-        viewBtn('see', 'SeeEverything')),
+        viewBtn('see', 'SeeEverything'),
+        viewBtn('ideas', `Ideas · ${nNotes}`)),
       h('div.cx-toolbar-g', null, searchInput, ...actions)));
 
     const bodyHost = h('div');
@@ -653,7 +741,221 @@ export function createCodex() {
     const blockById = new Map((art.blocks || []).map((b) => [b.id, b]));
     const mbById = new Map((art.multiblocks || []).map((m) => [m.id, m]));
     const lex = art.line_explanations || {};
+    const notesList = () => art.notes || [];
     const q = () => search.trim().toLowerCase();
+
+    async function copyFrontierMd() {
+      try {
+        const tok = getToken();
+        const headers = tok ? { Authorization: `Bearer ${tok}` } : {};
+        const r = await fetch(`/api/codex/${enc(art.id)}/ideas.md`, { headers });
+        const txt = await r.text();
+        if (!r.ok) throw new Error(txt || 'Export failed');
+        cachedMd = txt;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+        } else {
+          const ta = h('textarea', { style: { position: 'fixed', left: '-9999px' } });
+          ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        }
+        toast('Copied marked doc for Frontier AI');
+      } catch (e) { toast('Could not copy marked doc', { sub: e.message, tone: 'coral' }); }
+    }
+
+    function openIdeaComposer(anchor) {
+      ideaDraft = anchor;
+      renderBody();
+      requestAnimationFrame(() => {
+        const ta = bodyHost.querySelector('.cx-idea-ta');
+        if (ta) { ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
+      });
+    }
+
+    function renderIdeaForm(anchor, onDone) {
+      let kind = 'idea';
+      const kinds = [['idea', 'Idea'], ['change', 'Change'], ['bug', 'Bug'], ['question', 'Question']];
+      const ta = h('textarea.cx-idea-ta', {
+        rows: 3,
+        placeholder: `Write your idea or requested change for ${anchor.label || 'this codebase'}…`,
+      });
+      const saveBtn = h('button.btn.brand.sm', {
+        onclick: async () => {
+          const text = ta.value.trim();
+          if (!text) { ta.focus(); return; }
+          saveBtn.disabled = true;
+          try {
+            const note = await post(`/api/codex/${enc(art.id)}/notes`, {
+              scope: anchor.scope,
+              kind,
+              file: anchor.file || '',
+              line_start: anchor.line_start ?? null,
+              line_end: anchor.line_end ?? null,
+              global_line: anchor.global_line ?? null,
+              block_id: anchor.block_id || '',
+              text,
+            });
+            art.notes = [...(art.notes || []), note];
+            ideaDraft = null;
+            cachedMd = '';
+            toast('Idea saved to codebase');
+            if (onDone) onDone(); else renderWorkspace();
+          } catch (e) {
+            toast('Could not save idea', { sub: e.message, tone: 'coral' });
+            saveBtn.disabled = false;
+          }
+        },
+      }, 'Save idea');
+      ta.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveBtn.click(); } });
+      const kindBtns = kinds.map(([k, lbl]) => {
+        const b = h('button', {
+          type: 'button',
+          class: 'cx-ik-b' + (k === kind ? ' on ' + k : ''),
+          onclick: () => {
+            kind = k;
+            kindBtns.forEach((elB, idx) => { elB.className = 'cx-ik-b' + (kinds[idx][0] === kind ? ' on ' + kind : ''); });
+          },
+        }, lbl);
+        return b;
+      });
+      return h('div.cx-idea-form', null,
+        h('div.cx-idea-fhd', null,
+          h('span.cx-idea-anchor', null, anchor.label || 'Codebase idea'),
+          h('div.cx-ik-row', null, ...kindBtns)),
+        ta,
+        h('div.cx-idea-fbar', null,
+          h('span.cx-idea-hint', null, 'Stored on this codebase · exported in Marked Doc for Frontier AI'),
+          h('span.spacer'),
+          h('button.btn.ghost.sm', { onclick: () => { ideaDraft = null; renderBody(); } }, 'Cancel'),
+          saveBtn));
+    }
+
+    function renderInlineNoteCard(n) {
+      return h('div', { class: 'cx-idea-inline k-' + (n.kind || 'idea') },
+        h('div.cx-idea-in-top', null,
+          h('span', { class: 'cx-ik-pill ' + (n.kind || 'idea') }, (n.kind || 'idea').toUpperCase()),
+          h('span.cx-idea-in-txt', null, n.text),
+          h('button.cx-idea-del', {
+            title: 'Delete idea',
+            onclick: async () => {
+              try {
+                await del(`/api/codex/${enc(art.id)}/notes/${enc(n.id)}`);
+                art.notes = (art.notes || []).filter((x) => x.id !== n.id);
+                cachedMd = '';
+                renderWorkspace();
+              } catch (e) { toast('Could not delete idea', { sub: e.message, tone: 'coral' }); }
+            },
+          }, icon('x', 12))));
+    }
+
+    function renderIdeasTab() {
+      const wrap = h('div.cx-ideas-view');
+      const notes = notesList();
+      const head = h('div.cx-ideas-hd', null,
+        h('div', null,
+          h('h3', null, `Marked Ideas & Change Spec (${notes.length})`),
+          h('div.cx-sub', null, 'Every idea you write inline on lines, blocks, or files is stored with its exact code context so you can send one marked document directly to a frontier model.')),
+        h('div.cx-ideas-acts', null,
+          h('button.btn.brand.sm', { disabled: !notes.length || null, onclick: () => copyFrontierMd() }, icon('copy', 13), 'Copy for Frontier AI'),
+          h('button.btn.ghost.sm', { disabled: !notes.length || null, onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/ideas.md?download=1`) }, 'Download .md'),
+          h('button', {
+            class: 'btn ghost sm' + (previewMd ? ' cx-clean-on' : ''),
+            disabled: !notes.length || null,
+            onclick: async () => {
+              previewMd = !previewMd;
+              if (previewMd && !cachedMd) {
+                try {
+                  const tok = getToken();
+                  const r = await fetch(`/api/codex/${enc(art.id)}/ideas.md`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+                  cachedMd = await r.text();
+                } catch { cachedMd = ''; }
+              }
+              renderBody();
+            },
+          }, previewMd ? 'Hide preview' : 'Preview Marked Doc')));
+      wrap.appendChild(head);
+
+      // Quick codebase-wide idea composer
+      wrap.appendChild(renderIdeaForm({
+        key: 'codebase',
+        scope: openFile ? 'file' : 'codebase',
+        file: openFile || '',
+        label: openFile ? `General note on ${openFile} (or this codebase)` : `General note on ${art.title}`,
+      }, () => renderWorkspace()));
+
+      if (previewMd && notes.length) {
+        wrap.appendChild(h('pre.cx-md-preview', null, cachedMd || 'Loading marked doc…'));
+      }
+
+      if (!notes.length) {
+        wrap.appendChild(h('div.cx-empty', null, 'No ideas written yet. Tap the + button next to any line, block, file, or SeeEverything card — or write one above.'));
+        return wrap;
+      }
+
+      const grouped = new Map();
+      for (const n of notes) {
+        const k = n.file || '(Codebase-wide)';
+        if (!grouped.has(k)) grouped.set(k, []);
+        grouped.get(k).push(n);
+      }
+      for (const [grp, items] of grouped) {
+        const sec = h('div.cx-idea-grp', null, h('div.cx-idea-grp-h', null, grp, h('span.cx-blk-span', null, `${items.length} item${items.length > 1 ? 's' : ''}`)));
+        for (const n of items) {
+          const span = n.line_start != null
+            ? (n.line_end != null && n.line_end !== n.line_start ? `L${n.line_start}–L${n.line_end}` : `L${n.line_start}`)
+            : '';
+          const isEd = editingNoteId === n.id;
+          let bodyEl;
+          if (isEd) {
+            const edTa = h('textarea.cx-idea-ta', { rows: 3 });
+            edTa.value = n.text || '';
+            bodyEl = h('div.cx-idea-ed', null, edTa,
+              h('div.cx-idea-fbar', null, h('span.spacer'),
+                h('button.btn.ghost.sm', { onclick: () => { editingNoteId = null; renderBody(); } }, 'Cancel'),
+                h('button.btn.brand.sm', {
+                  onclick: async () => {
+                    const t = edTa.value.trim();
+                    if (!t) return;
+                    try {
+                      const upd = await patch(`/api/codex/${enc(art.id)}/notes/${enc(n.id)}`, { text: t });
+                      Object.assign(n, upd);
+                      editingNoteId = null;
+                      cachedMd = '';
+                      toast('Idea updated');
+                      renderBody();
+                    } catch (e) { toast('Could not update', { sub: e.message, tone: 'coral' }); }
+                  },
+                }, 'Save')));
+          } else {
+            bodyEl = h('div.cx-idea-body', null, n.text);
+          }
+          sec.appendChild(h('div', { class: 'cx-idea-card k-' + (n.kind || 'idea') },
+            h('div.cx-idea-card-hd', null,
+              h('span', { class: 'cx-ik-pill ' + (n.kind || 'idea') }, (n.kind || 'idea').toUpperCase()),
+              span ? h('span.cx-pill', null, span) : null,
+              n.block_id ? h('span.cx-pill', null, `${n.block_id} ${n.block_title || ''}`.trim()) : null,
+              n.system_title ? h('span.cx-blk-span', null, n.system_title) : null,
+              h('span.spacer'),
+              n.block_id ? h('button.btn.ghost.sm', { onclick: () => jumpToBlock(n.block_id) }, 'Open in code')
+                : n.file && isRepo() ? h('button.btn.ghost.sm', { onclick: () => { openFile = n.file; subView = 'code'; renderWorkspace(); } }, 'Open file') : null,
+              h('button.btn.ghost.sm', { onclick: () => { editingNoteId = isEd ? null : n.id; renderBody(); } }, isEd ? 'Close' : 'Edit'),
+              h('button.btn.ghost.sm.icon', {
+                title: 'Delete idea',
+                onclick: async () => {
+                  try {
+                    await del(`/api/codex/${enc(art.id)}/notes/${enc(n.id)}`);
+                    art.notes = (art.notes || []).filter((x) => x.id !== n.id);
+                    cachedMd = '';
+                    renderWorkspace();
+                  } catch (e) { toast('Could not delete', { sub: e.message, tone: 'coral' }); }
+                },
+              }, icon('trash', 13))),
+            bodyEl,
+            n.code_snippet ? h('pre.cx-idea-snip', null, n.code_snippet) : null));
+        }
+        wrap.appendChild(sec);
+      }
+      return wrap;
+    }
 
     function renderBody() {
       hideSee();
@@ -661,6 +963,7 @@ export function createCodex() {
       if (subView === 'overview') bodyHost.appendChild(renderOverview());
       else if (subView === 'relations') bodyHost.appendChild(renderRelations());
       else if (subView === 'see') bodyHost.appendChild(renderSee());
+      else if (subView === 'ideas') bodyHost.appendChild(renderIdeasTab());
       else bodyHost.appendChild(isRepo() ? renderRepoCode() : renderCodeSplit());
     }
 
@@ -753,6 +1056,28 @@ export function createCodex() {
         art,
         search,
         onJumpBlock: (bid) => jumpToBlock(bid),
+        onAddIdea: (b) => {
+          const c = cellOf(b.cell_index);
+          const fp = fileOfCell(c);
+          const off = c && isRepo() ? c.start_line - 1 : 0;
+          hideSee();
+          subView = 'code';
+          if (isRepo() && fp) openFile = fp;
+          ideaDraft = {
+            key: `blk:${b.id}`,
+            scope: 'block',
+            file: fp,
+            line_start: b.start_line - off,
+            line_end: b.end_line - off,
+            block_id: b.id,
+            label: `${fp ? fp + ' · ' : ''}${b.id} ${b.title} (L${b.start_line - off}–L${b.end_line - off})`,
+          };
+          renderWorkspace();
+          requestAnimationFrame(() => {
+            const ta = workspace.querySelector('.cx-idea-ta');
+            if (ta) { ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+          });
+        },
         ask: (question) => post(`/api/codex/${enc(art.id)}/find`, { q: question }),
       });
       return constellationInst.el;
@@ -814,10 +1139,39 @@ export function createCodex() {
       const ghUrl = doc.repo ? `${doc.repo.url}/blob/${doc.repo.sha}/${openFile}` : '';
       const ag1 = (art.agents && art.agents.line_explainer) || {};
       const queued = (art.explain_queue || []).some((i) => cells.some((c) => c.index === i));
+      const fileKey = `file:${openFile}`;
+      let rmExpArmed = false, rmExpTimer = 0;
+      const rmExpBtn = explain ? h('button.btn.ghost.sm', {
+        title: 'Remove line explanations for this file',
+        onclick: async () => {
+          if (!rmExpArmed) {
+            rmExpArmed = true;
+            rmExpBtn.classList.add('cx-arm');
+            rmExpBtn.textContent = 'Remove?';
+            rmExpTimer = setTimeout(() => { rmExpArmed = false; rmExpBtn.classList.remove('cx-arm'); rmExpBtn.textContent = 'Remove explanations'; }, 2800);
+            return;
+          }
+          clearTimeout(rmExpTimer);
+          rmExpBtn.disabled = true;
+          try {
+            await post(`/api/codex/${enc(art.id)}/explanations/clear`, { cells: cells.map((c) => c.index) });
+            toast(`Removed explanations for ${openFile.split('/').pop()}`);
+            await loadJob(art.id);
+          } catch (err) { toast('Could not remove explanations', { sub: err.message, tone: 'coral' }); rmExpBtn.disabled = false; }
+        },
+      }, 'Remove explanations') : null;
+      const skipped = (doc.repo && doc.repo.skipped_files) || [];
+      if (skipped.length) {
+        main.appendChild(h('div.cx-note', null, `${skipped.length} picked file${skipped.length > 1 ? 's' : ''} could not be read as text (binary/minified): ${skipped.slice(0, 6).join(', ')}${skipped.length > 6 ? '…' : ''}`));
+      }
       main.appendChild(h('div.cx-file-hd', null,
         h('div.cx-crumbs', null, ...String(openFile || '').split('/').map((p, i, a) => h('span', { class: i === a.length - 1 ? 'last' : '' }, p))),
         h('div.cx-file-meta', null,
           h('span.cx-blk-span', null, `${fmtN(lines)} lines · ${fmeta.lang || ''}`),
+          h('button.btn.ghost.sm', {
+            title: 'Write an idea or change note for this file',
+            onclick: () => openIdeaComposer({ key: fileKey, scope: 'file', file: openFile, label: openFile }),
+          }, '+ Idea'),
           explain ? h('span.cx-file-b.lines', null, 'explained line by line')
             : h('button.btn.ghost.sm', {
               disabled: queued || null,
@@ -828,7 +1182,11 @@ export function createCodex() {
                 await loadJob(art.id);
               },
             }, icon('spark', 13), queued || (ag1.status === 'running' && cells.some((c) => c.explain)) ? 'Explaining…' : 'Explain every line'),
+          rmExpBtn,
           ghUrl ? h('a.btn.ghost.sm', { href: ghUrl, target: '_blank', rel: 'noopener' }, 'Open on GitHub ↗') : null)));
+      const fileNotes = notesList().filter((n) => n.scope === 'file' && n.file === openFile);
+      for (const fn of fileNotes) main.appendChild(renderInlineNoteCard(fn));
+      if (ideaDraft && ideaDraft.key === fileKey) main.appendChild(renderIdeaForm(ideaDraft));
       for (const c of cells) main.appendChild(renderCell(c, blocksByCell.get(c.index) || [], true, cells.length > 1));
       return h('div.cx-split', null, side, main);
     }
@@ -888,12 +1246,12 @@ export function createCodex() {
       const codeArea = h('div.cx-code-area');
       for (const ln of cell.lines) {
         const bStart = blockStart.get(ln.n);
-        if (bStart) codeArea.appendChild(renderBlockBanner(bStart, mbById.get(bStart.multiblock_id), off));
+        if (bStart) codeArea.appendChild(renderBlockBanner(bStart, mbById.get(bStart.multiblock_id), off, fileOfCell(cell)));
         const ss = subStart.get(ln.n);
         if (ss) codeArea.appendChild(h('div.cx-sub-strip', { style: { '--h': hueOf(ss.b.hue) } }, h('strong', null, `${ss.sb.id || ''} ${ss.sb.title}`), ' — ', ss.sb.purpose || ''));
         const ex = lex[String(ln.n)];
         const match = qq && (ln.text.toLowerCase().includes(qq) || (ex && (ex.detail || '').toLowerCase().includes(qq)));
-        codeArea.appendChild(renderLocRow(ln, blockForLine(ln.n), ex, ln.text.trim().length > 0, match, off, cell.explain !== false));
+        codeArea.appendChild(renderLocRow(ln, blockForLine(ln.n), ex, ln.text.trim().length > 0, match, off, cell.explain !== false, fileOfCell(cell)));
       }
       const card = h('article.cx-cell', null,
         withHead ? h('div.cx-cell-hd', null,
@@ -924,9 +1282,11 @@ export function createCodex() {
       return card;
     }
 
-    function renderBlockBanner(b, mb, off) {
+    function renderBlockBanner(b, mb, off, filePath) {
       const cardHost = h('div');
       const tri = h('span.cx-blk-tri', null, openBlk.has(b.id) ? '▾' : '▸');
+      const blkKey = `blk:${b.id}`;
+      const blkNotes = notesList().filter((n) => n.scope === 'block' && n.block_id === b.id);
       function paintCard() {
         clear(cardHost);
         const isOpen = openBlk.has(b.id);
@@ -947,23 +1307,56 @@ export function createCodex() {
           relEls.length ? h('div', { style: { marginTop: '8px' } }, h('div.cx-kv-k', null, 'Links'), h('div.cx-rels', null, relEls)) : null));
       }
       paintCard();
+      const ideaBtn = h('button.cx-blk-idea', {
+        title: `Write an idea for ${b.id} ${b.title}`,
+        onclick: (e) => {
+          e.stopPropagation();
+          openIdeaComposer({
+            key: blkKey, scope: 'block', file: filePath || '', block_id: b.id,
+            line_start: b.start_line - off, line_end: b.end_line - off,
+            label: `${filePath ? filePath + ' · ' : ''}${b.id} ${b.title} (L${b.start_line - off}–L${b.end_line - off})`,
+          });
+        },
+      }, blkNotes.length ? `+ Idea (${blkNotes.length})` : '+ Idea');
       return h('div.cx-blk-banner', { id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
-        h('button.cx-blk-hd', { onclick: () => { if (openBlk.has(b.id)) openBlk.delete(b.id); else openBlk.add(b.id); paintCard(); } },
-          tri,
-          h('span.cx-pill', { style: { borderColor: hueOf(b.hue), color: hueOf(b.hue) } }, b.id),
-          h('span.cx-blk-name', null, b.title),
-          h('span.cx-blk-span', null, `L${b.start_line - off}–L${b.end_line - off}`),
-          mb ? h('span.cx-pill.cx-blk-mb', null, mb.title) : null),
-        cardHost);
+        h('div.cx-blk-row', null,
+          h('button.cx-blk-hd', { onclick: () => { if (openBlk.has(b.id)) openBlk.delete(b.id); else openBlk.add(b.id); paintCard(); } },
+            tri,
+            h('span.cx-pill', { style: { borderColor: hueOf(b.hue), color: hueOf(b.hue) } }, b.id),
+            h('span.cx-blk-name', null, b.title),
+            h('span.cx-blk-span', null, `L${b.start_line - off}–L${b.end_line - off}`),
+            mb ? h('span.cx-pill.cx-blk-mb', null, mb.title) : null),
+          ideaBtn),
+        cardHost,
+        ...blkNotes.map((bn) => renderInlineNoteCard(bn)),
+        ideaDraft && ideaDraft.key === blkKey ? renderIdeaForm(ideaDraft) : null);
     }
 
-    function renderLocRow(ln, blk, ex, hasText, match, off, explainable) {
-      const row = h('div', { class: 'cx-loc' + (match ? ' match' : ''), style: { '--h': blk ? hueOf(blk.hue) : 'transparent' } });
+    function renderLocRow(ln, blk, ex, hasText, match, off, explainable, filePath) {
+      const localN = ln.n - off;
+      const lineKey = `line:${ln.n}`;
+      const lineNotes = notesList().filter((n) => n.scope === 'line' && n.global_line === ln.n);
+      const row = h('div', { class: 'cx-loc' + (match ? ' match' : '') + (lineNotes.length ? ' has-idea' : ''), style: { '--h': blk ? hueOf(blk.hue) : 'transparent' } });
       const rail = h('div.cx-loc-rail');
-      const num = h('div.cx-loc-num', null, String(ln.n - off));
-      const code = h('div.cx-loc-code', null, ln.text || ' ');
+      const num = h('div.cx-loc-num', null, String(localN));
+      const noteBtn = h('button', {
+        class: 'cx-loc-note-btn' + (lineNotes.length ? ' on' : ''),
+        title: lineNotes.length ? `${lineNotes.length} idea(s) on L${localN} — add another` : `Write an idea on L${localN}`,
+        onclick: (e) => {
+          e.stopPropagation();
+          openIdeaComposer({
+            key: lineKey, scope: 'line', file: filePath || '',
+            line_start: localN, line_end: localN, global_line: ln.n,
+            block_id: blk ? blk.id : '',
+            label: `${filePath ? filePath + ' · ' : ''}L${localN}${blk ? ` (${blk.id} ${blk.title})` : ''}`,
+          });
+        },
+      }, lineNotes.length ? String(lineNotes.length) : '+');
+      const code = h('div.cx-loc-code', null, ln.text || ' ', noteBtn);
       if (!hasText || !explainable) {
-        row.append(rail, num, h('div'), code);
+        row.append(rail, num, h('div.cx-tri-gap'), code);
+        for (const n of lineNotes) row.appendChild(renderInlineNoteCard(n));
+        if (ideaDraft && ideaDraft.key === lineKey) row.appendChild(renderIdeaForm(ideaDraft));
         return row;
       }
       let drawerEl = null;
@@ -986,6 +1379,8 @@ export function createCodex() {
       }
       row.append(rail, num, triBtn, code);
       sync();
+      for (const n of lineNotes) row.appendChild(renderInlineNoteCard(n));
+      if (ideaDraft && ideaDraft.key === lineKey) row.appendChild(renderIdeaForm(ideaDraft));
       return row;
     }
 

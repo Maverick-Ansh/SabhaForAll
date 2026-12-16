@@ -3,7 +3,7 @@
 //   one Next at a time, Horizon brings new ideas and newer papers. Each guide speaks through one floating
 //   window that highlights the exact sentence it is talking about, with a line from the window to it.
 import { h, icon, setText, clear } from './dom.js';
-import { get, post, del, enc } from './api.js';
+import { get, post, del, enc, getToken } from './api.js';
 import { renderInto, mathPieces, texNode } from './md.js';
 import { toast } from './notify.js';
 import { fmtAgo, fmtNum } from './format.js';
@@ -55,8 +55,16 @@ export function createStudy() {
 
   // ---------- rail: the studies ----------
   const railList = h('div.rail-list.scroll');
+  const syncBtn = h('button.btn.ghost.sm.icon', { title: 'Sync saved papers from cloud', onclick: async () => {
+    syncBtn.disabled = true;
+    try { const r = await post('/api/studies/sync'); list = r.studies || []; renderRail(); toast('Papers synced'); }
+    catch (err) { toast('Could not sync', { sub: err.message, tone: 'coral' }); }
+    finally { syncBtn.disabled = false; }
+  } }, icon('refresh', 14));
   const rail = h('aside.talk-rail', null,
     h('div.rail-head', null, h('span.micro', null, 'papers'),
+      h('span.spacer'),
+      syncBtn,
       h('button.btn.ghost.sm.icon', { title: 'Read a new paper', onclick: () => open(null) }, icon('plus', 15))),
     railList);
 
@@ -71,10 +79,11 @@ export function createStudy() {
         try { await del(`/api/studies/${enc(s.id)}`); list = list.filter((x) => x.id !== s.id); if (s.id === currentId) open(null); else renderRail(); } catch (err) { toast('Could not delete', { sub: err.message, tone: 'coral' }); }
       } }, icon('x', 12));
       const busy = s.status === 'fetching' || Object.values(s.guides || {}).some((v) => BUSY.includes(v));
+      const subBits = [s.status === 'failed' ? 'could not open' : '', s.in_cloud ? (s.on_box === false ? 'cloud' : 'saved') : '', fmtAgo(s.created_ts)].filter(Boolean).join(' · ');
       railList.appendChild(h('div', { class: 'rail-item' + (s.id === currentId ? ' on' : ''), role: 'button', tabindex: 0, onclick: () => open(s.id) },
         h('span.st-railmarks', null, GUIDES.map((g) => h('i', { 'data-hue': g.hue, class: (s.guides || {})[g.id] || '' }))),
         h('div.rail-text', null, h('div.rail-title.ellipsis', null, s.title || 'Paper'),
-          h('div.rail-sub.micro', null, `${s.status === 'failed' ? 'could not open · ' : ''}${fmtAgo(s.created_ts)}`)),
+          h('div.rail-sub.micro', null, subBits)),
         busy ? h('span.rail-busy') : null, delBtn));
     }
   }
@@ -119,13 +128,14 @@ export function createStudy() {
 
   // ---------- an open paper ----------
   const statusEl = h('span.st-status');
+  const headActs = h('div.st-head-acts');
   const titleEl = h('h1.display.st-title');
   const metaEl = h('div.st-meta.dim');
   const errEl = h('div.mcard-err', { hidden: true });
   const cardsEl = h('div.st-guides');
   const paperEl = h('article.st-paper', { 'aria-label': 'The paper' });
   const lampBtn = h('button.st-lamp', { hidden: true, title: 'Lantern explains this paragraph', 'data-hue': 'sun', onclick: () => { const i = +lampBtn.dataset.i; if (Number.isFinite(i)) openLantern(i); } }, glyph('lantern', 15));
-  const col = h('div.st-col', null, h('header.st-head', null, statusEl, titleEl, metaEl), errEl, cardsEl, h('div.st-paper-wrap', null, lampBtn, paperEl));
+  const col = h('div.st-col', null, h('header.st-head', null, h('div.st-head-top', null, statusEl, headActs), titleEl, metaEl), errEl, cardsEl, h('div.st-paper-wrap', null, lampBtn, paperEl));
   const scroller = h('div.st-scroll.scroll', null, col);
   const wirePath = h('path', { class: 'st-wire-path' });
   const wireDot = h('circle', { class: 'st-wire-dot', r: 3.5, cx: -10, cy: -10 });
@@ -134,6 +144,47 @@ export function createStudy() {
   const session = h('div.st-session', { hidden: true }, scroller, wire, win);
   const el = h('div.view.council.study', { 'data-view': 'council' }, rail, h('main.c-main', null, hero, session));
 
+  function openExportUrl(path) {
+    const tok = getToken();
+    const sep = path.includes('?') ? '&' : '?';
+    window.open(tok ? `${path}${sep}token=${enc(tok)}` : path, '_blank');
+  }
+
+  // ---------- press-and-hold peek: hold any paragraph to temporarily hide Lantern / guide window ----------
+  let peek = null; // { pid, t0, x, y, moved, el }
+  let suppressClickUntil = 0;
+
+  function endPeek() {
+    if (!peek) return;
+    const heldMs = performance.now() - peek.t0;
+    if (heldMs >= 180 || peek.moved) suppressClickUntil = performance.now() + 380;
+    if (peek.el) peek.el.classList.remove('st-peek-p');
+    session.classList.remove('st-peeking');
+    peek = null;
+  }
+
+  paperEl.addEventListener('pointerdown', (e) => {
+    if (!tour || win.hidden) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const p = e.target.closest('.st-p, .st-abstract');
+    if (!p) return;
+    peek = { pid: e.pointerId, t0: performance.now(), x: e.clientX, y: e.clientY, moved: false, el: p };
+    p.classList.add('st-peek-p');
+    session.classList.add('st-peeking');
+  });
+  paperEl.addEventListener('pointermove', (e) => {
+    if (!peek || e.pointerId !== peek.pid) return;
+    if (Math.hypot(e.clientX - peek.x, e.clientY - peek.y) > 10) peek.moved = true;
+  });
+  paperEl.addEventListener('contextmenu', (e) => {
+    if (peek && tour) e.preventDefault();
+  });
+  addEventListener('pointerup', (e) => { if (peek && e.pointerId === peek.pid) endPeek(); });
+  addEventListener('pointercancel', (e) => { if (peek && e.pointerId === peek.pid) endPeek(); });
+  addEventListener('touchend', () => { if (peek) endPeek(); }, { passive: true });
+  addEventListener('touchcancel', () => { if (peek) endPeek(); }, { passive: true });
+  addEventListener('blur', () => { if (peek) endPeek(); });
+
   paperEl.addEventListener('mouseover', (e) => {
     const p = e.target.closest('.st-p');
     if (!p || p.dataset.kind !== 'p') return;
@@ -141,6 +192,7 @@ export function createStudy() {
     lampBtn.style.top = `${p.offsetTop + 2}px`;
   });
   paperEl.addEventListener('click', (e) => {
+    if (performance.now() < suppressClickUntil) return;
     const p = e.target.closest('.st-p');
     if (p && tour && tour.gid === 'lantern' && !getSelection().toString()) openLantern(+p.dataset.i);
   });
@@ -189,6 +241,26 @@ export function createStudy() {
     const busy = s.status === 'fetching' || Object.values(s.guides).some((g) => BUSY.includes(g.state));
     statusEl.className = 'st-status ' + (s.status === 'failed' ? 'failed' : busy ? 'busy' : 'ready');
     setText(statusEl, s.status === 'fetching' ? 'getting the paper' : s.status === 'failed' ? 'could not open the paper' : busy ? 'the guides are reading' : 'ready to read');
+    clear(headActs);
+    if (s.status === 'ready') {
+      const saveBtn = h('button.btn.ghost.sm', {
+        title: 'Save analyzed paper to box & cloud archive',
+        onclick: async () => {
+          saveBtn.disabled = true;
+          try {
+            const r = await post(`/api/studies/${enc(s.id)}/save`);
+            const li = list.find((x) => x.id === s.id);
+            if (li && r.in_cloud) { li.in_cloud = true; renderRail(); }
+            toast(r.in_cloud ? 'Paper saved to cloud archive' : 'Paper saved on this box');
+          } catch (err) { toast('Could not save', { sub: err.message, tone: 'coral' }); }
+          finally { saveBtn.disabled = false; }
+        },
+      }, icon('check', 13), 'Save');
+      headActs.append(
+        saveBtn,
+        h('button.btn.ghost.sm', { title: 'Download full analysis as Markdown', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.md?download=1`) }, 'Markdown'),
+        h('button.btn.ghost.sm', { title: 'Open offline HTML report', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.html`) }, icon('eye', 13), 'HTML'));
+    }
     errEl.hidden = !s.error; setText(errEl, s.error || '');
     renderCards();
   }
@@ -236,7 +308,19 @@ export function createStudy() {
     schedule();
   }
   async function loadPaper(id) {
-    try { const p = await get(`/api/studies/${enc(id)}/paper`); if (id === currentId) { paper = p; renderPaper(); } } catch { /* not ready yet */ }
+    try {
+      const p = await get(`/api/studies/${enc(id)}/paper`);
+      if (id === currentId) {
+        paper = p;
+        if (p.explains && typeof p.explains === 'object') {
+          for (const [k, v] of Object.entries(p.explains)) {
+            const idx = Number(k);
+            if (Number.isFinite(idx) && typeof v === 'string') explains.set(idx, v);
+          }
+        }
+        renderPaper();
+      }
+    } catch { /* not ready yet */ }
   }
   async function runGuide(gid) {
     try { study = await post(`/api/studies/${enc(currentId)}/guides/${gid}/run`); renderHead(); schedule(); } catch (e) { toast('Could not start ' + G[gid].name, { sub: e.message, tone: 'coral' }); }
@@ -429,6 +513,7 @@ export function createStudy() {
   }
 
   function closeTour() {
+    endPeek();
     tour = null;
     win.hidden = true;
     session.classList.remove('st-touring');
@@ -446,6 +531,12 @@ export function createStudy() {
     else if (e.key === 'Escape') { e.preventDefault(); closeTour(); }
   });
 
+  function openFromHash() {
+    const m = location.hash.match(/^#\/council\/(st_\w+)/);
+    if (m && m[1] && m[1] !== currentId) open(m[1]);
+  }
+  addEventListener('hashchange', openFromHash);
+
   loadList().then(() => {
     let saved = linked; linked = null;
     try { saved = saved || localStorage.getItem('sabha.study'); } catch { /* ignore */ }
@@ -455,7 +546,12 @@ export function createStudy() {
     el,
     setActive(on) {
       active = on;
-      if (on) { loadList(); if (currentId) refresh(); else requestAnimationFrame(() => srcIn.focus()); }
+      if (on) {
+        loadList();
+        const m = location.hash.match(/^#\/council\/(st_\w+)/);
+        if (m && m[1] && m[1] !== currentId) { open(m[1]); return; }
+        if (currentId) refresh(); else requestAnimationFrame(() => srcIn.focus());
+      }
       else { clearTimeout(pollT); if (tour) closeTour(); }
     },
   };

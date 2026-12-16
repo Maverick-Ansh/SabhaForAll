@@ -13,7 +13,7 @@ export function createArchive({ onCount } = {}) {
   let syncing = false;
   let filter = '';
   let closeTimer = 0;
-  let data = { codex: [], research: [], desk: [], drive: [], cloud: {} };
+  let data = { codex: [], studies: [], research: [], desk: [], drive: [], cloud: {} };
   const expanded = new Set(['codex', 'research', 'talk', 'desk', 'council']);
 
   const scrim = h('div.ar-scrim', { onclick: () => setOpen(false, true) });
@@ -252,16 +252,31 @@ export function createArchive({ onCount } = {}) {
         h('span.ar-badge' + (m.status === 'running' ? '.live' : ''), null, m.status || '')),
       h('div.ar-item-meta', null, `${(m.stats && m.stats.steps) || 0} steps · ${(m.stats && m.stats.tool_calls) || 0} tools`))));
 
-    // 6) COUNCIL (Paper discussions)
+    // 6) STUDY / PAPERS (Saved & analyzed research papers)
+    const stItems = (data.studies || []).filter((s) => hit(`${s.title} ${s.id} ${s.status}`));
     const coItems = councils.filter((c) => hit(`${c.title} ${c.arxiv_id} ${c.status}`));
-    const gCouncil = makeGroup('council', 'Council', 'crew', 'var(--rose)', 'council', coItems.length, () =>
-      coItems.slice(0, 10).map((c) => h('button.ar-item', {
+    const gCouncil = makeGroup('council', 'Papers & Study', 'crew', 'var(--rose)', 'council', stItems.length + coItems.length, () => [
+      ...stItems.slice(0, 14).map((s) => {
+        const cloudOnly = s.in_cloud && s.on_box === false;
+        const badge = cloudOnly ? h('span.ar-badge.cloud', null, 'cloud · 1-tap')
+          : s.in_cloud ? h('span.ar-badge.cloud', null, 'saved')
+          : h('span.ar-badge', null, s.status || 'box');
+        return h('button.ar-item', {
+          onclick: () => { location.hash = `#/council/${encodeURIComponent(s.id)}`; nav.go('council'); finishTap(); },
+        },
+        h('div.ar-item-top', null,
+          h('span.ar-item-name', { title: s.title }, s.title || s.id),
+          badge),
+        h('div.ar-item-meta', null, 'Study · Atlas / Vernier / Lantern / Horizon'));
+      }),
+      ...coItems.slice(0, 6).map((c) => h('button.ar-item', {
         onclick: () => { nav.go('council'); finishTap(); },
       },
       h('div.ar-item-top', null,
         h('span.ar-item-name', { title: c.title }, c.title || c.arxiv_id || c.id),
         h('span.ar-badge' + (c.status === 'running' ? '.live' : ''), null, c.status || '')),
-      h('div.ar-item-meta', null, c.arxiv_id || 'council session'))));
+      h('div.ar-item-meta', null, c.arxiv_id || 'council session'))),
+    ]);
 
     // 7) WATCH & NIRMANA (Quick jump + active model summary)
     const gLive = makeGroup('live', 'Watch & Nirmana', 'orbit', 'var(--mint)', 'watch', models.length, () => [

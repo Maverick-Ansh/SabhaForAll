@@ -657,6 +657,12 @@ def _hf_symbols():
         return HfApi, CommitOperationAdd, hf_hub_download
 
 
+def _hf_delete_op():
+    with _HF_IMPORT_LOCK:
+        from huggingface_hub import CommitOperationDelete
+        return CommitOperationDelete
+
+
 class HFSync:
     """Mirror drive files to a private Hugging Face dataset. All calls run in background threads."""
 
@@ -782,6 +788,40 @@ class HFSync:
                 self.api().delete_file(f"{HF_DIR}/{name}", repo_id=self.state["repo"], repo_type="dataset",
                                        commit_message=f"sabha drive: remove {name}")
         self._run(go)
+
+    def delete_paths_later(self, paths: list[str], extra_adds: dict | None = None, message: str = "sabha: remove files") -> None:
+        """Delete a set of repo paths (and optionally commit updated index files) in one HF commit."""
+        if self.token():
+            self._run(self.delete_paths, list(paths), dict(extra_adds or {}), message)
+
+    def delete_paths(self, paths: list[str], extra_adds: dict | None = None, message: str = "sabha: remove files") -> int:
+        _, CommitOperationAdd, _ = _hf_symbols()
+        CommitOperationDelete = _hf_delete_op()
+        with self.lock:
+            if not self.state["linked"]:
+                self.link()
+            api, repo = self.api(), self.state["repo"]
+            try:
+                existing = set(api.list_repo_files(repo, repo_type="dataset"))
+            except Exception:
+                existing = set(paths)
+            ops = []
+            for p in paths:
+                if p in existing:
+                    ops.append(CommitOperationDelete(path_in_repo=p))
+                self.sent.pop(p, None)
+            sigs = {}
+            for dest, src in (extra_adds or {}).items():
+                data = bytes(src) if isinstance(src, (bytes, bytearray)) else Path(src).read_bytes()
+                ops.append(CommitOperationAdd(path_in_repo=dest, path_or_fileobj=data))
+                sigs[dest] = hashlib.sha1(data).hexdigest()
+            if not ops:
+                return 0
+            api.create_commit(repo_id=repo, repo_type="dataset", operations=ops, commit_message=message[:200])
+            self.sent.update(sigs)
+            self.state["last"] = _now()
+            self.state["error"] = ""
+            return len(ops)
 
     def pull_later(self) -> None:
         if self.token():
