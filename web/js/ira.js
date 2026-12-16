@@ -126,7 +126,7 @@ function mark(node, on) {
   node.setAttribute('aria-pressed', String(on));
 }
 function auth() {
-  return getToken() ? { Authorization: 'Bearer ' + getToken() } : {};
+  return getToken() ? { Authorization: 'Bearer ' + getToken(), 'X-Sabha-Token': getToken() } : {};
 }
 
 export function createIra() {

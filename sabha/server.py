@@ -351,7 +351,9 @@ def _token_ok(request: web.Request, hub: Hub) -> bool:
     header = request.headers.get("Authorization", "")
     if header.lower().startswith("bearer "):
         supplied = header[7:].strip()
-    elif (request.path == "/ws" or request.path.startswith("/api/research/export/")  # a socket or a plain download link sends no header
+    if not supplied:
+        supplied = request.headers.get("X-Sabha-Token", "").strip()
+    if not supplied and (request.path == "/ws" or request.path.startswith("/api/research/export/")  # a socket or a plain download link sends no header
           or (request.path.startswith("/api/library/") and request.path.endswith("/html"))  # a report opened in a new tab
           or (request.method == "GET" and _LINK_PATHS.match(request.path))):  # drive downloads, desk exports, Listen audio
         supplied = request.query.get("token", "")

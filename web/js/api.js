@@ -43,7 +43,10 @@ export class ApiError extends Error {
 
 export async function api(method, path, body) {
   const headers = { Accept: 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers['X-Sabha-Token'] = token;
+  }
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res;
   try {
@@ -73,7 +76,10 @@ export function authedUrl(path) {
 
 export async function upload(path, formData) {
   const headers = { Accept: 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers['X-Sabha-Token'] = token;
+  }
   let res;
   try {
     res = await fetch(path, { method: 'POST', headers, body: formData });

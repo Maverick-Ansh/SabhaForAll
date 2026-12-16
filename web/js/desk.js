@@ -32,7 +32,7 @@ async function uploadFile(file, onProgress, taken = new Set()) {
   while (off < file.size) {
     const blob = file.slice(off, off + CHUNK);
     const res = await fetch(`/api/drive/upload?name=${enc(name)}&upload=${upload}&offset=${off}&total=${file.size}`, {
-      method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/octet-stream' } });
+      method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'X-Sabha-Token': getToken(), 'Content-Type': 'application/octet-stream' } });
     const data = await res.json().catch(() => ({}));
     // A file of that name arrived meanwhile: keep both, as "name (2).ext", rather than make the owner rename it.
     if (res.status === 409 && off === 0 && /already exists/.test(data.error || '') && n < 50) {

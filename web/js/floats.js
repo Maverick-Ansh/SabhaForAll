@@ -705,7 +705,7 @@ export function createFloats({ views, getMode }) {
     if (!cx.jobId) { toast('Open a codebase first', { tone: 'coral' }); return; }
     try {
       const tok = getToken();
-      const r = await fetch(`/api/codex/${enc(cx.jobId)}/ideas.md`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+      const r = await fetch(`/api/codex/${enc(cx.jobId)}/ideas.md`, { headers: tok ? { Authorization: `Bearer ${tok}`, 'X-Sabha-Token': tok } : {} });
       const txt = await r.text();
       if (!r.ok) throw new Error(txt || 'Export failed');
       if (navigator.clipboard && navigator.clipboard.writeText) {

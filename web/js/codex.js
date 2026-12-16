@@ -406,7 +406,7 @@ export function createCodex() {
   async function uploadFile(file) {
     const headers = { 'Content-Type': 'application/octet-stream' };
     const tok = getToken();
-    if (tok) headers.Authorization = `Bearer ${tok}`;
+    if (tok) { headers.Authorization = `Bearer ${tok}`; headers['X-Sabha-Token'] = tok; }
     const res = await fetch(`/api/codex/upload?name=${enc(file.name)}`, { method: 'POST', headers, body: file });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
@@ -747,7 +747,7 @@ export function createCodex() {
     async function copyFrontierMd() {
       try {
         const tok = getToken();
-        const headers = tok ? { Authorization: `Bearer ${tok}` } : {};
+        const headers = tok ? { Authorization: `Bearer ${tok}`, 'X-Sabha-Token': tok } : {};
         const r = await fetch(`/api/codex/${enc(art.id)}/ideas.md`, { headers });
         const txt = await r.text();
         if (!r.ok) throw new Error(txt || 'Export failed');
@@ -865,7 +865,7 @@ export function createCodex() {
               if (previewMd && !cachedMd) {
                 try {
                   const tok = getToken();
-                  const r = await fetch(`/api/codex/${enc(art.id)}/ideas.md`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+                  const r = await fetch(`/api/codex/${enc(art.id)}/ideas.md`, { headers: tok ? { Authorization: `Bearer ${tok}`, 'X-Sabha-Token': tok } : {} });
                   cachedMd = await r.text();
                 } catch { cachedMd = ''; }
               }

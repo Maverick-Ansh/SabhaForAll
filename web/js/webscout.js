@@ -348,7 +348,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
 
   async function downloadMd(rec) {
     try {
-      const headers = getToken() ? { Authorization: 'Bearer ' + getToken() } : {};
+      const headers = getToken() ? { Authorization: 'Bearer ' + getToken(), 'X-Sabha-Token': getToken() } : {};
       const res = await fetch(`/api/web-research/${enc(rec.id)}/export.md?download=1`, { headers });
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       const blob = await res.blob();

@@ -14,7 +14,7 @@ export async function voiceStatus(fresh = false) {
 export const voiceReady = (s) => !!(s && s.running);
 
 async function postAudio(path, blob) {
-  const res = await fetch(path, { method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/octet-stream' } });
+  const res = await fetch(path, { method: 'POST', body: blob, headers: { Authorization: `Bearer ${getToken()}`, 'X-Sabha-Token': getToken(), 'Content-Type': 'application/octet-stream' } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `${res.status}`);
   return data;
@@ -22,7 +22,7 @@ async function postAudio(path, blob) {
 export const transcribe = (blob) => postAudio('/api/voice/stt', blob);
 
 export async function speakOnce(text, opts = {}) {
-  const res = await fetch('/api/voice/tts', { method: 'POST', headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/json' },
+  const res = await fetch('/api/voice/tts', { method: 'POST', headers: { Authorization: `Bearer ${getToken()}`, 'X-Sabha-Token': getToken(), 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, ...opts }) });
   if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || `${res.status}`); }
   return res.blob();
