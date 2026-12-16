@@ -61,7 +61,7 @@ OUTFIT = {"ira": ((40, 62, 111), (235, 226, 223)), "aria": ((180, 140, 110), (23
           "elena": ((70, 70, 76), (240, 240, 240)), "tara": ((236, 236, 236), (186, 208, 232))}
 # Crossed arms: the y where they begin (512 frame). Below it the band is repainted; above it the
 # original clothing stays. Companions not listed have their arms down.
-ARMS_TOP = {"ira": 350, "zara": 340, "tara": 350}
+ARMS_TOP = {"ira": 350, "zara": 340, "tara": 330}
 # Where the crossed arms end, when what is below them must stay (Zara's blouse is tucked into black jeans; carried
 # down, the blouse replaced them). Not listed: the arms run into the bottom fade.
 ARMS_BOTTOM = {"zara": 448}
