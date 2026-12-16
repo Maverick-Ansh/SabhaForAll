@@ -223,6 +223,49 @@ IRA_EXTRA_TOOLS: list[dict] = [
 ALL_IRA_TOOLS: list[dict] = list(PERSONAL_TOOLS) + IRA_EXTRA_TOOLS
 
 
+# What each tool is doing, in words the owner reads in the live walk-through (running / done).
+TOOL_VERBS: dict[str, tuple[str, str]] = {
+    "check_email": ("Checking your inbox", "Checked your inbox"),
+    "read_email": ("Reading an email", "Read the email"),
+    "send_email": ("Drafting the email", "Email staged"),
+    "agenda": ("Reading your calendar", "Read your calendar"),
+    "add_event": ("Adding the event", "Event handled"),
+    "call_phone": ("Placing the call", "Call handled"),
+    "contacts": ("Looking up contacts", "Looked up contacts"),
+    "save_contact": ("Saving the contact", "Contact saved"),
+    "approvals": ("Checking approvals", "Checked approvals"),
+    "message_me": ("Messaging you", "Message sent to you"),
+    "web_scout": ("Searching the web", "Searched the web"),
+    "list_web_scouts": ("Listing saved searches", "Listed saved searches"),
+    "start_watch": ("Setting up a watch", "Watch scheduled"),
+    "search_codex": ("Searching your code", "Searched your code"),
+    "list_codex_ideas": ("Listing code ideas", "Listed code ideas"),
+    "search_studies": ("Searching your papers", "Searched your papers"),
+    "memory_upsert": ("Writing to memory", "Saved to memory"),
+    "memory_search": ("Searching memory", "Searched memory"),
+    "commitment_add": ("Recording the commitment", "Commitment recorded"),
+    "commitment_list": ("Listing open loops", "Listed open loops"),
+    "commitment_done": ("Closing the loop", "Loop closed"),
+    "schedule_task": ("Scheduling the task", "Task scheduled"),
+}
+
+
+def tool_label(name: str, raw_args: Any = None, *, done: bool = False, ok: bool = True) -> str:
+    """Short public label for a tool step: the verb plus the obvious argument (query, title), never secrets."""
+    verbs = TOOL_VERBS.get(name, (f"Running {name}", f"Ran {name}"))
+    label = verbs[1] if done and ok else (f"{verbs[0]} failed" if done else verbs[0])
+    args = _parse_args(raw_args) if raw_args is not None else {}
+    hint = ""
+    for key in ("query", "goal", "title", "name", "file"):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            hint = v.strip()
+            break
+    if hint and name not in ("send_email", "call_phone", "read_email"):  # never echo message content or numbers
+        label += f" · {short(hint, 60)}"
+    return label
+
+
 def _parse_args(raw_args: Any) -> dict:
     if isinstance(raw_args, dict):
         return raw_args
@@ -464,9 +507,13 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
             if act == "prune":
                 n = ira_mgr.memory.prune_matching(fn, line)
                 out = f"Pruned {n} line(s) matching '{line}' from {fn}."
+                trace["note"] = {"status": "removed" if n else "unchanged", "file": fn}
             else:
                 changed = ira_mgr.memory.add_line(fn, line)
                 out = f"Saved to {fn}: {line}" if changed else f"Already present in {fn}."
+                # The receipt for the writing animation: only a committed write is ever drawn as ink.
+                trace["note"] = {"status": "saved" if changed else "duplicate", "file": fn,
+                                 "text": short(line.lstrip("-* ").strip(), 240)}
             ira_mgr.backup_soon()
             trace["summary"] = short(out, 100)
             return out, trace
@@ -553,13 +600,23 @@ async def run_ira_agent_loop(
     max_hops: int = MAX_TOOL_HOPS,
     max_tokens: int = 1100,
     temperature: float = 0.35,
+    turn=None,
 ) -> tuple[str, list[dict]]:
-    """Bounded ReAct tool-calling loop for Ira using Sabha's live LLM (vLLM/OpenAI/Anthropic)."""
+    """Bounded ReAct tool-calling loop for Ira using Sabha's live LLM (vLLM/OpenAI/Anthropic).
+
+    With a live `turn`, answer text is published as it streams (through ira_turns.SafeText, which never lets
+    hidden reasoning or tool markup out) and each model hop and tool call is a visible step."""
     model = ira_mgr._pick_model()
     if not model or model.get("kind") == "mock" or getattr(ira_mgr.hub.cfg, "demo", False):
         return "", []
 
-    req_model = {**model, "extra_body": {**(model.get("extra_body") or {}), "chat_template_kwargs": {"enable_thinking": False}}}
+    req_model = {**model, "extra_body": {**(model.get("extra_body") or {}), "chat_template_kwargs": {"enable_thinking": False},
+                                         "temperature": temperature}}
+
+    def on_piece(kind: str, piece: str) -> None:
+        if turn is not None and kind == "text" and piece:
+            turn.mark("first_token")
+            turn.publish(piece)
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
@@ -569,11 +626,14 @@ async def run_ira_agent_loop(
 
     for hop in range(max_hops):
         calls: list[dict] = []
+        if turn is not None:
+            turn.step(f"hop{hop}", "Thinking" if hop == 0 else "Reading the results", kind="model")
         try:
             text, _, _ = await stream_chat(
                 ira_mgr.hub.http,
                 req_model,
                 messages,
+                on_piece=on_piece,
                 tools=ALL_IRA_TOOLS if hop < max_hops - 1 else None,
                 calls=calls,
                 max_tokens=max_tokens,
@@ -581,18 +641,27 @@ async def run_ira_agent_loop(
             )
         except ChatError as e:
             # Some local servers reject `tools` if tool-call parser isn't enabled; retry cleanly once without tools
-            if hop == 0 and ("tool" in str(e).lower() or "400" in str(e)):
+            published = turn is not None and turn.answer_text()
+            if hop == 0 and not published and ("tool" in str(e).lower() or "400" in str(e)):
                 log.info("ira tool loop falling back to plain completion: %s", e)
                 try:
                     text, _, _ = await stream_chat(
-                        ira_mgr.hub.http, req_model, messages, max_tokens=max_tokens, timeout_s=150
+                        ira_mgr.hub.http, req_model, messages, on_piece=on_piece, max_tokens=max_tokens, timeout_s=150
                     )
+                    if turn is not None:
+                        turn.end_hop()
+                        turn.step(f"hop{hop}", "Answered", "succeeded")
                     return strip_think(text).strip(), traces
                 except ChatError:
                     return "", traces
             log.warning("ira tool loop error on hop %d: %s", hop, e)
+            if turn is not None:
+                turn.end_hop()
+                turn.step(f"hop{hop}", "The model stopped", "failed")
             return final_text, traces
 
+        if turn is not None:
+            turn.end_hop()
         clean = strip_think(text).strip()
         if not calls:
             clean, inline_calls = _extract_inline_tool_calls(clean)
@@ -600,7 +669,11 @@ async def run_ira_agent_loop(
 
         if not calls:
             final_text = clean
+            if turn is not None:
+                turn.step(f"hop{hop}", "Answered", "succeeded")
             break
+        if turn is not None:
+            turn.step(f"hop{hop}", f"Decided on {len(calls[:4])} action{'s' if len(calls[:4]) != 1 else ''}", "succeeded")
 
         # Append assistant message with tool calls
         asst_tool_calls = []
@@ -616,8 +689,18 @@ async def run_ira_agent_loop(
         # Execute tool calls (sequentially for safety on state mutations, fast for reads)
         for tc in asst_tool_calls:
             fn = tc["function"]["name"]
+            if turn is not None:
+                turn.step(tc["id"], tool_label(fn, tc["function"]["arguments"]), kind="tool", tool=fn)
             out_txt, tr = await execute_ira_tool(ira_mgr, fn, tc["function"]["arguments"])
             traces.append(tr)
+            if turn is not None and isinstance(tr.get("note"), dict):
+                note = tr.pop("note")
+                turn.emit("ira.note", {"op_id": tc["id"], **note})
+            if turn is not None:
+                state = "waiting" if tr.get("needs_approval") else ("succeeded" if tr.get("ok") else "failed")
+                turn.step(tc["id"], tool_label(fn, tc["function"]["arguments"], done=True, ok=tr.get("ok", True)), state,
+                          summary=short(tr.get("summary") or "", 160) or None, ref=tr.get("ref"),
+                          approval_id=tr.get("approval_id"))
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn, "content": out_txt})
 
     return final_text, traces

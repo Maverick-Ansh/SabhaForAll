@@ -38,6 +38,8 @@ from . import webtools
 from .ira_lipsync import build_timeline, parse_acted_text
 from .ira_memory import IraMemory, _extract_json
 from .ira_tools import run_ira_agent_loop
+from .ira_turns import TurnRegistry, choose_lane
+from .talk import ChatError, stream_chat, strip_think
 from .codex import _parse_json_obj
 from .models import auth_headers
 from .personal import agenda as cal_agenda
@@ -151,6 +153,22 @@ IRA_CHAT_SYSTEM = (
     "6. ACTING CUES: Sprinkle 1 to 3 subtle inline emotion tags right before sentences when mood shifts: "
     "[warm], [happy], [excited], [laugh], [think], [curious], [focused], [surprised], [concerned], [sad], [playful], [proud], or [shy]. "
     "Never explain the tags; keep answers crisp and high-signal."
+)
+
+# Added to the system prompt when the answer is streamed to speech as it is written.
+LIVE_RULES = (
+    "\nLIVE VOICE: Your words are spoken aloud as you write them. Open with the key point in a short first "
+    "sentence. If you need a tool, call it FIRST with no lead-in text, and never say something is done, saved, "
+    "sent or found before the tool result confirms it. No markdown tables unless asked; keep it conversational."
+)
+
+# Lean prompt for conversational turns that need no tools (see ira_turns.choose_lane).
+FAST_SYSTEM = (
+    "You are {companion_name}, the owner's personal Chief-of-Staff companion inside Sabha. Personality: {companion_vibe} "
+    "This turn is conversation: answer from the chat and your own knowledge, warmly and briefly (1-4 sentences "
+    "unless asked for more). You cannot see the owner's calendar, mail or files in this turn, so never claim to "
+    "have checked them; offer to look if it helps. Open with the point. You may use at most one inline acting tag "
+    "such as [warm], [happy], [think], [curious], [focused], [concerned], [playful] right before a sentence."
 )
 
 ERRAND_SYSTEM = (
@@ -533,6 +551,7 @@ class IraManager:
         self._stt_model = None
         self._stt_error = ""
         self._stt_model_name = os.environ.get("SABHA_IRA_STT_MODEL", "base.en")
+        self.turns = TurnRegistry(self)
 
     # ------------------------------------------------------------ persistence
 
@@ -975,6 +994,7 @@ class IraManager:
                 await self._sched_task
             except asyncio.CancelledError:
                 pass
+        await self.turns.close()
         for t in list(self._running.values()):
             t.cancel()
         if self._running:
@@ -1423,11 +1443,18 @@ class IraManager:
         ps = self.hub.personal.cfg
         return "\nOwner preferences: " + ps.get("rules", "") + "\nContacts: " + json.dumps(ps["contacts"])[:3000]
 
-    async def talk(self, text: str, *, source: str = "web") -> dict:
-        """Direct chat with Ira powered by her multi-step ReAct tool-calling brain (20+ tools)."""
+    async def talk(self, text: str, *, source: str = "web", turn=None) -> dict:
+        """Direct chat with Ira powered by her multi-step ReAct tool-calling brain (20+ tools).
+
+        With `turn` (sabha/ira_turns.py) every step and the answer text are published live as they happen;
+        without it the behaviour is the classic one-shot reply."""
         raw = str(text or "").strip()
         if not raw:
             raise ApiError(400, "message is empty")
+        if turn is not None:
+            turn.mark("admitted")
+            turn.lane = choose_lane(raw)
+            turn.set_state("working")
         self.last_interaction_ts = now()
         self.state_mood = "thinking"
         self.memory.record_episode(f"chat:{source}", raw)
@@ -1439,23 +1466,42 @@ class IraManager:
         if re.search(r"\b(?:remember(?:\s+that)?|forget(?:\s+that)?)\b", raw, re.I):
             _, ops = self.memory._heuristic_ops([{"text": raw}])
             changed = []
+            saved_ops = []
             for op in ops:
                 if op["op"] == "add" and self.memory.add_line(op["file"], op["line"]):
                     changed.append(f"saved to `{op['file']}`")
+                    saved_ops.append(op)
                 elif op["op"] == "prune" and self.memory.prune_matching(op["file"], op["match"]):
                     changed.append(f"pruned from `{op['file']}`")
             if changed:
                 mem_note = f" *(Memory updated: {', '.join(changed)}.)*"
+                if turn is not None:
+                    turn.lane = "agent"
+                    for op in saved_ops:
+                        if op["op"] == "add":
+                            turn.emit("ira.note", {"op_id": new_id("op"), "status": "saved", "file": op["file"],
+                                                   "text": short(str(op["line"]).lstrip("-* ").strip(), 240)})
+                    turn.step("memory", "Saved to memory: " + ", ".join(changed), "succeeded", kind="memory")
 
         # Check if owner directly asked Ira to orchestrate compute, worker cells, models, or agent configs!
         action = await self._maybe_direct_action(raw)
         if action is not None:
+            if turn is not None:
+                turn.lane = "action"
+                turn.step("action", short(action.get("reply") or "Direct action", 110), "succeeded", kind="action")
+                turn.publish(action["reply"])
             reply = action["reply"] + mem_note
             self.memory.record_episode("ira_action", short(reply, 400))
-            msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "action", "action": action, "ts": now()}
+            msg = {"id": turn.reply_id if turn is not None else new_id("im"), "role": "ira", "text": reply,
+                   "kind": "action", "action": action, "ts": now()}
             self._append_chat(msg)
             self.state_mood = "idle"
             return {"ok": True, "message": msg, "action": action, "memory": self.memory.summary()}
+
+        if turn is not None and turn.lane == "fast" and not mem_note:
+            fast = await self._fast_reply(raw, turn)
+            if fast is not None:
+                return fast
 
         mem_ctx = self.memory.context_for(raw, max_chars=2200)
         active = [t for t in self.tasks.values() if t.get("status") in ("running", "queued", "scheduled")][:8]
@@ -1481,7 +1527,12 @@ class IraManager:
         ch_status = self.channels_status()
         asks_cal = any(k in low_raw for k in ("calendar", "schedule", "agenda", "today", "tomorrow", "event", "meeting", "free", "busy", "plan", "day"))
         if ch_status.get("calendar", {}).get("ok"):
+            if turn is not None:
+                turn.step("ctx_calendar", "Reading your calendar", kind="context")
             cal_feed = await self.feed("agenda", fresh=asks_cal)
+            if turn is not None:
+                turn.step("ctx_calendar", "Read your calendar" if cal_feed.get("ok") else "Calendar unavailable",
+                          "succeeded" if cal_feed.get("ok") else "failed")
             if cal_feed.get("ok"):
                 evs = cal_feed.get("events") or []
                 if evs:
@@ -1503,7 +1554,12 @@ class IraManager:
 
         inbox_block = ""
         if ch_status.get("email", {}).get("ok") and any(k in low_raw for k in ("email", "mail", "inbox", "unread")):
+            if turn is not None:
+                turn.step("ctx_inbox", "Reading your inbox headers", kind="context")
             in_feed = await self.feed("inbox")
+            if turn is not None:
+                turn.step("ctx_inbox", "Read your inbox headers" if in_feed.get("ok") else "Inbox unavailable",
+                          "succeeded" if in_feed.get("ok") else "failed")
             if in_feed.get("ok"):
                 msgs = in_feed.get("messages") or []
                 lines = [f"- {'[UNREAD] ' if m.get('unread') else ''}{short(m.get('subject', ''), 100)} — {m.get('from', '')}" for m in msgs[:8]]
@@ -1522,11 +1578,19 @@ class IraManager:
         )
         av_meta = next((a for a in IRA_AVATARS if a["id"] == self.cfg.get("avatar")), IRA_AVATARS[0])
         sys_p = IRA_CHAT_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + persona + self.owner_guidance()
+        if turn is not None:
+            sys_p += LIVE_RULES
+            turn.mark("context_ready")
         reply, tool_trace = await run_ira_agent_loop(
-            self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4,
+            self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4, turn=turn,
         )
+        if turn is not None and turn.answer_text():
+            # What the owner saw and heard is the reply (lead-ins before tools included).
+            reply = turn.answer_text()
         if not reply and not tool_trace:
             reply = await self._llm(sys_p, prompt, max_tokens=900, temperature=0.3 if asks_cal else 0.45)
+            if turn is not None and reply:
+                turn.publish(reply)
         if not reply:
             if tool_trace:
                 reply = "Done — here is what I executed:\n" + "\n".join(
@@ -1543,10 +1607,12 @@ class IraManager:
                 )
         elif mem_note and "memory" not in reply.lower():
             reply += mem_note
+        if turn is not None and not turn.answer_text():
+            turn.publish(reply.replace(mem_note, "") if mem_note else reply)
 
         self.memory.record_episode("ira_reply", short(reply, 400))
         msg = {
-            "id": new_id("im"),
+            "id": turn.reply_id if turn is not None else new_id("im"),
             "role": "ira",
             "text": reply,
             "kind": "chat",
@@ -1565,6 +1631,59 @@ class IraManager:
             "approvals": pending_appr,
             "memory": self.memory.summary(),
         }
+
+    async def _fast_reply(self, raw: str, turn) -> dict | None:
+        """Conversational turn without tools: lean, cache-friendly prompt, streamed from the first token.
+        Returns None to fall back to the full agent (no model, or the model reached for a tool)."""
+        m = self._pick_model()
+        if not m or m.get("kind") == "mock" or self.hub.cfg.demo or not self.hub.http:
+            return None
+        av_meta = next((a for a in IRA_AVATARS if a["id"] == self.cfg.get("avatar")), IRA_AVATARS[0])
+        persona = f"\nOwner persona note: {self.cfg.get('persona_note')}" if self.cfg.get("persona_note") else ""
+        owner = (self.hub.personal.owner().get("name") if getattr(self.hub, "personal", None) else "") or "the owner"
+        system = FAST_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + persona + LIVE_RULES
+        history = [{"role": "user" if x["role"] == "user" else "assistant", "content": short(x["text"], 600)}
+                   for x in self.chat[-7:-1] if x.get("text")]
+        feel = getattr(turn, "feel", None) or {}
+        max_tokens = {"brief": 160, "detailed": 900}.get(feel.get("depth"), 384)
+        msgs = [{"role": "system", "content": system}, *history,
+                {"role": "user", "content": f"({owner}, {time.strftime('%a %H:%M')}) {raw}"}]
+        req = {**m, "extra_body": {**(m.get("extra_body") or {}), "chat_template_kwargs": {"enable_thinking": False},
+                                   "temperature": 0.5}}
+        turn.step("hop0", "Answering", kind="model")
+
+        def on_piece(kind: str, piece: str) -> None:
+            if kind == "text" and piece:
+                turn.mark("first_token")
+                turn.publish(piece)
+
+        try:
+            text, _, _ = await stream_chat(self.hub.http, req, msgs, on_piece=on_piece, max_tokens=max_tokens, timeout_s=90)
+        except ChatError as e:
+            log.info("ira fast lane failed, using the agent: %s", e)
+            turn.step("hop0", "Answering", "failed")
+            if turn.answer_text():
+                raise ApiError(502, "the model stopped mid-answer") from None
+            return None
+        turn.end_hop()
+        turn.step("hop0", "Answered", "succeeded")
+        reply = turn.answer_text() or strip_think(text).strip()
+        if not reply:
+            return None
+        self.memory.record_episode("ira_reply", short(reply, 400))
+        msg = {"id": turn.reply_id, "role": "ira", "text": reply, "kind": "chat", "source": turn.source,
+               "tool_trace": [], "lane": "fast", "ts": now()}
+        self._append_chat(msg)
+        self.state_mood = "idle"
+        return {"ok": True, "message": msg, "tool_trace": [], "approvals": [], "memory": self.memory.summary()}
+
+    def on_turn_cancelled(self, turn) -> None:
+        """A live turn was stopped: keep what was already said, mark it, and free the mood."""
+        said = turn.answer_text()
+        if said and not any(x.get("id") == turn.reply_id for x in self.chat):
+            self._append_chat({"id": turn.reply_id, "role": "ira", "text": said, "kind": "chat", "source": turn.source,
+                               "tool_trace": [], "stopped": True, "ts": now()})
+        self.state_mood = "idle"
 
     async def run_playbook(self, pid: str) -> dict:
         pb = self.memory.get_playbook(pid)
