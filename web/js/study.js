@@ -1029,7 +1029,7 @@ export function createStudy() {
     wireDot.setAttribute('cx', ex); wireDot.setAttribute('cy', ey);
   }
 
-  function frame(gid, sub, body, foot, askFor, last = false, pageNum = null) {
+  function frame(gid, sub, body, foot, askFor, last = false, pageNum = null, extraSugs = null) {
     const meta = G[gid];
     const dockBtn = h('button.btn.ghost.icon.st-dock-btn', {
       title: 'Lower window to read document (H)',
@@ -1088,7 +1088,9 @@ export function createStudy() {
     }, { passive: true });
     winHead.addEventListener('touchend', () => { headSwipeY = null; }, { passive: true });
 
-    const qs = gid === 'atlas' && last ? ((study.guides.atlas.extra || {}).questions || []) : [];
+    const qs = extraSugs && extraSugs.length
+      ? extraSugs
+      : (gid === 'atlas' && last ? ((study.guides.atlas.extra || {}).questions || []) : []);
     const inner = h('div.st-win-body.scroll', null, h('div.st-stop', null, body), askOut);
     win.replaceChildren(
       h('div.st-win-glow'),
@@ -1165,7 +1167,35 @@ export function createStudy() {
   function nextPara(i) { for (let j = i + 1; paper && j < paper.paras.length; j++) if (isReadable(j)) return j; return null; }
   function prevPara(i) { for (let j = i - 1; j >= 0; j--) if (isReadable(j)) return j; return null; }
 
-  async function openLantern(i) {
+  function enhanceLanternMd(root) {
+    if (!root || root.querySelector('.st-origin')) return root;
+    const kids = Array.from(root.children);
+    const idx = kids.findIndex((el) => {
+      const txt = (el.textContent || '').trim();
+      if (/^H[2-5]$/.test(el.tagName) && /how a researcher arrived/i.test(txt)) return true;
+      if (el.tagName === 'P' && el.firstElementChild && el.firstElementChild.tagName === 'STRONG' && /how a researcher arrived/i.test(el.firstElementChild.textContent || '')) return true;
+      return false;
+    });
+    if (idx < 0) return root;
+    const card = h('div.st-origin', null,
+      h('div.st-origin-head', null,
+        h('span.st-origin-dot', { 'aria-hidden': 'true' }),
+        h('span.st-origin-title', null, 'How a researcher arrived here')));
+    const first = kids[idx];
+    // Keep any trailing text inside a bold-lead paragraph (after the bold title)
+    if (first.tagName === 'P') {
+      first.firstElementChild.remove();
+      if ((first.textContent || '').trim()) card.append(first);
+      else first.remove();
+    } else {
+      first.remove();
+    }
+    for (let j = idx + 1; j < kids.length; j++) card.append(kids[j]);
+    root.append(card);
+    return root;
+  }
+
+  async function openLantern(i, forceRefresh = false) {
     if (!paper) return;
     i = firstPara(i);
     const item = paper.paras[i];
@@ -1178,6 +1208,11 @@ export function createStudy() {
     const slot = h('div.st-lantern');
     const jump = h('select.st-jump', { 'aria-label': 'Jump to a section', onchange: (e) => { const f = +e.target.value; openLantern(firstPara(nextPara(f - 1) ?? f)); } },
       paper.sections.map((s, n) => h('option', { value: s.first, selected: n === item.sec }, s.title)));
+    const regen = h('button.btn.ghost.icon.sm', {
+      type: 'button',
+      title: 'Re-explain this passage with fresh derivation steps',
+      onclick: () => openLantern(i, true),
+    }, icon('refresh', 13));
     const back = h('button.btn.ghost.sm', { disabled: prevPara(i) == null, onclick: () => step(-1) }, chev('l'), 'Back');
     const next = nextPara(i) != null
       ? h('button.btn.brand.sm.st-next', { onclick: () => step(1) }, 'Next', chev('r'))
@@ -1198,27 +1233,31 @@ export function createStudy() {
         })));
     }
     bodyNodes.push(slot);
+    const hasMath = item.kind === 'eq' || /\$[^$\n]+\$|\\\[|\\\(/.test(item.text || '');
+    const sugs = hasMath
+      ? ['Show every algebraic step from start to finish', 'What breaks if we drop or change a term?']
+      : null;
     const label = item.kind === 'fig' ? `figure · ${k} of ${total}` : item.kind === 'eq' ? `equation ${item.eq_num || ''} · ${k} of ${total}`.replace(/\s+/g, ' ') : `paragraph ${k} of ${total}`;
-    frame('lantern', `${label}${secTitle ? ' · ' + secTitle : ''}`, bodyNodes, [jump, h('span.spacer'), back, next], () => ({ i }), false, item.page || null);
-    const have = explains.get(i);
-    if (have) { slot.append(md(have)); return; }
-    const waitMsg = item.kind === 'fig' ? 'Lantern is studying this figure' : item.kind === 'eq' ? 'Lantern is breaking down this equation' : 'Lantern is reading this paragraph';
+    frame('lantern', `${label}${secTitle ? ' · ' + secTitle : ''}`, bodyNodes, [jump, regen, h('span.spacer'), back, next], () => ({ i }), false, item.page || null, sugs);
+    const have = forceRefresh ? null : explains.get(i);
+    if (have) { slot.append(enhanceLanternMd(md(have))); return; }
+    const waitMsg = item.kind === 'fig' ? 'Lantern is studying this figure' : item.kind === 'eq' ? 'Lantern is breaking down this equation & how it was derived' : 'Lantern is reading this paragraph';
     slot.append(h('div.st-think.big', null, h('i'), h('i'), h('i')), h('div.micro.dim', null, waitMsg));
     const streamKey = `${currentId}:${i}`;
     const sv = createStreamView();
     lanternStreams.set(streamKey, { slot, sv, started: false });
     try {
-      const r = await post(`/api/studies/${enc(currentId)}/explain`, { i });
+      const r = await post(`/api/studies/${enc(currentId)}/explain`, forceRefresh ? { i, refresh: true } : { i });
       explains.set(i, r.text);
       const st = lanternStreams.get(streamKey);
       lanternStreams.delete(streamKey);
       if (tour && tour.gid === 'lantern' && tour.i === i) {
-        if (st && st.started) st.sv.finish(r.text);
-        else slot.replaceChildren(md(r.text));
+        if (st && st.started) { st.sv.finish(r.text); enhanceLanternMd(st.sv.el); }
+        else slot.replaceChildren(enhanceLanternMd(md(r.text)));
       }
     } catch (e) {
       lanternStreams.delete(streamKey);
-      if (tour && tour.gid === 'lantern' && tour.i === i) slot.replaceChildren(h('div.st-err', null, e.message), h('button.btn.sm.ghost', { onclick: () => openLantern(i) }, 'Try again'));
+      if (tour && tour.gid === 'lantern' && tour.i === i) slot.replaceChildren(h('div.st-err', null, e.message), h('button.btn.sm.ghost', { onclick: () => openLantern(i, forceRefresh) }, 'Try again'));
     }
   }
 

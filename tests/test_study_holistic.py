@@ -251,6 +251,15 @@ def unit_tests() -> None:
     check("clean text: de-hyphenates co-variance while preserving storage- and",
           "covariance" in dehyph and "storage-\nand" in dehyph, repr(dehyph))
 
+    from sabha import study as study_mod
+    check("lantern math detection: detects math vs plain prose",
+          study_mod._para_has_math("We minimize $\\mathcal{L}(\\theta)$ over batches.")
+          and not study_mod._para_has_math("This paper studies world models for robotics."),
+          "math detection mismatch")
+    check("lantern prompts: include researcher derivation path section",
+          "How a researcher arrived here" in study_mod.LANTERN_EQUATION_TASK
+          and "How a researcher arrived here" in study_mod.LANTERN_MATH_PARA_TASK)
+
 
 def live_auth_hub_e2e() -> None:
     token = "tok_test_holistic_9911"

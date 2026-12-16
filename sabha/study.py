@@ -80,15 +80,31 @@ matters, ordered as a story with the headline result first. Answer with ONE JSON
 LANTERN_TASK = """Explain the paragraph above to a smart learner who is new to this field. Use this markdown shape:
 **In plain words** 2 to 4 sentences.
 **Why it is here** one sentence on what this paragraph does for the paper.
-**Math & symbols** if there are any formulas, variables, or equations, break down EACH key symbol/term in bullets like - $x_t$: meaning (write $...$ directly, NEVER inside backticks). Leave this part out only if there is no math.
 **Terms** up to 3 bullets **term**: meaning, only for jargon a newcomer would not know. Leave out if none.
-Under 220 words. Always wrap math symbols in $...$ without backticks so KaTeX renders them cleanly. Do not repeat the paragraph."""
+Under 200 words. Always wrap any math symbols in $...$ without backticks so KaTeX renders them cleanly. Do not repeat the paragraph."""
+
+LANTERN_MATH_PARA_TASK = """Explain the paragraph above to a smart learner who is new to this field. Use this exact markdown shape:
+**In plain words** 2 to 3 crisp sentences.
+**Why it is here** one sentence on what this paragraph does for the paper.
+**Math & symbols** break down EACH key symbol/term in bullets like - $x_t$: meaning (write $...$ directly, NEVER inside backticks).
+**Terms** up to 2 bullets **term**: meaning, only for jargon a newcomer would not know. Leave out if none.
+#### How a researcher arrived here
+A numbered list (2 to 4 crisp steps) tracing how an AI researcher came up with this idea or formula:
+1. **The bottleneck / starting point** — what failed before, or what principle/setup they started from.
+2. **The key move** — the mathematical step, bound, or design trick that bridged the gap (use $...$ where helpful).
+3. **Hitting this result** — how that step leads directly to the exact claim or formula in this paragraph.
+Under 340 words. Always wrap math symbols in $...$ without backticks so KaTeX renders them cleanly. Do not repeat the paragraph."""
 
 LANTERN_EQUATION_TASK = """Walk a smart learner carefully through this equation from the paper. Use this exact markdown shape:
 **In plain words** 2 to 3 crisp sentences on what this equation expresses intuitively.
 **Symbol by symbol** bullet list explaining every key variable, subscript, superscript, and operator like - $\\Sigma_z$: what it stands for in this paper (write $...$ directly, NEVER inside backticks).
 **Intuition** 1 to 2 sentences on what each term pushes the model to do (or what breaks if a term is removed).
-Under 240 words. Always wrap math in $...$ or $$...$$ without backticks so KaTeX renders cleanly."""
+#### How a researcher arrived here
+A numbered list (3 to 5 crisp steps) tracing the exact intellectual and mathematical path an AI researcher took to invent or derive this equation:
+1. **The bottleneck / starting point** — what failed in the naive approach, or what classical law/identity/prior equation they started from.
+2. **The key mathematical move** — the exact substitution, decomposition, bound, or design trick (show intermediate math in $...$ where helpful).
+3. **Landing on this formula** — how those steps simplify into this exact equation on screen and why this form was chosen over alternatives.
+Under 380 words. Always wrap math in $...$ or $$...$$ without backticks so KaTeX renders cleanly. Never invent equations or claims not grounded in the paper or standard mathematics."""
 
 HORIZON_QUERIES = """Give 3 arXiv search queries for newer work related to this paper: follow-ups, rivals, and the
 same problem solved another way. Each query is 2 to 4 keywords, not a sentence. Answer with ONE JSON object only:
@@ -100,8 +116,19 @@ HORIZON_TASK = """You help a learner see where this paper can go next. Answer wi
  "papers": [{"n": a number from the FOUND PAPERS list, "why": "one sentence: what it adds or how it relates"}]}
 Give 3 or 4 ideas, 2 or 3 workarounds, and up to 6 papers taken only from the list (none if the list is empty)."""
 
-ASK_TASK = ("The learner asks you a question while reading. Answer it in under 150 words of plain markdown, "
-            "from the paper first. If the paper does not say, say so, then give your best short explanation.")
+ASK_TASK = ("The learner asks you a question while reading. Answer it in under 240 words of clear markdown, "
+            "from the paper first. If they ask how an equation was derived, show the key steps cleanly using $...$ or $$...$$ "
+            "(never wrap math in backticks). If the paper does not say, say so, then give your best short explanation.")
+
+
+_HAS_MATH_RE = re.compile(
+    r"\$[^$\n]{1,300}\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|"
+    r"\\(?:frac|sum|prod|int|mathbb|mathcal|theta|alpha|beta|gamma|sigma|Sigma|lambda|tau|nabla|partial|le|ge|approx|equiv|sim)\b"
+)
+
+
+def _para_has_math(text: str) -> bool:
+    return bool(text and _HAS_MATH_RE.search(text))
 
 
 # ---------------------------------------------------------------- the paper as paragraphs
@@ -1039,7 +1066,8 @@ class StudyManager:
             raise ApiError(400, "i must be a paragraph number") from None
         if not 0 <= i < len(paper["paras"]):
             raise ApiError(400, "no such paragraph")
-        text = await self._explain_one(st, paper, i)
+        refresh = bool(body.get("refresh"))
+        text = await self._explain_one(st, paper, i, refresh=refresh)
         for j in self._next_paras(paper, i, 2):  # the next two are ready by the time the learner gets there
             self._explain_bg(st, paper, j)
         return {"i": i, "text": text}
@@ -1061,10 +1089,10 @@ class StudyManager:
         self.explaining[key] = task
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # a failed prefetch is retried on demand
 
-    async def _explain_one(self, st: dict, paper: dict, i: int) -> str:
+    async def _explain_one(self, st: dict, paper: dict, i: int, refresh: bool = False) -> str:
         """One explanation per paragraph: a second asker waits for the first call; a learner who leaves does not stop it."""
         cache = self._explained(st["id"])
-        if str(i) in cache:
+        if not refresh and str(i) in cache:
             return cache[str(i)]
         key = (st["id"], i)
         task = self.explaining.get(key)
@@ -1092,8 +1120,10 @@ class StudyManager:
         sec = paper["sections"][p["sec"]]["title"] if p["sec"] < len(paper["sections"]) else ""
         if p["kind"] == "h":
             return f"**{p['text']}** is a heading: the paragraphs after it are about this."
-        prev = next((q["text"] for q in reversed(paper["paras"][:i]) if q["kind"] == "p"), "")
-        nxt = next((q["text"] for q in paper["paras"][i + 1:] if q["kind"] == "p"), "")
+        prev_items = [q["text"] for q in reversed(paper["paras"][:i]) if q["kind"] in ("p", "eq")][:2]
+        prev_ctx = "\n\n".join(reversed(prev_items))
+        prev = prev_items[0] if prev_items else ""
+        nxt = next((q["text"] for q in paper["paras"][i + 1:] if q["kind"] in ("p", "eq")), "")
         atlas = (st["guides"]["atlas"].get("extra") or {}).get("one_line") or _clip(st["paper"]["abstract"], 600)
         sid = st["id"]
         stream_cb = lambda piece: self._emit_ephemeral("study.lantern_delta", {"id": sid, "i": i, "delta": piece})  # noqa: E731
@@ -1111,12 +1141,19 @@ class StudyManager:
         if p["kind"] == "eq":
             eq_lbl = p.get("eq_num") or f"on page {p.get('page', '?')}"
             user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
-                    + (f"PARAGRAPH BEFORE THE EQUATION:\n{_clip(prev, 900)}\n" if prev else "")
-                    + (f"PARAGRAPH AFTER THE EQUATION:\n{_clip(nxt, 700)}\n" if nxt else "")
+                    + (f"CONTEXT LEADING UP TO THE EQUATION:\n{_clip(prev_ctx, 1400)}\n" if prev_ctx else "")
+                    + (f"CONTEXT RIGHT AFTER THE EQUATION:\n{_clip(nxt, 700)}\n" if nxt else "")
                     + f"\nTHE EQUATION ({eq_lbl}):\n{p['text']}\n\n{LANTERN_EQUATION_TASK}")
-            return await self._ask(st, "lantern", user, 560, f"equation {i}", on_delta=stream_cb)
+            return await self._ask(st, "lantern", user, 920, f"equation {i}", on_delta=stream_cb)
         n = sum(1 for q in paper["paras"] if q["kind"] in ("p", "eq"))
         k = sum(1 for q in paper["paras"][:i + 1] if q["kind"] in ("p", "eq"))
+        has_math = _para_has_math(p.get("text") or "")
+        if has_math:
+            user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
+                    + (f"CONTEXT BEFORE THIS PARAGRAPH:\n{_clip(prev_ctx, 1200)}\n" if prev_ctx else "")
+                    + (f"CONTEXT AFTER THIS PARAGRAPH:\n{_clip(nxt, 500)}\n" if nxt else "")
+                    + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_MATH_PARA_TASK}")
+            return await self._ask(st, "lantern", user, 820, f"paragraph {i}", on_delta=stream_cb)
         user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
                 + (f"THE PARAGRAPH BEFORE: {_clip(prev, 700)}\n" if prev else "")
                 + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_TASK}")
@@ -1150,7 +1187,7 @@ class StudyManager:
                 + "\nTHE PAPER (shortened):\n\n" + self._body(st, 16000) + "\n\n=== END OF THE PAPER ===\n" + here
                 + f"\nTHE LEARNER ASKS: {q.strip()[:1200]}\n\n{ASK_TASK}")
         on_delta = (lambda piece: self._emit_ephemeral("study.ask_delta", {"id": sid, "req_id": req_id, "guide": guide, "delta": piece})) if req_id else None
-        return {"guide": guide, "answer": await self._ask(st, guide, user, 500, "ask", on_delta=on_delta)}
+        return {"guide": guide, "answer": await self._ask(st, guide, user, 720, "ask", on_delta=on_delta)}
 
     # ------------------------------------------------------------ offline export (Markdown + standalone HTML)
 
