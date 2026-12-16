@@ -38,6 +38,7 @@ from . import webtools
 from .ira_lipsync import build_timeline, parse_acted_text
 from .ira_memory import IraMemory, _extract_json
 from .ira_tools import run_ira_agent_loop
+from .ira_poll import PagePoller
 from .ira_turns import TurnRegistry, choose_lane
 from .talk import ChatError, stream_chat, strip_think
 from .codex import _parse_json_obj
@@ -555,6 +556,7 @@ class IraManager:
         self._stt_error = ""
         self._stt_model_name = os.environ.get("SABHA_IRA_STT_MODEL", "base.en")
         self.turns = TurnRegistry(self)
+        self.polls = PagePoller(self)  # page watches: real-time, no model calls per check
 
     # ------------------------------------------------------------ persistence
 
@@ -984,6 +986,7 @@ class IraManager:
         if self._sched_task is None or self._sched_task.done():
             self._sched_task = asyncio.create_task(self._scheduler_loop())
         if not self.hub.cfg.demo:
+            self.polls.start()
             self._restore_colab_vault()
             asyncio.create_task(asyncio.to_thread(self.restore_from_cloud))
 
@@ -998,6 +1001,7 @@ class IraManager:
             except asyncio.CancelledError:
                 pass
         await self.turns.close()
+        await self.polls.close()
         if self._tts_http is not None:
             await self._tts_http.close()
             self._tts_http = None

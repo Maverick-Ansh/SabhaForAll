@@ -27,6 +27,29 @@ IRA_EXTRA_TOOLS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "watch_page",
+            "description": (
+                "Watch ONE web page in near real time (every 30 s to 24 h) and tell the owner the moment it changes. "
+                "No model calls per check. Use match to focus on part of the page (a keyword, or /regex/), and "
+                "notify_on='appear'/'disappear' for 'tell me when In stock appears' or 'when Sold out goes away'. "
+                "For 'cheapest anywhere' style tracking use the adaptive watch task instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The exact page to watch (http/https)"},
+                    "every_s": {"type": "integer", "description": "Seconds between checks, 30..86400 (default 120)"},
+                    "match": {"type": "string", "description": "Optional keyword or /regex/ to focus on"},
+                    "notify_on": {"type": "string", "enum": ["change", "appear", "disappear"]},
+                    "label": {"type": "string", "description": "Short name for alerts"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_scout",
             "description": (
                 "Run SOTA live web research & verified price comparison (multi-engine RRF + live page JSON-LD price extraction). "
@@ -236,6 +259,7 @@ TOOL_VERBS: dict[str, tuple[str, str]] = {
     "approvals": ("Checking approvals", "Checked approvals"),
     "message_me": ("Messaging you", "Message sent to you"),
     "web_scout": ("Searching the web", "Searched the web"),
+    "watch_page": ("Setting up a page watch", "Watching the page"),
     "list_web_scouts": ("Listing saved searches", "Listed saved searches"),
     "start_watch": ("Setting up a watch", "Watch scheduled"),
     "search_codex": ("Searching your code", "Searched your code"),
@@ -472,6 +496,18 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any, progress=None) -> 
                 + str(rec.get("report") or "")
             )
             return out[:4800], trace
+
+        if name == "watch_page":
+            p = ira_mgr.polls.create(args if isinstance(args, dict) else {})
+            first = await ira_mgr.polls.poll(ira_mgr.polls.get(p["id"]))
+            seen = ("found the match" if first.get("present") else "match not on the page yet") if p["match"] else "baseline saved"
+            if first.get("status") == "error":
+                seen = f"first check failed ({first.get('error')}); will retry with backoff"
+            trace["ref"] = {"tab": "ira", "page_watch_id": p["id"]}
+            trace["summary"] = f"Watching {p['label']} every {p['every_s']} s · {seen}"
+            return (f"Page watch `{p['id']}` set on {p['url']} every {p['every_s']} s"
+                    + (f", focused on '{p['match']}' (notify on {p['notify_on']})" if p["match"] else "")
+                    + f". First check: {seen}. The owner is told the moment it changes."), trace
 
         if name == "list_web_scouts":
             runs = hub.web_research.list()

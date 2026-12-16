@@ -49,6 +49,7 @@ from .codex import CodexManager, add_routes as add_codex_routes
 from .study import StudyManager, add_routes as add_study_routes
 from .web_research import WebResearchManager, add_routes as add_web_research_routes
 from .ira import IraManager, add_routes as add_ira_routes
+from .ira_poll import add_routes as add_ira_poll_routes
 from .ira_turns import add_routes as add_ira_turn_routes
 from . import exchanges
 from .research_feed import ResearchFeed
@@ -1062,6 +1063,7 @@ def create_app(hub: Hub) -> web.Application:
     add_study_routes(r, _hub, _body)
     add_web_research_routes(r, _hub, _body)
     add_ira_turn_routes(r, _hub, _body)
+    add_ira_poll_routes(r, _hub, _body)
     add_ira_routes(r, _hub, _body)
     r.add_get("/api/exchanges/{scope}/{id}", get_exchanges)
     r.add_get("/api/exchanges/{scope}/{id}/{n}", get_exchange)
