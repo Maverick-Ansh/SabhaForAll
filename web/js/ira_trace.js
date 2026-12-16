@@ -74,7 +74,7 @@ export function createTrace({ onStop, openRef } = {}) {
       }
     }
     const ref = step.ref;
-    if (ref && openRef && !r.link && (ref.web_scout_id || ref.task_id || ref.studio)) {
+    if (ref && openRef && !r.link && (ref.web_scout_id || ref.task_id || ref.studio || ref.scout_job_id || ref.tab === 'research')) {
       r.link = h('button.ira-trace-link', { type: 'button', onclick: () => openRef(ref) }, 'Open');
       r.li.append(r.link);
     }

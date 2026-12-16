@@ -1559,7 +1559,19 @@ export function createIra() {
     liveOff = false; // the box has no /api/ira/turns (older hub): stay on the one-shot path
   function openRef(ref) {
     if (ref?.web_scout_id) openWebScout(ref.web_scout_id);
+    else if (ref?.scout_job_id) openScoutJob(ref.scout_job_id);
+    else if (ref?.tab === 'research') nav.go('research');
     else if (ref?.task_id) inspectTask(ref.task_id);
+  }
+  // A long search opens its report once it has one; until then, how far it has got.
+  async function openScoutJob(id) {
+    try {
+      const j = await get('/api/web-research/jobs/' + encodeURIComponent(id));
+      if (j.run_id) openWebScout(j.run_id);
+      else toast('Long search ' + j.status, { sub: `${(j.waves || []).length} waves so far · ${j.query}` });
+    } catch (e) {
+      toast('Long search not found', { tone: 'warn', sub: String(e?.message || e) });
+    }
   }
   function stopLive(reason = 'stop') {
     const t = liveTurn;
@@ -1850,19 +1862,14 @@ export function createIra() {
             ...traces.map((tr) => {
               const cls = 'is-trace-pill' + (tr.needs_approval ? ' is-wait' : tr.ok === false ? ' is-bad' : '');
               const glyph = tr.needs_approval ? '⏳' : tr.ok === false ? '✕' : '✓';
-              const clickable = Boolean(tr.ref?.web_scout_id || tr.ref?.task_id);
+              const clickable = Boolean(tr.ref?.web_scout_id || tr.ref?.task_id || tr.ref?.scout_job_id || tr.ref?.tab === 'research');
               return h(
                 clickable ? 'button' : 'span',
                 {
                   type: clickable ? 'button' : null,
                   class: cls + (clickable ? ' is-link' : ''),
                   title: tr.summary || tr.tool,
-                  onclick: clickable
-                    ? () => {
-                        if (tr.ref?.web_scout_id) openWebScout(tr.ref.web_scout_id);
-                        else if (tr.ref?.task_id) inspectTask(tr.ref.task_id);
-                      }
-                    : null,
+                  onclick: clickable ? () => openRef(tr.ref) : null,
                 },
                 `${glyph} ${tr.tool}`,
                 tr.summary ? h('small', null, ` · ${tr.summary.slice(0, 46)}`) : null,
