@@ -17,6 +17,7 @@ from typing import Any
 from .personal import NAMES as PERSONAL_NAMES, TOOLS as PERSONAL_TOOLS
 from .talk import ChatError, stream_chat, strip_think
 from .util import now, short
+from .ira_actions import STUDIO_NAMES, STUDIO_TOOLS, STUDIO_VERBS, run_studio_tool
 
 log = logging.getLogger("sabha.ira_tools")
 
@@ -245,7 +246,7 @@ IRA_EXTRA_TOOLS: list[dict] = [
     },
 ]
 
-ALL_IRA_TOOLS: list[dict] = list(PERSONAL_TOOLS) + IRA_EXTRA_TOOLS
+ALL_IRA_TOOLS: list[dict] = list(PERSONAL_TOOLS) + IRA_EXTRA_TOOLS + STUDIO_TOOLS
 
 
 # What each tool is doing, in words the owner reads in the live walk-through (running / done).
@@ -273,6 +274,7 @@ TOOL_VERBS: dict[str, tuple[str, str]] = {
     "commitment_list": ("Listing open loops", "Listed open loops"),
     "commitment_done": ("Closing the loop", "Loop closed"),
     "schedule_task": ("Scheduling the task", "Task scheduled"),
+    **STUDIO_VERBS,
 }
 
 
@@ -468,7 +470,13 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any, progress=None) -> 
             trace["summary"] = short(str(out).replace("\n", " "), 140)
             return str(out)[:4500], trace
 
-        # 2) SOTA Web Scout & Watches
+        # 2) Work in the other parts of Sabha (a closed list: sabha/ira_actions.py)
+        if name in STUDIO_NAMES:
+            out, extra = await run_studio_tool(ira_mgr, name, args)
+            trace.update(extra)
+            return out[:4500], trace
+
+        # 3) SOTA Web Scout & Watches
         if name == "web_scout":
             q = str(args.get("query") or "").strip()
             if not q:
