@@ -540,6 +540,9 @@ class IraManager:
         self.active_session_id: str = ""
         self.chat: list[dict] = []
         self._speech_cache = OrderedDict()
+        # Local GPU voice (sabha/tts_kokoro.py) when SABHA_TTS_URL is set; edge-tts is the fallback.
+        self._tts_http = None
+        self._tts_local_down_until = 0.0
         self.cfg: dict = self._load_cfg()
         self.state_mood: str = "idle"  # idle | listening | thinking | speaking | dreaming
         self.last_interaction_ts: float = now()
@@ -995,6 +998,9 @@ class IraManager:
             except asyncio.CancelledError:
                 pass
         await self.turns.close()
+        if self._tts_http is not None:
+            await self._tts_http.close()
+            self._tts_http = None
         for t in list(self._running.values()):
             t.cancel()
         if self._running:
@@ -3057,6 +3063,13 @@ class IraManager:
             self._speech_cache.move_to_end(key)
             audio, words, sentences = self._speech_cache[key]
             return {**audio, **build_timeline(clean, cues, words, sentences)}
+        local = await self._local_speech(clean, v, rate)
+        if local is not None:
+            audio, word_bounds = local
+            self._speech_cache[key] = (audio, word_bounds, [])
+            if len(self._speech_cache) > 64:
+                self._speech_cache.popitem(last=False)
+            return {**audio, **build_timeline(clean, cues, word_bounds, [])}
         try:
             import edge_tts  # type: ignore
         except ImportError:
@@ -3104,6 +3117,34 @@ class IraManager:
         if len(self._speech_cache) > 64:
             self._speech_cache.popitem(last=False)
         return {**audio, **build_timeline(clean, cues, word_bounds, sent_bounds)}
+
+    async def _local_speech(self, clean: str, voice: str, rate: str) -> tuple[dict, list[dict]] | None:
+        """The GPU voice next to the model, or None (not configured, down, slow): the caller uses edge-tts.
+
+        A failure parks the local voice for 30 s so a dead sidecar never adds a timeout to every clause.
+        """
+        url = (os.environ.get("SABHA_TTS_URL") or "").strip().rstrip("/")
+        if not url or time.monotonic() < self._tts_local_down_until:
+            return None
+        import aiohttp
+
+        if self._tts_http is None or self._tts_http.closed:
+            self._tts_http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, sock_connect=1.5))
+        try:
+            speed = 1.0 + int(rate.rstrip("%")) / 100.0
+            async with self._tts_http.post(url + "/tts", json={"text": clean, "voice": voice, "speed": speed}) as r:
+                body = await r.json()
+                if r.status != 200 or not body.get("audio_b64"):
+                    raise RuntimeError(f"HTTP {r.status}: {short(str(body.get('error') or ''), 80)}")
+        except Exception as e:  # sidecar down, timed out, or bad reply
+            self._tts_local_down_until = time.monotonic() + 30.0
+            log.warning("local voice unavailable (%s); using edge-tts for 30s", short(f"{type(e).__name__}: {e}", 160))
+            return None
+        words = [{"t": int(w.get("t") or 0), "d": max(40, int(w.get("d") or 0)), "text": str(w.get("text") or "")}
+                 for w in body.get("words") or [] if isinstance(w, dict)]
+        audio = {"ok": True, "voice": voice, "mime": str(body.get("mime") or "audio/wav"), "rate": rate,
+                 "text": clean, "audio_b64": body["audio_b64"], "engine": "kokoro"}
+        return audio, words
 
     async def synthesize_speech(self, text: str, voice: str = "", rate: str = "+2%") -> tuple[bytes, str]:
         """Backward-compatible raw MP3 synthesis."""
