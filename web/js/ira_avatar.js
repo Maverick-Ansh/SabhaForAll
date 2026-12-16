@@ -4,6 +4,10 @@
 // the jaw drops, brows lift and knit, lids squint, eyes look around, cheeks blush.
 // Every channel runs through a critically damped spring, so speech and moods stay smooth at any
 // frame rate. Speech timing comes from the audio clock as it is actually heard.
+// Which mood is shown, and when, is decided by the emotion director (ira_director.js) so a
+// companion stays in character through a whole reply.
+
+import { createDirector } from './ira_director.js';
 
 export const AVATAR_LIST = [
   {
@@ -1065,6 +1069,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     stopAudio();
     id = next;
     root.dataset.avatar = id;
+    director.setPersona(id);
     load();
     try {
       localStorage.setItem('sabha.ira.avatar', id);
@@ -1242,7 +1247,9 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       SHAPES[env > 0.06 ? guess : 'closed'].forEach((v, k) => (visShape[k] = v));
     }
     const hit = clip.payload.emotions?.find((v) => v.t <= time * 1000 && time * 1000 < v.t + v.d);
-    return { env, emo: hit ? normEmotion(hit.emo) : null, voiced: env > 0.05 };
+    // Old boxes send no `src`: a span that starts a clip at t=0 with no src may be a guess, so treat
+    // unknown as auto (the director then applies the full dwell).
+    return { env, emo: hit ? normEmotion(hit.emo) : null, tagged: hit?.src === 'tag', voiced: env > 0.05 };
   }
 
   // ---- parallax (disabled: cursor-driven head/neck shear felt unnatural across companions)
@@ -1262,6 +1269,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     gazeX: spring(), gazeY: spring(), nod: spring(), flash: spring(), talk: spring(), level: spring(),
   };
   const weights = Object.fromEntries(Object.keys(MOODS).map((k) => [k, k === 'idle' ? 1 : 0]));
+  const director = createDirector(id, { hasGesture: (m) => Boolean(MOODS[m]?.once) });
   let prev = performance.now(),
     blinkAt = prev + 1800,
     blinkDouble = false,
@@ -1284,8 +1292,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const frameOut = { pose: [0, 0, 0, 0], emo: [0, 0, 0, 0], lids: [0, 0], shape: [0, 0, 0, 0], mood: [0, 0, 0, 0], brow: [0, 0, 0, 0], eyeFx: [0, 0, 0, 0], own: 1, nod: 0, lean: 0, glow: 0, blush: 0 };
 
-  function startMood(next, now) {
-    const once = MOODS[next].once;
+  function startMood(next, now, gesture) {
+    const once = gesture ? MOODS[next].once : null;
     if (once === 'pop') S.nod.v -= 60;
     else if (once === 'jolt') {
       S.nod.v -= 80;
@@ -1321,13 +1329,13 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // Voice: real audio clip, browser speech, or nothing.
     const at = session?.clips?.length ? heard() : 0;
     const clip = session?.clips?.find((c) => at >= c.start && at < c.end);
-    let voice = { env: 0, emo: null, voiced: false };
+    let voice = { env: 0, emo: null, tagged: false, voiced: false };
     if (clip) voice = listen(session, clip);
     else {
       bands.fill(0);
       if (browser && now < browser.until) {
         shapeAt(browser.track, now, visShape);
-        voice = { env: 0.7, emo: null, voiced: true };
+        voice = { env: 0.7, emo: null, tagged: false, voiced: true };
       } else SHAPES.closed.forEach((v, k) => (visShape[k] = v));
     }
     if (voice.voiced) lastVoiced = now;
@@ -1335,24 +1343,28 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     follow(S.talk, talking ? 1 : 0, talking ? 22 : 7, dt);
     follow(S.level, voice.env, 18, dt);
 
-    // Mood: explicit preview > acting cue in the audio > app state > caption > calm.
+    // Mood: explicit preview > acting cue in the audio > app state > caption > calm, filtered by the
+    // director (persona range, minimum dwell, hold through pauses, rationed gestures).
     const preview = acting && now < acting.until ? acting.emo : null;
-    const mood =
-      preview ||
-      voice.emo ||
-      (state === 'thinking' ? 'think' : state === 'listening' ? 'warm' : now < captionUntil ? captionMood : 'idle');
+    const ambient = state === 'thinking' ? 'think' : state === 'listening' ? 'warm' : now < captionUntil ? captionMood : 'idle';
+    const speakingNow = Boolean(session) || Boolean(browser && now < browser.until) || state === 'speaking';
+    const cue = director.update({ now, preview, voice: voice.emo, tagged: voice.tagged, speaking: speakingNow, ambient });
+    const mood = cue.mood;
     if (emotion !== mood) {
       emotion = mood;
       root.dataset.emotion = mood;
-      startMood(mood, now);
+      startMood(mood, now, cue.gesture === mood);
       onEmotion?.(mood);
     }
-    const tau = MOODS[mood].slow ? 0.5 : 0.24;
+    // Slower blends read as feeling; quick ones as twitching. Persona range scales how far a mood plays.
+    const tau = MOODS[mood].slow ? 0.6 : 0.38;
+    const reach = cue.intensity;
     const p = { smile: 0, smirk: 0, browL: 0, browR: 0, inner: 0, widen: 0, squint: 0, blush: 0, roll: 0, lean: 0, gx: 0, gy: 0, chin: 0, open: 0, round: 0 };
     const fw = { warm: 0, focused: 0, think: 0, excited: 0 };
     let restW = 0;
     for (const key in weights) {
-      weights[key] += ((key === mood ? 1 : 0) - weights[key]) * (1 - Math.exp(-dt / tau));
+      const target = key === mood ? reach : key === 'idle' ? 1 - reach : 0;
+      weights[key] += (target - weights[key]) * (1 - Math.exp(-dt / tau));
       const w = weights[key];
       if (w < 0.001) continue;
       const m = MOODS[key];
