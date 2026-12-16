@@ -101,6 +101,7 @@ addEventListener('hashchange', () => {
 nav.go = setMode;
 nav.openArchive = () => archive.setOpen(true, true);
 nav.openCodex = (id) => { setMode('codex'); views.codex.openJob && views.codex.openJob(id); };
+nav.openWebScout = (id) => { setMode('ira'); views.ira.openWebScout && views.ira.openWebScout(id); };
 nav.openThread = (id) => { setMode('talk'); views.talk.openThreadById && views.talk.openThreadById(id); };
 nav.openMission = (id, tab) => { openDrawer(id, tab); };
 nav.watchMission = (id) => {

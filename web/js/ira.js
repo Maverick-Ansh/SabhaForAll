@@ -3,6 +3,7 @@ import { get, put, post, del, getToken } from './api.js';
 import { toast } from './notify.js';
 import { md } from './md.js';
 import { nav } from './nav.js';
+import { createWebScout } from './webscout.js';
 import {
   iraAvatar,
   createIraStage,
@@ -14,7 +15,7 @@ import {
 } from './ira_avatar.js';
 
 const base = '/api/ira';
-const tabs = ['Assistant', 'Today & Tasks', 'Memory', 'Connections', 'Fleet & Spin-Up'];
+const tabs = ['Assistant', 'Today & Tasks', 'Memory', 'Connections', 'Fleet & Spin-Up', 'Web Scout'];
 // One line per mood for the expression chips (acted, and spoken when Auto-voice is on).
 const MOOD_LINES = {
   happy: '[happy] That honestly makes me so happy!',
@@ -667,11 +668,11 @@ export function createIra() {
     const path = base + '/tasks/' + t.id;
     const runAction = async (verb) => {
       if (verb === 'remove') {
-        if (!confirm('Remove this item?')) return;
         await del(path);
         selectedTaskId = null;
         await refresh();
         open(0);
+        toast('Removed');
         return;
       }
       await post(path + '/' + verb);
@@ -681,6 +682,22 @@ export function createIra() {
       await refresh();
       renderInspector();
     };
+    const armedRemove = (() => {
+      let armed = false, tm = 0;
+      const b = button('Remove', async () => {
+        if (!armed) {
+          armed = true;
+          b.classList.add('is-danger-armed');
+          b.textContent = 'Tap again to remove';
+          clearTimeout(tm);
+          tm = setTimeout(() => { armed = false; b.classList.remove('is-danger-armed'); b.textContent = 'Remove'; }, 4000);
+          return;
+        }
+        clearTimeout(tm);
+        await runAction('remove');
+      });
+      return b;
+    })();
     const isRegular = t.recur && t.recur !== 'once';
     const metaParts = [
       isRegular ? `Repeats ${t.recur}` : 'One-time',
@@ -717,7 +734,7 @@ export function createIra() {
             ),
           t.result && button('Read aloud', () => speak(t.result, { manual: true })),
           button('.ics', () => download(path)),
-          button('Remove', () => runAction('remove')),
+          armedRemove,
         ),
       ),
       t.kind === 'watch' && t.watch
@@ -1758,7 +1775,7 @@ export function createIra() {
         taskKey = ''; sideKey = '';
         await refresh();
         toast('Watch started — Ira is running baseline & planning next check');
-        if (created && created.id) openInspector(created.id);
+        if (created && created.id) inspectTask(created.id);
       }, 'is-primary'),
       button('Deep Web Search Now', async () => {
         const query = wGoal.value.trim();
@@ -1767,10 +1784,14 @@ export function createIra() {
         const rec = await post('/api/web-research', { query, mode: wMode.value || '', depth: 'deep', max_rounds: 2 });
         const st = rec.stats || {};
         wOut.replaceChildren(
-          small(`${st.rounds || 1} round(s) · ${st.urls_scanned || 0} URLs · ${st.pages_read || 0} live pages · ${st.offers_found || 0} verified prices · ${st.elapsed_s || 0}s`),
+          row(
+            small(`${st.rounds || 1} round(s) · ${st.urls_scanned || 0} URLs · ${st.pages_read || 0} live pages · ${st.offers_found || 0} verified prices · ${st.elapsed_s || 0}s`),
+            button('Open in Web Scout (Guide & See Map) →', () => openWebScout(rec.id), 'is-primary'),
+          ),
           md(rec.report || 'Done.'),
         );
       }),
+      button('Open Saved Web Scout →', () => open(5)),
     ),
     wOut,
   );
@@ -1878,13 +1899,29 @@ export function createIra() {
       const path = base + '/tasks/' + t.id;
       const action = async (verb) => {
         if (verb === 'remove') {
-          if (!confirm('Remove this task?')) return;
           await del(path);
+          toast('Removed');
         } else await post(path + '/' + verb);
         sideKey = '';
         taskKey = '';
         await refresh();
       };
+      const rmBtn = (() => {
+        let armed = false, tm = 0;
+        const b = button('Remove', async () => {
+          if (!armed) {
+            armed = true;
+            b.classList.add('is-danger-armed');
+            b.textContent = 'Remove?';
+            clearTimeout(tm);
+            tm = setTimeout(() => { armed = false; b.classList.remove('is-danger-armed'); b.textContent = 'Remove'; }, 4000);
+            return;
+          }
+          clearTimeout(tm);
+          await action('remove');
+        });
+        return b;
+      })();
       tasks.append(
         card(
           row(
@@ -1910,7 +1947,7 @@ export function createIra() {
             (running || t.status === 'scheduled') && button('Cancel', () => action('cancel')),
             t.result && button('Read', () => speak(t.result, { manual: true })),
             button('.ics', () => download(path)),
-            button('Remove', () => action('remove')),
+            rmBtn,
           ),
         ),
       );
@@ -2461,6 +2498,29 @@ export function createIra() {
     studio.replaceChildren(fleetCard, spinCard, presetsCard, crewCard);
   }
 
+  let pendingScoutId = null;
+  const webScout = createWebScout({
+    onTurnIntoWatch: async ({ goal, mode: m, target_price }) => {
+      const payload = { goal, mode: m || '' };
+      if (target_price) payload.target_price = target_price;
+      const created = await post(base + '/watches', payload);
+      taskKey = '';
+      sideKey = '';
+      await refresh();
+      toast('Autonomous Watch started', { sub: 'Ira is running baseline & deciding when to check next.' });
+      if (created && created.id) inspectTask(created.id);
+    },
+  });
+
+  function openWebScout(runId = null) {
+    pendingScoutId = runId;
+    if (!data) {
+      tab = 5;
+      return;
+    }
+    open(5, runId);
+  }
+
   function open(i, target) {
     if (!data) return;
     selectedTaskId = null;
@@ -2483,9 +2543,13 @@ export function createIra() {
       if (!panels.size) connectionsHub();
       body.replaceChildren(connections);
       anchor = panels.get({ agenda: 'calendar', inbox: 'email' }[target] || target)?.panel;
-    } else {
+    } else if (i === 4) {
       body.replaceChildren(studio);
       loadOrchestrate();
+    } else if (i === 5) {
+      body.replaceChildren(webScout.el);
+      webScout.activate(target || pendingScoutId || null);
+      pendingScoutId = null;
     }
     renderSidebar();
     if (anchor) anchor.scrollIntoView({ block: 'nearest' });
@@ -2551,9 +2615,13 @@ export function createIra() {
       );
       updateBadges();
       if (first) {
-        body.replaceChildren(assistant);
-        mark(navBar.children[0], true);
-        fit();
+        if (tab === 5) {
+          open(5, pendingScoutId);
+        } else {
+          body.replaceChildren(assistant);
+          mark(navBar.children[0], true);
+          fit();
+        }
       }
       if (selectedTaskId) renderInspector();
       else if (tab === 0) renderAssistant();
@@ -2578,12 +2646,13 @@ export function createIra() {
   body.append(small('Opening your studio…'));
   return {
     el,
+    openWebScout,
     setActive(on) {
       active = on;
       stage.setActive(on);
       clearInterval(timer);
       if (on) {
-        if (data && tab !== 0) open(0);
+        if (data && tab !== 0 && tab !== 5) open(0);
         lastFeed = 0;
         refresh();
         timer = setInterval(refresh, 5000);

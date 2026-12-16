@@ -13,8 +13,8 @@ export function createArchive({ onCount } = {}) {
   let syncing = false;
   let filter = '';
   let closeTimer = 0;
-  let data = { codex: [], studies: [], research: [], desk: [], drive: [], cloud: {} };
-  const expanded = new Set(['codex', 'research', 'talk', 'desk', 'council']);
+  let data = { codex: [], studies: [], web_research: [], research: [], desk: [], drive: [], cloud: {} };
+  const expanded = new Set(['codex', 'web_research', 'research', 'talk', 'desk', 'council']);
 
   const scrim = h('div.ar-scrim', { onclick: () => setOpen(false, true) });
   const syncBtn = h('button.btn.ghost.sm', { title: 'Sync cloud archive', onclick: () => doSync() }, icon('refresh', 13), 'Sync');
@@ -132,7 +132,7 @@ export function createArchive({ onCount } = {}) {
         ? 'HF Cloud ready · tap Sync'
         : 'Local box (add HF_TOKEN for cloud memory)';
 
-    const total = (data.codex || []).length + (data.research || []).length + (data.desk || []).length + threads.length + missions.length + councils.length;
+    const total = (data.codex || []).length + (data.web_research || []).length + (data.research || []).length + (data.desk || []).length + threads.length + missions.length + councils.length;
     if (onCount) onCount(total);
 
     const q = filter.trim().toLowerCase();
@@ -205,7 +205,26 @@ export function createArchive({ onCount } = {}) {
       return els;
     });
 
-    // 2) RESEARCH (Library reports local + GitHub)
+    // 2) WEB SCOUT (Saved Deep Web Searches & Price Scouts)
+    const wrItems = (data.web_research || []).filter((w) => hit(`${w.query} ${w.mode} ${w.id} ${w.summary}`));
+    const gScout = makeGroup('web_research', 'Web Scout', 'search', 'var(--mint)', 'ira', wrItems.length, () =>
+      wrItems.slice(0, 14).map((w) => {
+        const cloudOnly = w.in_cloud && w.on_box === false;
+        const badge = cloudOnly ? h('span.ar-badge.cloud', null, 'cloud · 1-tap')
+          : w.in_cloud ? h('span.ar-badge.cloud', null, 'saved')
+          : h('span.ar-badge', null, w.mode || 'box');
+        const st = w.stats || {};
+        const priceNote = w.top_offer ? `${w.top_offer.price_raw || w.top_offer.price} @ ${w.top_offer.merchant || ''}` : `${st.pages_read || 0} pages · ${st.urls_scanned || 0} URLs`;
+        return h('button.ar-item', {
+          onclick: () => { nav.openWebScout ? nav.openWebScout(w.id) : nav.go('ira'); finishTap(); },
+        },
+        h('div.ar-item-top', null,
+          h('span.ar-item-name', { title: w.query }, w.query || w.id),
+          badge),
+        h('div.ar-item-meta', null, priceNote));
+      }));
+
+    // 3) RESEARCH (Library reports local + GitHub)
     const rItems = (data.research || []).filter((r) => hit(`${r.title} ${r.question} ${r.lid}`));
     const gResearch = makeGroup('research', 'Research', 'flask', 'var(--lilac)', 'research', rItems.length, () =>
       rItems.slice(0, 12).map((r) => h('button.ar-item', {
@@ -288,7 +307,7 @@ export function createArchive({ onCount } = {}) {
         h('div.ar-item-meta', null, `${m.context_window ? Math.round(m.context_window / 1024) + 'K ctx' : ''}`))),
     ]);
 
-    for (const g of [gCode, gResearch, gDesk, gTalk, gCouncil, gLive]) {
+    for (const g of [gCode, gScout, gResearch, gDesk, gTalk, gCouncil, gLive]) {
       if (g) body.appendChild(g);
     }
   }

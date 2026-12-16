@@ -93,6 +93,37 @@ def unit_tests() -> None:
           len(merged) == 2 and merged[0]["merchant"] == "amazon.in" and merged[0]["verified_via"] == "json_ld",
           str(merged))
 
+    # 6) Cloud mirror & cloud-only delete (never resurrects zombie entry)
+    from types import SimpleNamespace
+    from sabha.web_research import WebResearchManager
+    tmp_dir = tempfile.mkdtemp(prefix="sabha-wr-cloud-")
+    deleted_calls, mirrored_calls = [], []
+    fake_sync = SimpleNamespace(
+        token=lambda: "hf_dummy",
+        status=lambda: {"linked": True, "repo": "user/sabha-drive", "has_token": True},
+        mirror_later=lambda items, msg: mirrored_calls.append((set(items.keys()), msg)),
+        delete_paths_later=lambda paths, extra_adds=None, message="": deleted_calls.append((list(paths), set((extra_adds or {}).keys()))),
+    )
+    fake_hub = SimpleNamespace(cfg=SimpleNamespace(data_dir=tmp_dir, demo=False), drive=SimpleNamespace(sync=fake_sync))
+    mgr = WebResearchManager(fake_hub)
+    rec = {"id": "wr_cloud1", "query": "Test cloud search", "mode": "shopping", "depth": "deep", "created_ts": 1000, "offers": [], "sources": [], "report": "ok", "stats": {}}
+    mgr._save(rec)
+    mgr.runs[rec["id"]] = rec
+    mgr._cloud_mirror(rec)
+    check("web_research cloud mirror: uploads run + index.json",
+          len(mirrored_calls) == 1 and "web_research/wr_cloud1.json" in mirrored_calls[0][0] and "web_research/index.json" in mirrored_calls[0][0],
+          str(mirrored_calls))
+    # Simulate cloud-only run (not in local self.runs)
+    mgr._remote["wr_cloud_only"] = {"id": "wr_cloud_only", "query": "Remote only", "mode": "tech", "created_ts": 2000}
+    listed = mgr.list()
+    check("web_research list: merges local + cloud-only runs",
+          any(r["id"] == "wr_cloud_only" and r["in_cloud"] and not r["on_box"] for r in listed),
+          str(listed))
+    mgr.delete("wr_cloud_only")
+    check("web_research delete: removes cloud-only entry & calls delete_paths_later",
+          "wr_cloud_only" not in mgr._remote and len(deleted_calls) == 1 and "web_research/wr_cloud_only.json" in deleted_calls[0][0],
+          str(deleted_calls))
+
 
 def e2e_hub_tests() -> None:
     with socket.socket() as s:
@@ -121,6 +152,23 @@ def e2e_hub_tests() -> None:
               str(wr.get("stats")))
         listed = req(base, "GET", "/api/web-research")["runs"]
         check("web-research: persisted in GET /api/web-research", any(r["id"] == wr["id"] for r in listed))
+        synced = req(base, "POST", "/api/web-research/sync", {})
+        check("web-research: POST /api/web-research/sync returns runs & cloud",
+              isinstance(synced.get("runs"), list) and isinstance(synced.get("cloud"), dict))
+        with urllib.request.urlopen(base + f"/api/web-research/{wr['id']}/export.md?download=1", timeout=10) as r_md:
+            md_txt = r_md.read().decode("utf-8")
+            cd = r_md.headers.get("Content-Disposition", "")
+        check("web-research: export.md serves markdown attachment",
+              "attachment" in cd and wr["query"][:15] in md_txt, f"cd={cd}")
+        arch = req(base, "GET", "/api/archive")
+        check("archive: includes saved web_research runs",
+              any(r["id"] == wr["id"] for r in (arch.get("web_research") or [])))
+        # Create a 2nd run and delete it cleanly (must vanish from list & archive)
+        wr_del = req(base, "POST", "/api/web-research", {"query": "Disposable test query", "depth": "quick"})
+        req(base, "DELETE", f"/api/web-research/{wr_del['id']}")
+        listed_after = req(base, "GET", "/api/web-research")["runs"]
+        check("web-research: DELETE removes run cleanly",
+              not any(r["id"] == wr_del["id"] for r in listed_after))
 
         # 2) Ira Autonomous Watch: target NOT yet hit -> agent decides next_check_in_min & stays scheduled (no spam!)
         w1 = req(base, "POST", "/api/ira/watches", {

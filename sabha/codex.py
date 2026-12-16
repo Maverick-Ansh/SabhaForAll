@@ -960,9 +960,15 @@ class CodexManager:
             studies_list = self.hub.study.list() or []
         except Exception:
             pass
+        web_research_list = []
+        try:
+            web_research_list = self.hub.web_research.list() or []
+        except Exception:
+            pass
         return {
             "codex": codex_list["jobs"],
             "studies": studies_list,
+            "web_research": web_research_list,
             "desk": desk_jobs,
             "research": research_lib,
             "drive": drive_files[:30],
@@ -3082,6 +3088,10 @@ def add_routes(router, hub_of, body_of) -> None:
         await asyncio.to_thread(cx(request).refresh_cloud, True)
         try:
             await asyncio.to_thread(hub_of(request).study.refresh_cloud, True)
+        except Exception:
+            pass
+        try:
+            await asyncio.to_thread(hub_of(request).web_research.refresh_cloud, True)
         except Exception:
             pass
         return web.json_response(await asyncio.to_thread(cx(request).archive_overview))

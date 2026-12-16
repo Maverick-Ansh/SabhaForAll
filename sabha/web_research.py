@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -162,6 +163,9 @@ class WebResearchManager:
         self.home = Path(hub.cfg.data_dir) / "web_research"
         self.home.mkdir(parents=True, exist_ok=True)
         self.runs: dict[str, dict] = {}
+        self._remote: dict[str, dict] = {}
+        self._remote_ts: float = 0.0
+        self._remote_err: str = ""
         for f in sorted(self.home.glob("wr_*.json")):
             try:
                 d = json.loads(f.read_text("utf-8"))
@@ -176,9 +180,8 @@ class WebResearchManager:
         tmp.write_text(json.dumps(rec, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
 
-    def list(self) -> list[dict]:
-        rows = sorted(self.runs.values(), key=lambda r: -(r.get("created_ts") or 0))
-        return [{
+    def _summary(self, r: dict) -> dict:
+        return {
             "id": r["id"],
             "query": r.get("query") or "",
             "mode": r.get("mode") or "general",
@@ -187,19 +190,155 @@ class WebResearchManager:
             "stats": r.get("stats") or {},
             "top_offer": (r.get("offers") or [None])[0],
             "summary": short((r.get("report") or "").replace("\n", " "), 180),
-        } for r in rows[:40]]
+            "on_box": r["id"] in self.runs,
+            "in_cloud": r["id"] in self._remote,
+        }
+
+    # ------------------------------------------------------------ HF Cloud archive (sabha-drive/web_research/)
+
+    def _sync(self):
+        return getattr(getattr(self.hub, "drive", None), "sync", None)
+
+    def _sync_token(self) -> str:
+        s = self._sync()
+        return s.token() if s else ""
+
+    def _cloud_status(self) -> dict:
+        s = self._sync()
+        st = s.status() if s else {"linked": False, "repo": "", "has_token": False}
+        return {
+            "linked": bool(st.get("linked")),
+            "repo": st.get("repo") or "",
+            "has_token": bool(st.get("has_token")),
+            "count": len(self._remote),
+            "error": self._remote_err or st.get("error") or "",
+        }
+
+    def _cloud_mirror(self, rec: dict) -> bool:
+        if getattr(self.hub.cfg, "demo", False):
+            return False
+        sync = self._sync()
+        if not sync or not sync.token():
+            return False
+        rid = rec["id"]
+        meta = {**self._summary(rec), "in_cloud": True, "on_box": False}
+        self._remote[rid] = meta
+        rows = sorted(self._remote.values(), key=lambda x: -(x.get("created_ts") or 0))
+        items = {
+            f"web_research/{rid}.json": self.home / f"{rid}.json",
+            "web_research/index.json": json.dumps(rows, indent=1, ensure_ascii=False).encode("utf-8"),
+        }
+        sync.mirror_later(items, f"sabha web_research: {short(rec.get('query') or rid, 60)}")
+        return True
+
+    def _cloud_delete(self, rid: str) -> None:
+        if getattr(self.hub.cfg, "demo", False):
+            return
+        sync = self._sync()
+        if not sync or not sync.token():
+            return
+        rows = sorted(self._remote.values(), key=lambda x: -(x.get("created_ts") or 0))
+        extra = {"web_research/index.json": json.dumps(rows, indent=1, ensure_ascii=False).encode("utf-8")}
+        if hasattr(sync, "delete_paths_later"):
+            sync.delete_paths_later([f"web_research/{rid}.json"], extra_adds=extra, message=f"sabha web_research: remove {rid}")
+        else:
+            sync.mirror_later(extra, f"sabha web_research: remove {rid}")
+
+    def refresh_cloud(self, force: bool = False) -> dict:
+        if getattr(self.hub.cfg, "demo", False):
+            return self._cloud_status()
+        sync = self._sync()
+        if not sync or not sync.token():
+            return self._cloud_status()
+        if not force and time.time() - self._remote_ts < 90 and self._remote:
+            return self._cloud_status()
+        try:
+            from .drive import _hf_symbols
+
+            _, _, hf_hub_download = _hf_symbols()
+            if not sync.state.get("linked"):
+                sync.link()
+            repo = sync.state.get("repo")
+            if not repo:
+                return self._cloud_status()
+            tok = sync.token()
+            cache_dir = self.home / "_cloud_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            rows = []
+            try:
+                p = hf_hub_download(repo, "web_research/index.json", repo_type="dataset", token=tok,
+                                    local_dir=str(cache_dir), force_download=force)
+                data = json.loads(Path(p).read_text("utf-8"))
+                if isinstance(data, list):
+                    rows = data
+            except Exception:
+                rows = []
+            next_map: dict[str, dict] = {}
+            for r in rows:
+                if isinstance(r, dict) and r.get("id"):
+                    next_map[r["id"]] = {**r, "in_cloud": True}
+            self._remote = next_map
+            self._remote_ts = time.time()
+            self._remote_err = ""
+        except Exception as e:
+            self._remote_err = str(e)[:220]
+            log.warning("web_research cloud refresh: %s", e)
+        return self._cloud_status()
+
+    def pull_from_cloud(self, rid: str) -> dict:
+        if rid in self.runs:
+            return self.runs[rid]
+        sync = self._sync()
+        if not sync or not sync.token():
+            raise ApiError(404, "web research run not found")
+        from .drive import _hf_symbols
+
+        _, _, hf_hub_download = _hf_symbols()
+        if not sync.state.get("linked"):
+            sync.link()
+        repo = sync.state.get("repo")
+        tok = sync.token()
+        cache_dir = self.home / "_cloud_cache"
+        try:
+            p = hf_hub_download(repo, f"web_research/{rid}.json", repo_type="dataset", token=tok, local_dir=str(cache_dir))
+            shutil.copy2(p, self.home / f"{rid}.json")
+        except Exception as e:
+            raise ApiError(404, f"could not pull {rid} from cloud: {str(e)[:160]}") from None
+        rec = json.loads((self.home / f"{rid}.json").read_text("utf-8"))
+        self.runs[rid] = rec
+        return rec
+
+    def list(self) -> list[dict]:
+        merged: dict[str, dict] = {}
+        for rid, r in self._remote.items():
+            merged[rid] = {**r, "in_cloud": True, "on_box": False}
+        for rid, r in self.runs.items():
+            merged[rid] = {**merged.get(rid, {}), **self._summary(r), "on_box": True, "in_cloud": rid in self._remote}
+        return sorted(merged.values(), key=lambda r: -(r.get("created_ts") or 0))[:60]
 
     def get(self, rid: str) -> dict:
         r = self.runs.get(rid)
         if not r:
             raise ApiError(404, "web research run not found")
-        return r
+        return {**r, "on_box": True, "in_cloud": rid in self._remote}
+
+    def get_or_pull(self, rid: str) -> dict:
+        if rid in self.runs:
+            return self.get(rid)
+        if rid in self._remote or self._sync_token():
+            return self.pull_from_cloud(rid)
+        raise ApiError(404, "web research run not found")
 
     def delete(self, rid: str) -> None:
-        if rid not in self.runs:
+        in_local = rid in self.runs
+        in_remote = rid in self._remote
+        if not in_local and not in_remote:
             raise ApiError(404, "web research run not found")
         self.runs.pop(rid, None)
+        self._remote.pop(rid, None)
         (self.home / f"{rid}.json").unlink(missing_ok=True)
+        if in_remote:
+            self._cloud_delete(rid)
 
     # ------------------------------------------------------------ LLM helpers
 
@@ -455,6 +594,7 @@ class WebResearchManager:
         if save:
             self._save(rec)
             self.runs[rec["id"]] = rec
+            self._cloud_mirror(rec)
         return rec
 
     @staticmethod
@@ -485,7 +625,15 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         return hub_of(req).web_research
 
     async def list_(request):
-        return web.json_response({"runs": mgr(request).list()})
+        m = mgr(request)
+        if m._remote_ts == 0 and m._sync_token() and not getattr(m.hub.cfg, "demo", False):
+            await asyncio.to_thread(m.refresh_cloud, False)
+        return web.json_response({"runs": m.list(), "cloud": m._cloud_status()})
+
+    async def sync_(request):
+        m = mgr(request)
+        cl = await asyncio.to_thread(m.refresh_cloud, True)
+        return web.json_response({"runs": m.list(), "cloud": cl})
 
     async def create(request):
         b = await body_of(request)
@@ -498,13 +646,23 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         return web.json_response(out, status=201)
 
     async def get_(request):
-        return web.json_response(mgr(request).get(request.match_info["id"]))
+        return web.json_response(await asyncio.to_thread(mgr(request).get_or_pull, request.match_info["id"]))
+
+    async def export_md(request):
+        rec = await asyncio.to_thread(mgr(request).get_or_pull, request.match_info["id"])
+        safe = re.sub(r"[^A-Za-z0-9._\-]+", "_", rec.get("query") or rec["id"]).strip("_")[:60] or rec["id"]
+        headers = {"Cache-Control": "no-cache"}
+        if request.query.get("download") == "1":
+            headers["Content-Disposition"] = f'attachment; filename="{safe}-scout.md"'
+        return web.Response(text=rec.get("report") or "", content_type="text/markdown", charset="utf-8", headers=headers)
 
     async def delete(request):
         mgr(request).delete(request.match_info["id"])
         return web.json_response({"ok": True})
 
     router.add_get("/api/web-research", list_)
+    router.add_post("/api/web-research/sync", sync_)
     router.add_post("/api/web-research", create)
     router.add_get("/api/web-research/{id}", get_)
+    router.add_get("/api/web-research/{id}/export.md", export_md)
     router.add_delete("/api/web-research/{id}", delete)
