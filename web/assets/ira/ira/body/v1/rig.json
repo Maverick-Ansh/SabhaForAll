@@ -1,0 +1,16 @@
+{
+ "version": 1,
+ "chin": 193,
+ "poses": {},
+ "hand": {
+  "src": "hand_pen.webp",
+  "size": [
+   256,
+   255
+  ],
+  "tip": [
+   1,
+   253
+  ]
+ }
+}

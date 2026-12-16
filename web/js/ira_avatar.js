@@ -1636,7 +1636,9 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // open hand now and then on a stressed word. Changing pose always passes through her resting body.
     const g = gestures.update({ now, writing: writing.on, talking: talking && speakingNow, beat, mood, reduced: still, has: body?.has || {}, range: cue.intensity, weight: S.body.x });
     if (g.started && !still) S.nod.v += 10;
-    follow(S.body, g.on ? 1 : 0, g.on ? 13 : 11, dt);
+    // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,
+    // must not linger long enough to read as a second pair of arms
+    follow(S.body, g.on ? 1 : 0, g.on ? 50 : 42, dt);
     const bodyW = g.kind ? clamp(S.body.x, 0, 1) : 0;
 
     // Mouth: the viseme shape while talking, the mood's resting shape while silent.

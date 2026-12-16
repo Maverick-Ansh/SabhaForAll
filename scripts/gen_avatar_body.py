@@ -1,23 +1,28 @@
 """Body pose frames and a pen hand for each companion, made on a GPU with SDXL inpainting.
 
 The companions are painted waist-up; several have crossed arms. To let them gesture and write, each
-gets extra frames where only the body below the chin is repainted (the head stays pixel-identical,
-so the face rig keeps animating it), plus a cut-out hand holding a pen for the note pad:
+gets extra frames in which only the moving arm (and, for crossed arms, the band they cross) is repainted.
+Everything else (head, neck, neckline, lapels, the still shoulder, her hair) stays the original, pixel for
+pixel, so the face rig keeps animating the head and the body does not change clothes when she moves:
 
-  pose_explain.webp  a raised open hand, the "explaining" gesture
-  pose_write.webp    the writing arm reaching down to the pad at the lower right
+  pose_explain.webp  a presenting hand beside the shoulder, palm tilted up (offering an idea)
+  pose_write.webp    the writing arm reaching down and out through the bottom right, toward the note pad
   hand_pen.webp      the hand that writes on the pad, with the pen tip position in rig.json
 
-    python scripts/gen_avatar_body.py --assets web/assets/ira --out /content/art/out --ids ira,aria --n 3
-    python scripts/gen_avatar_body.py ... --pick ira:explain=1,write=0,hand=2   (writes the chosen set + rig.json)
+    python scripts/gen_avatar_body.py --assets web/assets/ira --out /content/art/out --ids ira,aria --n 2
+    python scripts/gen_avatar_body.py ... --guides                        (guides and masks only, no GPU)
+    python scripts/gen_avatar_body.py ... --pick ira:explain=1,write=0,hand=2   (copies the chosen set, merges rig.json)
 
-Needs a CUDA GPU (a T4 is enough: ~35 s an image), diffusers, rembg.
+Each explain candidate also gets a second pass on the hand alone, at four times the resolution
+(explain_<k>_raw.webp is the frame before it). Needs a CUDA GPU (a T4 is enough: ~40 s an image),
+diffusers, rembg, scipy. Directions from Astra's art review of v2 (docs/CLAUAST_RESULTS.md).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 
 import numpy as np
@@ -31,61 +36,200 @@ CX = {"ira": 254.5, "aria": 258, "diya": 259.2, "chloe": 251.5, "sora": 258.5, "
       "meera": 263.3, "elena": 254.6, "tara": 259.1}
 EYES = {"ira": 54.6, "aria": 47.9, "diya": 63, "chloe": 57.2, "sora": 53.3, "maya": 57, "zara": 60.1,
         "meera": 70.1, "elena": 60, "tara": 59.6}
+# What she wears, for the prompt; kept short enough that the whole prompt fits CLIP's 77 tokens.
 LOOK = {
-    "ira": "young woman with long brown hair, royal blue blazer over a white top",
-    "aria": "young woman with wavy brown hair, beige blazer over a white t-shirt",
-    "diya": "young indian woman with black hair in a low bun, cream blazer over a white collared shirt",
-    "chloe": "young woman with a blonde bob, light gray blazer over a lavender top",
-    "sora": "young east asian woman with short black hair, black suit jacket over a light blue collared shirt",
-    "maya": "young woman with long wavy brown hair, camel blazer over a black top, gold necklace",
-    "zara": "young woman with long wavy brown hair, white long-sleeve blouse, black wristwatch",
-    "meera": "young woman with dark hair in a bun, dark brown blazer over a rust orange blouse",
-    "elena": "young woman with wavy light brown hair, charcoal gray blazer over a white collared shirt",
-    "tara": "young woman with shoulder-length brown hair, white blazer, light blue shirt and tie",
+    "ira": "muted navy blue tailored blazer with notched lapels over an ivory scoop neck top",
+    "zara": "warm ivory button front blouse with open collar and fitted cuffs, black square watch",
+    "aria": "warm camel tan tailored blazer with notched lapels, cream crew neck top, fine gold chain",
+    "diya": "cream tailored blazer over a white collared shirt",
+    "chloe": "light gray tailored blazer over a lavender top",
+    "sora": "black suit jacket over a light blue collared shirt",
+    "maya": "camel tailored blazer over a black top, gold necklace",
+    "meera": "dark brown tailored blazer over a rust orange blouse",
+    "elena": "charcoal gray tailored blazer over a white collared shirt",
+    "tara": "white tailored blazer, light blue shirt and tie",
 }
-SLEEVE = {"ira": "royal blue blazer", "aria": "beige blazer", "diya": "cream blazer", "chloe": "light gray blazer",
-          "sora": "black suit jacket", "maya": "camel blazer", "zara": "white blouse", "meera": "dark brown blazer",
-          "elena": "charcoal gray blazer", "tara": "white blazer"}
-# Flat colours for the paint-over guides (jacket, top), matching LOOK.
-OUTFIT = {"ira": ((38, 68, 150), (240, 240, 240)), "aria": ((188, 160, 126), (240, 238, 232)),
+CUFF = {"ira": "muted navy blue blazer cuff", "zara": "warm ivory blouse cuff", "aria": "camel tan blazer cuff",
+        "diya": "cream blazer cuff", "chloe": "light gray blazer cuff", "sora": "black suit jacket cuff",
+        "maya": "camel blazer cuff", "meera": "dark brown blazer cuff", "elena": "charcoal gray blazer cuff",
+        "tara": "white blazer cuff"}
+# Mid-tones sampled from each idle (jacket or blouse, the top under it); the guide paints arms in these.
+OUTFIT = {"ira": ((40, 62, 111), (235, 226, 223)), "aria": ((180, 140, 110), (233, 216, 209)),
           "diya": ((228, 218, 196), (246, 246, 246)), "chloe": ((168, 168, 174), (196, 178, 220)),
           "sora": ((34, 34, 40), (190, 210, 234)), "maya": ((186, 138, 92), (30, 30, 32)),
-          "zara": ((236, 230, 220), (236, 230, 220)), "meera": ((82, 56, 44), (190, 92, 42)),
+          "zara": ((235, 221, 205), (235, 221, 205)), "meera": ((82, 56, 44), (190, 92, 42)),
           "elena": ((70, 70, 76), (240, 240, 240)), "tara": ((236, 236, 236), (186, 208, 232))}
-STYLE = "3d animated movie character, pixar style render, soft studio lighting, upper body portrait, plain dark gray background"
-POSE = {
-    "explain": "raising one hand at chest height with an open palm in a friendly explaining gesture, "
-               "her other arm relaxed down at her side, natural hand with five fingers",
-    "write": "her arm reaching down and out of the bottom right corner of the picture as if writing on a notepad "
-             "below the frame, the hand not visible, her other arm relaxed down at her side",
-}
-NEG = ("crossed arms, folded arms, holding a folder, holding a tablet, phone, extra fingers, missing fingers, fused "
-       "fingers, extra arms, extra hands, deformed hands, blurry, text, watermark, frame, cropped head, double head")
-BG = (58, 58, 66)
-# Long hair falls over the shoulders: it is kept, pixel for pixel, over the repainted body (a cut at the
-# mask line read as a seam). Short hair and buns end above the body, and a dark jacket next to dark hair
-# would be mistaken for hair, so they are left out.
+# Crossed arms: the y where they begin (512 frame). Below it the band is repainted; above it the
+# original clothing stays. Companions not listed have their arms down.
+ARMS_TOP = {"ira": 350, "zara": 340, "tara": 350}
+# The presenting arm: wrist and elbow (512 frame), measured clear of each one's hair by Astra.
+EXPLAIN_ARM = {"ira": ((113, 321), (139, 405)), "zara": ((102, 368), (138, 446)), "aria": ((100, 366), (130, 438))}
+# The writing arm's elbow; the forearm then leaves through the bottom edge at WRITE_EXIT.
+WRITE_ELBOW = {"ira": (360, 375), "zara": (365, 394), "aria": (367, 386)}
+WRITE_EXIT = (480, 544)
+# Lowest y of her own neckline, kept from the original.
+NECK_Y = {"ira": 325, "zara": 340, "aria": 320}
+# How far below the chin her long hair reaches, in eye distances (a cut at a fixed line read as a seam).
+HAIR_END = {"ira": 4.4, "zara": 4.2, "aria": 4.8, "maya": 4.4, "elena": 3.6, "chloe": 2.4}
 LONG_HAIR = {"ira", "aria", "zara", "maya", "elena", "tara", "chloe"}
+
+PROMPT = {
+    "explain": ("woman presenting with her right hand on image left, open palm tilted up, four relaxed fingers and "
+                "separate thumb, bent elbow, other arm down, {look}, stylized 3D portrait, soft studio light, dark gray "
+                "background"),
+    "write": ("woman reaching diagonally down on image right, bent elbow, long sleeve exits bottom edge, hand below "
+              "frame, other arm relaxed, {look}, stylized 3D portrait, soft studio light, dark gray background"),
+    "repair": ("one open right hand presenting, palm tilted upward, relaxed wrist, four gently curved fingers of "
+               "different lengths, separate thumb, warm skin, {cuff}, stylized 3D render, soft studio light, dark "
+               "gray background"),
+    "pen": ("close up of one hand holding a slim black pen in a tripod grip, index finger curved over barrel, thumb "
+            "opposed, middle finger supporting, nib pointing lower left, {cuff} entering from right, stylized 3D "
+            "render, soft studio light, gray background"),
+}
+NEG = {
+    "explain": ("crossed arms, extra arms, extra hands, extra fingers, missing fingers, fused fingers, fist, gloves, "
+                "stiff salute, objects, books, sweater, chunky knit, haze, blur, text, watermark"),
+    "write": ("crossed arms, extra arms, visible hands, raised hand, pen, paper, book, desk, gloves, sweater, chunky "
+              "knit, haze, blur, text, watermark"),
+    "pen": ("extra hands, extra fingers, fused fingers, missing fingers, floating pen, bent pen, second pen, pencil, "
+            "paper, text, watermark, blur"),
+}
+NEG["repair"] = NEG["explain"]
+# (strength, guidance) per pass: low enough that the guide's composition and colours hold.
+STRENGTHS = {"explain": (0.70, 0.78), "write": (0.70, 0.76)}
+CFG = 5.75
+REPAIR = {"strength": 0.55, "cfg": 5.5, "steps": 26}
+BG = (58, 58, 66)
 ASSETS = "web/assets/ira"
 
 
-def body_mask(chin: int, pose: str) -> Image.Image:
-    """Where the body is repainted (512 px): everything from just under the chin down, feathered at the top."""
-    m = Image.new("L", (512, 512), 0)
-    top = chin + 26
-    x1 = 512 if pose == "write" else 476
-    ImageDraw.Draw(m).rectangle([36, top, x1, 512], fill=255)
-    return m.filter(ImageFilter.GaussianBlur(9))
+# ---------------------------------------------------------------- geometry
+
+def _frame(av: str) -> tuple[float, float, float, float, float]:
+    """(eye distance, chin y, face centre x, shoulder half-width, shoulder line y) in the 512 frame."""
+    e, c, cx = EYES[av], CHIN[av], CX[av]
+    w = max(2.0 * e, 100.0)
+    return e, c, cx, w, c + 1.1 * e
+
+
+def explain_arm(av: str) -> tuple[tuple[float, float], tuple[float, float]]:
+    """(wrist, elbow) of the presenting arm."""
+    if av in EXPLAIN_ARM:
+        return EXPLAIN_ARM[av]
+    e, c, cx, _, _ = _frame(av)
+    return (cx - 2.6 * e, c + 2.3 * e), (cx - 2.1 * e, c + 3.7 * e)
+
+
+def write_elbow(av: str) -> tuple[float, float]:
+    if av in WRITE_ELBOW:
+        return WRITE_ELBOW[av]
+    e, c, cx, _, _ = _frame(av)
+    return cx + 2.0 * e, c + 2.9 * e
+
+
+HAND_TILT = math.radians(35)  # the hand leans this far out from vertical, away from her body
+
+
+def _hand_axes() -> tuple[np.ndarray, np.ndarray]:
+    """u: wrist to fingertips (up and out to image left); v: across the palm toward her body (thumb side)."""
+    u = np.array([-math.sin(HAND_TILT), -math.cos(HAND_TILT)])
+    v = np.array([math.cos(HAND_TILT), -math.sin(HAND_TILT)])
+    return u, v
+
+
+def hand_centre(av: str) -> tuple[float, float]:
+    (wx, wy), _ = explain_arm(av)
+    u, _ = _hand_axes()
+    k = 0.75 * EYES[av]
+    return wx + u[0] * k, wy + u[1] * k
+
+
+def hand_zone(av: str) -> np.ndarray:
+    """Around the presenting hand and wrist (0..1, 512 px): the hand is in front of her hair there."""
+    hx, hy = hand_centre(av)
+    e = EYES[av]
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
+    d = np.sqrt(((xx - hx) / (1.05 * e)) ** 2 + ((yy - hy) / (1.15 * e)) ** 2)
+    return np.clip((1.15 - d) / 0.3, 0, 1)
 
 
 def neck_mask(av: str) -> np.ndarray:
-    """Her neck and the top of the neckline (0..1, 512 px), kept from the original: a repainted neck never
-    quite matched the face above it and read as a seam. Soft at the sides and the bottom."""
-    e, c, cx = EYES[av], CHIN[av], CX[av]
+    """Her neck and neckline (0..1, 512 px), kept from the original: a repainted neck never matched the face
+    above it and read as a pasted head."""
+    e, c, cx, _, _ = _frame(av)
+    y1 = NECK_Y.get(av, c + 0.9 * e)
     yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
-    side = np.clip((0.42 * e - np.abs(xx - cx)) / (0.12 * e) + 0.5, 0, 1)
-    low = np.clip((c + 0.9 * e - yy) / (0.25 * e) + 0.5, 0, 1)
+    half = 0.42 * e + 0.25 * np.clip(yy - c, 0, None)  # widening down to the neckline
+    side = np.clip((half - np.abs(xx - cx)) / (0.12 * e) + 0.5, 0, 1)
+    low = np.clip((y1 - yy) / (0.15 * e) + 0.5, 0, 1)
     return side * low
+
+
+# ---------------------------------------------------------------- drawing
+
+def _capsule(d: ImageDraw.ImageDraw, a, b, r0: float, r1: float, fill) -> None:
+    """A tapered rounded stroke from a (radius r0) to b (radius r1)."""
+    n = max(2, int(math.dist(a, b) / 1.5))
+    for i in range(n + 1):
+        t = i / n
+        x, y = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+        r = r0 + (r1 - r0) * t
+        d.ellipse([x - r, y - r, x + r, y + r], fill=fill)
+
+
+def _limb(d: ImageDraw.ImageDraw, pts: list, width: float, fill: tuple) -> None:
+    edge = tuple(int(v * 0.62) for v in fill)  # a darker rim so the arm reads against the body
+    lite = tuple(min(255, int(v * 1.12 + 8)) for v in fill)
+    for (w, col) in ((width + 5, edge), (width, fill)):
+        for a, b in zip(pts, pts[1:]):
+            _capsule(d, a, b, w / 2, w / 2, col)
+    for a, b in zip(pts, pts[1:]):  # a soft highlight down the upper side of the sleeve
+        n = np.array([b[1] - a[1], a[0] - b[0]], dtype=np.float32)
+        n = n / (np.linalg.norm(n) or 1) * width * 0.22
+        _capsule(d, (a[0] - n[0], a[1] - n[1]), (b[0] - n[0], b[1] - n[1]), width * 0.12, width * 0.1, lite)
+
+
+def _presenting_hand(d: ImageDraw.ImageDraw, wrist, e: float, skin: tuple) -> None:
+    """An open right hand, palm to the viewer and tilted up, fingers apart and of different lengths, the thumb
+    out toward her body. Proportions from Astra: palm 0.70e wide and 0.78e long, wrist 0.40e, wrist to
+    fingertips 1.35 / 1.47 / 1.39 / 1.16 e (index, middle, ring, little), thumb 0.61e, 3-5 px between fingers."""
+    u, v = _hand_axes()
+    w = np.array(wrist, dtype=np.float64)
+    edge = tuple(int(c * 0.66) for c in skin)
+    shade = tuple(int(c * 0.86) for c in skin)
+    lite = tuple(min(255, int(c * 1.07 + 6)) for c in skin)
+    knuckle = w + 0.78 * e * u
+
+    def rot(vec, deg):  # positive turns toward v (her body), negative toward the outside
+        a = math.radians(deg)
+        return np.array([vec[0] * math.cos(a) - vec[1] * math.sin(a), vec[0] * math.sin(a) + vec[1] * math.cos(a)])
+
+    # little, ring, middle, index: across the knuckles from the outside to the thumb side, fanned apart
+    fingers = [(-0.3, 1.16, -20), (-0.1, 1.39, -7), (0.1, 1.47, 5), (0.3, 1.35, 16)]
+    palm = [w - 0.21 * e * v, w + 0.21 * e * v, knuckle + 0.38 * e * v, knuckle - 0.38 * e * v]
+    out = 1.6
+    # wrist and palm, outlined
+    for pad, col in ((out, edge), (0.0, skin)):
+        _capsule(d, tuple(w - 0.3 * e * u), tuple(w + 0.15 * e * u), 0.2 * e + pad, 0.23 * e + pad, col)
+        c0 = (w + knuckle) / 2
+        d.polygon([tuple(p + (p - c0) / (np.linalg.norm(p - c0) or 1) * pad) for p in palm], fill=col)
+    # the thumb, out toward her body and a little up
+    t0 = w + 0.3 * e * u + 0.24 * e * v
+    t1 = t0 + rot(u, 68) * 0.61 * e
+    for pad, col in ((out, edge), (0.0, skin)):
+        _capsule(d, tuple(t0), tuple(t1), 0.11 * e + pad, 0.075 * e + pad, col)
+    # each finger outlined in turn, so its edge shows against the one before it
+    for off, reach, deg in fingers:
+        base = knuckle + off * e * v - 0.12 * e * u
+        bend = rot(u, deg)
+        mid = base + bend * 0.5 * (reach - 0.66) * e
+        tip = mid + rot(bend, -4 if off < 0 else 4) * 0.5 * (reach - 0.66) * e  # a slight curl
+        for pad, col in ((out, edge), (0.0, skin)):
+            _capsule(d, tuple(base), tuple(mid), 0.078 * e + pad, 0.07 * e + pad, col)
+            _capsule(d, tuple(mid), tuple(tip), 0.07 * e + pad, 0.06 * e + pad, col)
+        d.ellipse([tip[0] - 0.03 * e, tip[1] - 0.03 * e, tip[0] + 0.03 * e, tip[1] + 0.03 * e], fill=lite)
+    c0 = w + 0.45 * e * u
+    d.ellipse([c0[0] - 0.17 * e, c0[1] - 0.13 * e, c0[0] + 0.17 * e, c0[1] + 0.13 * e], fill=shade)  # the palm's hollow
 
 
 def _median(im: Image.Image, x: float, y: float, r: int = 6) -> tuple:
@@ -93,71 +237,133 @@ def _median(im: Image.Image, x: float, y: float, r: int = 6) -> tuple:
     return tuple(int(v) for v in np.median(a, axis=0))
 
 
-def _limb(d: ImageDraw.ImageDraw, pts: list, width: float, fill: tuple) -> None:
-    edge = tuple(int(v * 0.62) for v in fill)  # a darker rim so the arm reads against the jacket
-    for w, col in ((width + 6, edge), (width, fill)):
-        d.line(pts, fill=col, width=int(w), joint="curve")
-        for x, y in (pts[0], pts[-1]):
-            d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=col)
+def skin_of(src: Image.Image, av: str) -> tuple:
+    """Her skin mid-tone: the bridge of the nose (the cheeks carry blush, under the chin is shadow)."""
+    e, c, cx = EYES[av], CHIN[av], CX[av]
+    return _median(flat(src), cx, c - 1.55 * e, 4)
+
+
+def flat(im: Image.Image) -> Image.Image:
+    bg = Image.new("RGBA", im.size, BG + (255,))
+    bg.alpha_composite(im)
+    return bg.convert("RGB")
+
+
+def _soft(mask: np.ndarray, blur: float) -> np.ndarray:
+    im = Image.fromarray((np.clip(mask, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(blur))
+    return np.asarray(im, dtype=np.float32) / 255.0
+
+
+def _grow(mask: np.ndarray, px: int) -> np.ndarray:
+    from scipy import ndimage
+
+    return ndimage.binary_dilation(mask > 0.5, iterations=px).astype(np.float32)
+
+
+# ---------------------------------------------------------------- what is repainted
+
+def arm_layer(av: str, pose: str, src: Image.Image) -> tuple[Image.Image, np.ndarray, np.ndarray]:
+    """The new arms drawn on a transparent layer: (RGBA layer, its coverage 0..1, the hand's coverage)."""
+    e, c, cx, w, y_sh = _frame(av)
+    jacket = OUTFIT[av][0]
+    skin = skin_of(src, av)
+    arm = 0.7 * e
+    layer = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    hand = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    crossed = av in ARMS_TOP
+    if pose == "explain":
+        wrist, elbow = explain_arm(av)
+        sh = (cx - w + 0.45 * arm, y_sh + 0.5 * arm)
+        u, _ = _hand_axes()
+        cuff = (wrist[0] - u[0] * 0.18 * e, wrist[1] - u[1] * 0.18 * e)
+        if crossed:  # the other forearm now hangs down from where it crossed
+            top = ARMS_TOP[av] - 0.3 * e
+            _limb(d, [(cx + w - 0.2 * arm, top), (cx + w + 0.05 * arm, 540)], arm * 0.95, jacket)
+        _limb(d, [sh, elbow], arm, jacket)
+        _limb(d, [elbow, cuff], arm * 0.86, jacket)
+        _, v = _hand_axes()
+        d.line([(cuff[0] - v[0] * 0.33 * e, cuff[1] - v[1] * 0.33 * e), (cuff[0] + v[0] * 0.33 * e, cuff[1] + v[1] * 0.33 * e)],
+               fill=tuple(int(x * 0.8) for x in jacket), width=max(2, int(0.1 * e)))  # the cuff's edge
+        _presenting_hand(ImageDraw.Draw(hand), wrist, e, skin)
+    else:
+        elbow = write_elbow(av)
+        sh = (cx + w - 0.45 * arm, y_sh + 0.5 * arm)
+        if crossed:
+            top = ARMS_TOP[av] - 0.3 * e
+            _limb(d, [(cx - w + 0.2 * arm, top), (cx - w - 0.05 * arm, 540)], arm * 0.95, jacket)
+        _limb(d, [sh, elbow], arm * 1.04, jacket)
+        _limb(d, [elbow, WRITE_EXIT], arm, jacket)
+    layer = layer.filter(ImageFilter.GaussianBlur(1.6))
+    hand = hand.filter(ImageFilter.GaussianBlur(0.8))  # the hand stays crisp: blurred, it came back a mitten
+    layer.alpha_composite(hand)
+    cov = np.asarray(layer.getchannel("A"), dtype=np.float32) / 255.0
+    hcov = np.asarray(hand.getchannel("A"), dtype=np.float32) / 255.0
+    return layer, cov, hcov
+
+
+def pose_mask(av: str, pose: str, src: Image.Image) -> np.ndarray:
+    """Where the body is repainted (0..1, 512 px): the new arm and hand grown by 14 px, the column the moving
+    arm used to hang in, and for crossed arms the band they crossed. Never the neckline or her hair."""
+    e, c, cx, w, y_sh = _frame(av)
+    _, cov, _ = arm_layer(av, pose, src)
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
+    m = _grow(cov, 14)
+    top = y_sh - 0.2 * e
+    if pose == "explain":
+        m = np.maximum(m, ((xx < cx - 0.75 * w) & (yy > top)).astype(np.float32))
+    else:
+        m = np.maximum(m, ((xx > cx + 0.75 * w) & (yy > top)).astype(np.float32))
+    if av in ARMS_TOP:
+        m = np.maximum(m, (yy >= ARMS_TOP[av]).astype(np.float32))
+    m[:, :36] = 0
+    m = _soft(m, 3.5)
+    return m * (1 - neck_mask(av)) * (1 - kept_hair(src, av, pose))
 
 
 def guide(src: Image.Image, av: str, pose: str) -> Image.Image:
-    """A rough paint-over of the new pose in her outfit colours, so the model is steered to the gesture
-    instead of redrawing the crossed arms it sees in the original."""
-    im = flat(src)
-    e, c, cx = EYES[av], CHIN[av], CX[av]
-    jacket, top = OUTFIT[av]
-    skin = _median(im, cx - 0.5 * e, c - 0.9 * e, 4)  # cheek, not the shadow under the chin
-    w = max(2.0 * e, 100.0)                       # shoulder half-width
-    y_sh = c + 1.1 * e
-    d = ImageDraw.Draw(im)
-    # clear the old body below the shoulders, then a plain torso with sloping shoulders: jacket, the
-    # top showing in a V
-    d.rectangle([36, y_sh + 0.25 * w, 512, 512], fill=BG)
-    d.polygon([(cx - 0.42 * w, c + 0.45 * e), (cx + 0.42 * w, c + 0.45 * e), (cx + 0.92 * w, y_sh + 0.1 * w),
-               (cx + w, y_sh + 0.45 * w), (cx + w * 1.02, 512), (cx - w * 1.02, 512), (cx - w, y_sh + 0.45 * w),
-               (cx - 0.92 * w, y_sh + 0.1 * w)], fill=jacket)
-    d.polygon([(cx - 0.32 * w, c + 0.5 * e), (cx + 0.32 * w, c + 0.5 * e), (cx + 6, 512), (cx - 6, 512)], fill=top)
-    arm = 0.38 * w
-    sh_l, sh_r = (cx - w + arm / 2, y_sh + arm / 2), (cx + w - arm / 2, y_sh + arm / 2)
-    if pose == "explain":
-        # the hand low enough that raised fingers stay well inside the repainted area (higher, the model
-        # drew a finger that ran into the mask edge and was cut off)
-        elbow, hand = (cx - w - 0.02 * w, y_sh + 1.45 * w), (cx - 0.46 * w, y_sh + 0.8 * w)
-        _limb(d, [sh_r, (cx + w + 0.04 * w, 512 + arm)], arm, jacket)
-        _limb(d, [sh_l, elbow], arm, jacket)
-        _limb(d, [elbow, hand], arm * 0.88, jacket)
-        r = 0.19 * w
-        d.ellipse([hand[0] - r, hand[1] - 2.0 * r, hand[0] + r, hand[1] + 0.25 * r], fill=skin)  # open palm, fingers up
-        for k in range(4):  # finger gaps
-            fx = hand[0] - 0.6 * r + k * 0.4 * r
-            d.line([(fx, hand[1] - 1.95 * r), (fx, hand[1] - 1.3 * r)], fill=tuple(int(v * 0.8) for v in skin), width=2)
-    else:  # write: the near arm goes down and out at the bottom right, the hand is on the pad below
-        elbow = (cx + w + 0.1 * w, y_sh + 1.15 * w)
-        _limb(d, [sh_l, (cx - w - 0.04 * w, 512 + arm)], arm, jacket)
-        _limb(d, [sh_r, elbow], arm, jacket)
-        _limb(d, [elbow, (530, 505)], arm * 0.88, jacket)
-    im = im.filter(ImageFilter.GaussianBlur(2))
-    # a little texture, so the model paints fabric instead of keeping flat colour (flat in = soft out)
-    a = np.asarray(im, dtype=np.float32)
+    """The original, with the masked part painted over in the new pose: below where crossed arms began, her
+    clothing carried straight down from the row above them; the new arms and hand on top. Outside the mask
+    it is the original, so the model sees her real clothes around what it paints."""
+    im = np.asarray(flat(src), dtype=np.float32).copy()
+    alpha = np.asarray(src.getchannel("A"), dtype=np.float32) / 255.0
+    m = pose_mask(av, pose, src)
+    e, c, cx, w, y_sh = _frame(av)
+    if av in ARMS_TOP:
+        y0 = ARMS_TOP[av]
+        row = im[y0 - 6].copy()
+        row[hair_mask(src, av)[y0 - 6] > 0.3] = OUTFIT[av][0]  # hair at that row does not run on down
+        inside = alpha[y0 - 6] > 0.5
+        im[y0:] = np.where(inside[None, :, None], row[None, :, :], np.array(BG, dtype=np.float32))
+    else:  # arms down: where the moving arm hung is her jacket's side, then background
+        jacket = np.array(OUTFIT[av][0], dtype=np.float32)
+        yy, xx = np.mgrid[0:512, 0:512]
+        side = (xx < cx - 0.75 * w) if pose == "explain" else (xx > cx + 0.75 * w)
+        zone = side & (yy > y_sh) & (m > 0.5)
+        im[zone & (alpha > 0.5)] = jacket
+        im[zone & (alpha <= 0.5)] = BG
+    # texture in the repainted area so the model paints fabric instead of keeping flat colour
     rng = np.random.default_rng(3)
-    noise = rng.normal(0, 9, a.shape[:2])[..., None]
-    region = np.zeros(a.shape[:2], dtype=np.float32)
-    region[int(c + 0.4 * e):, :] = 1
-    im = Image.fromarray((a + noise * region[..., None]).clip(0, 255).astype(np.uint8))
-    nk = neck_mask(av)[..., None]
-    im = Image.fromarray((np.asarray(flat(src), dtype=np.float32) * nk + np.asarray(im, dtype=np.float32) * (1 - nk))
-                         .clip(0, 255).astype(np.uint8))
-    return keep_hair(src, im, av)
+    im = im + rng.normal(0, 7, im.shape[:2])[..., None] * (m[..., None] > 0.2)
+    body = Image.fromarray(im.clip(0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    layer, _, _ = arm_layer(av, pose, src)
+    body = body.convert("RGBA")
+    body.alpha_composite(layer)
+    out = np.asarray(body.convert("RGB"), dtype=np.float32)
+    orig = np.asarray(flat(src), dtype=np.float32)
+    mm = m[..., None]
+    return Image.fromarray((orig * (1 - mm) + out * mm).clip(0, 255).astype(np.uint8))
 
+
+# ---------------------------------------------------------------- hair
 
 def hair_mask(src: Image.Image, av: str) -> np.ndarray:
-    """Where her own hair lies over the body (0..1, 512 px): hair-coloured pixels below the chin that
-    hang from the hair above, on the outer sides of the torso. Empty for short hair."""
-    if av not in LONG_HAIR:
-        return np.zeros((512, 512), dtype=np.float32)
+    """Where her own hair lies over the body (0..1, 512 px): hair-coloured pixels below the chin that hang
+    from the hair beside her face."""
     from scipy import ndimage
 
+    if av not in LONG_HAIR:
+        return np.zeros((512, 512), dtype=np.float32)
     rgba = np.asarray(src.convert("RGBA"), dtype=np.float32)
     rgb, alpha = rgba[..., :3], rgba[..., 3] > 160
     e, c, cx = EYES[av], CHIN[av], CX[av]
@@ -171,34 +377,107 @@ def hair_mask(src: Image.Image, av: str) -> np.ndarray:
     jacket = np.asarray(OUTFIT[av][0], dtype=np.float32)
     dh = np.linalg.norm(rgb - hair, axis=-1)
     dj = np.linalg.norm(rgb - jacket, axis=-1)
-    m = alpha & (dh < 56) & (dh < 0.6 * dj)
+    m = alpha & (dh < 62) & (dh < 0.6 * dj)  # a little wider than v2, for the highlights
     yy, xx = np.mgrid[0:512, 0:512]
-    m &= (yy > c - 0.2 * e) & (yy < c + 3.0 * e) & (np.abs(xx - cx) > 0.62 * e)
+    m &= (yy > c - 0.2 * e) & (yy < c + HAIR_END.get(av, 3.0) * e) & (np.abs(xx - cx) > 0.62 * e)
     m = ndimage.binary_closing(m, iterations=2)
     # only what hangs from the hair beside the face, not stray brown in the jacket
-    lab, n = ndimage.label(m)
+    lab, _ = ndimage.label(m)
     keep = set(np.unique(lab[int(c - 0.2 * e) + 1:int(c + 0.3 * e), :])) - {0}
     m = np.isin(lab, list(keep))
     m = ndimage.binary_opening(m, iterations=1)
-    soft = np.asarray(Image.fromarray((m * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2)), dtype=np.float32)
-    return soft / 255.0
+    m = ndimage.binary_dilation(m, iterations=1)  # fine strands at the edge
+    return _soft(m.astype(np.float32), 1.2)
 
 
-def keep_hair(src: Image.Image, im: Image.Image, av: str) -> Image.Image:
-    """Put her own hair back over a repainted (flat RGB) image."""
-    h = hair_mask(src, av)[..., None]
-    if not h.any():
-        return im
-    a = np.asarray(flat(src), dtype=np.float32)
-    b = np.asarray(im.convert("RGB"), dtype=np.float32)
-    return Image.fromarray((b * (1 - h) + a * h).clip(0, 255).astype(np.uint8))
+def kept_hair(src: Image.Image, av: str, pose: str = "") -> np.ndarray:
+    """Her hair that stays the original's: all of it, less the presenting hand's place."""
+    h = hair_mask(src, av)
+    return h * (1 - hand_zone(av)) if pose == "explain" else h
 
 
-def flat(im: Image.Image) -> Image.Image:
-    bg = Image.new("RGBA", im.size, BG + (255,))
-    bg.alpha_composite(im)
-    return bg.convert("RGB")
+# ---------------------------------------------------------------- colour
 
+def _srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    c = rgb / 255.0
+    c = np.where(c > 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)
+    m = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
+    xyz = c @ m.T / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 216 / 24389, np.cbrt(xyz), (24389 / 27 * xyz + 16) / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def _lab_to_srgb(lab: np.ndarray) -> np.ndarray:
+    fy = (lab[..., 0] + 16) / 116
+    fx, fz = fy + lab[..., 1] / 500, fy - lab[..., 2] / 200
+    f = np.stack([fx, fy, fz], -1)
+    xyz = np.where(f ** 3 > 216 / 24389, f ** 3, (116 * f - 16) / (24389 / 27)) * np.array([0.95047, 1.0, 1.08883])
+    m = np.array([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])
+    c = np.clip(xyz @ m.T, 0, 1)
+    c = np.where(c > 0.0031308, 1.055 * c ** (1 / 2.4) - 0.055, 12.92 * c)
+    return c * 255.0
+
+
+def match_colours(gen: Image.Image, src: Image.Image, av: str, m: np.ndarray, amount: float = 0.7) -> Image.Image:
+    """Pull the repainted clothing toward the original's colours, in Lab: per garment (jacket, top), match the
+    robust median and spread (the spread ratio held to 0.8..1.25), blended in at `amount`. Skin, hair and
+    transparent pixels are left alone."""
+    e, c, cx, _, _ = _frame(av)
+    a = np.asarray(gen.convert("RGBA"), dtype=np.float32)
+    s = np.asarray(src.convert("RGBA"), dtype=np.float32)
+    la, ls = _srgb_to_lab(a[..., :3]), _srgb_to_lab(s[..., :3])
+    skin = _srgb_to_lab(np.array(skin_of(src, av), dtype=np.float32))
+    anchors = [_srgb_to_lab(np.array(x, dtype=np.float32)) for x in dict.fromkeys(OUTFIT[av])]
+    hair = hair_mask(src, av) > 0.1
+    yy = np.mgrid[0:512, 0:512][0]
+
+    def classes(lab, ok):
+        ok = ok & (np.linalg.norm(lab - skin, axis=-1) > 18)
+        dist = np.stack([np.linalg.norm(lab - an, axis=-1) for an in anchors], -1)
+        return [ok & (dist.argmin(-1) == i) & (dist.min(-1) < 45) for i in range(len(anchors))]
+
+    ref = classes(ls, (s[..., 3] > 150) & ~hair & (yy > c + 0.5 * e))
+    tgt = classes(la, (a[..., 3] > 150) & (m > 0.5) & ~hair)
+    out = la.copy()
+    for r, t in zip(ref, tgt):
+        if r.sum() < 200 or t.sum() < 200:
+            continue
+        mr, mt = np.median(ls[r], 0), np.median(la[t], 0)
+        sr = np.percentile(ls[r], 84, 0) - np.percentile(ls[r], 16, 0) + 1e-3
+        st = np.percentile(la[t], 84, 0) - np.percentile(la[t], 16, 0) + 1e-3
+        k = np.clip(sr / st, 0.8, 1.25)
+        out[t] = la[t] * (1 - amount) + ((la[t] - mt) * k + mr) * amount
+    rgb = _lab_to_srgb(out)
+    return Image.fromarray(np.concatenate([rgb, a[..., 3:]], -1).round().clip(0, 255).astype(np.uint8), "RGBA")
+
+
+def match_fade(src: Image.Image, out: Image.Image, m: np.ndarray) -> Image.Image:
+    """The idle frames already fade out toward the bottom; the repainted body follows the same fade, so the
+    waist does not brighten when she gestures."""
+    s = np.asarray(src.getchannel("A"), dtype=np.float32)
+    o = np.asarray(out.convert("RGBA"), dtype=np.float32).copy()
+    env = s.max(axis=1) / 255.0  # the most opaque pixel in each row of the original
+    env = np.minimum.accumulate(np.where(np.arange(512) > 300, env, 1.0))  # only ever fading, downward
+    f = 1 - m + m * env[:, None]
+    o[..., 3] *= f
+    return Image.fromarray(o.round().clip(0, 255).astype(np.uint8), "RGBA")
+
+
+def blend(src: Image.Image, gen: Image.Image, m: np.ndarray) -> Image.Image:
+    """Mix two cut-outs by m (0..1) in premultiplied alpha, so a transparent edge never brings in the colour
+    hidden under it. Where m is 0 the result is the original, pixel for pixel."""
+    a = np.asarray(src.convert("RGBA"), dtype=np.float32) / 255.0
+    b = np.asarray(gen.convert("RGBA"), dtype=np.float32) / 255.0
+    mm = m[..., None]
+    alpha = a[..., 3:] * (1 - mm) + b[..., 3:] * mm
+    prem = a[..., :3] * a[..., 3:] * (1 - mm) + b[..., :3] * b[..., 3:] * mm
+    rgb = np.where(alpha > 1e-6, prem / np.maximum(alpha, 1e-6), 0)
+    out = (np.concatenate([rgb, alpha], -1) * 255.0).round().clip(0, 255).astype(np.uint8)
+    out = np.where(mm <= 0, np.asarray(src.convert("RGBA")), out)
+    return Image.fromarray(out, "RGBA")
+
+
+# ---------------------------------------------------------------- generation
 
 def load_pipe():
     import torch
@@ -217,67 +496,76 @@ def cut(img_rgb: Image.Image, session) -> Image.Image:
     return remove(img_rgb, session=session)  # RGBA
 
 
-def make_pose(pipe, sess, av: str, src: Image.Image, pose: str, seed: int, steps: int, mode: str = "guide") -> Image.Image:
-    """mode guide: denoise a paint-over of the pose. mode clear: the body area is blanked and drawn fresh."""
+def _run(pipe, prompt, neg, image, mask, strength, cfg, steps, seed):
     import torch
 
-    chin = CHIN[av]
-    keep = 1 - neck_mask(av)
-    m512 = Image.fromarray((np.asarray(body_mask(chin, pose), dtype=np.float32) * keep).astype(np.uint8))
-    if mode == "guide":
-        init, strength = guide(src, av, pose), 0.88
-    else:
-        init = flat(src)
-        init.paste(Image.new("RGB", (512, 512), BG), (0, 0), m512.point(lambda v: 255 if v > 127 else 0))
-        init = keep_hair(src, init, av)
-        strength = 1.0
-    big = init.resize((1024, 1024), Image.LANCZOS)
-    out = pipe(prompt=f"{STYLE}, {LOOK[av]}, {POSE[pose]}, sharp focus, detailed fabric", negative_prompt=NEG, image=big,
-               mask_image=m512.resize((1024, 1024)), strength=strength, guidance_scale=7.0, num_inference_steps=steps,
-               generator=torch.Generator("cuda").manual_seed(seed)).images[0]
-    gen = cut(out, sess).resize((512, 512), Image.LANCZOS)
-    m = np.asarray(m512, dtype=np.float32) / 255.0 * (1 - hair_mask(src, av))
-    return blend(src, gen, m)
+    return pipe(prompt=prompt, negative_prompt=neg, image=image, mask_image=mask, strength=strength,
+                guidance_scale=cfg, num_inference_steps=steps,
+                generator=torch.Generator("cuda").manual_seed(seed)).images[0]
 
 
-def blend(src: Image.Image, gen: Image.Image, m: np.ndarray) -> Image.Image:
-    """Mix two cut-outs by m (0..1) in premultiplied alpha, so a transparent edge never brings in the colour
-    hidden under it. Where m is 0 (the head, her long hair, the neck) the result is the original, pixel for
-    pixel."""
-    a = np.asarray(src.convert("RGBA"), dtype=np.float32) / 255.0
-    b = np.asarray(gen.convert("RGBA"), dtype=np.float32) / 255.0
-    m = m[..., None]
-    alpha = a[..., 3:] * (1 - m) + b[..., 3:] * m
-    prem = a[..., :3] * a[..., 3:] * (1 - m) + b[..., :3] * b[..., 3:] * m
-    rgb = np.where(alpha > 1e-6, prem / np.maximum(alpha, 1e-6), 0)
-    out = (np.concatenate([rgb, alpha], -1) * 255.0).round().clip(0, 255).astype(np.uint8)
-    orig = np.asarray(src.convert("RGBA"))
-    out = np.where(m <= 0, orig, out)
-    return Image.fromarray(out, "RGBA")
+def repair_hand(pipe, av: str, big: Image.Image, seed: int) -> Image.Image:
+    """Inpaint the hand and wrist again on a 176 px crop of the frame, enlarged to 1024, then put it back."""
+    hx, hy = hand_centre(av)
+    e = EYES[av]
+    s = 2  # the 1024 render
+    half = 88 * s
+    x0 = int(np.clip(hx * s - half, 0, 1024 - 2 * half))
+    y0 = int(np.clip(hy * s - half, 0, 1024 - 2 * half))
+    crop = big.crop((x0, y0, x0 + 2 * half, y0 + 2 * half)).resize((1024, 1024), Image.LANCZOS)
+    k = 1024 / (2 * half)
+    cxp, cyp = (hx * s - x0) * k, (hy * s - y0) * k
+    rx, ry = 1.05 * e * s * k, 1.15 * e * s * k
+    mask = Image.new("L", (1024, 1024), 0)
+    ImageDraw.Draw(mask).ellipse([cxp - rx, cyp - ry, cxp + rx, cyp + ry], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(18))
+    fixed = _run(pipe, PROMPT["repair"].format(cuff=CUFF[av]), NEG["repair"], crop, mask, REPAIR["strength"],
+                 REPAIR["cfg"], REPAIR["steps"], seed)
+    back = fixed.resize((2 * half, 2 * half), Image.LANCZOS)
+    paste = mask.resize((2 * half, 2 * half), Image.LANCZOS)
+    out = big.copy()
+    out.paste(back, (x0, y0), paste)
+    return out
+
+
+def make_pose(pipe, sess, av: str, src: Image.Image, pose: str, seed: int, steps: int, strength: float,
+              repair: bool = True) -> tuple[Image.Image, Image.Image | None]:
+    """(final frame, the frame before the hand pass or None)."""
+    m = pose_mask(av, pose, src)
+    init = guide(src, av, pose).resize((1024, 1024), Image.LANCZOS)
+    mask = Image.fromarray((m * 255).astype(np.uint8)).resize((1024, 1024), Image.LANCZOS)
+    out = _run(pipe, PROMPT[pose].format(look=LOOK[av]), NEG[pose], init, mask, strength, CFG, steps, seed)
+
+    def finish(big: Image.Image) -> Image.Image:
+        gen = cut(big, sess).resize((512, 512), Image.LANCZOS)
+        gen = match_colours(gen, src, av, m)
+        return match_fade(src, blend(src, gen, m), m)
+
+    if pose == "explain" and repair:
+        return finish(repair_hand(pipe, av, out, seed + 1)), finish(out)
+    return finish(out), None
 
 
 def make_hand(pipe, sess, av: str, seed: int, steps: int) -> tuple[Image.Image, list[int]] | None:
-    import torch
-
-    # Paint-over of the composition the pad needs: the pen tip at the lower left (it sits on the last
-    # letter), the hand above and to the right of it, the sleeve leaving at the right edge.
+    # Paint-over of the composition the pad needs: the pen tip at the lower left (it sits on the last letter),
+    # the barrel behind the index finger and against the thumb, the sleeve leaving at the right edge.
     src = Image.open(os.path.join(ASSETS, av, "idle.webp")).convert("RGBA")
-    s, cx, c = EYES[av] / 55.0, CX[av], CHIN[av]
-    skin, sleeve = _median(flat(src), cx - 0.5 * EYES[av], c - 0.9 * EYES[av], 4), OUTFIT[av][0]
+    e, c, cx = EYES[av], CHIN[av], CX[av]
+    skin, sleeve = skin_of(src, av), OUTFIT[av][0]
+    edge = tuple(int(v * 0.72) for v in skin)
     canvas = Image.new("RGB", (1024, 1024), (205, 205, 210))
     d = ImageDraw.Draw(canvas)
-    _limb(d, [(700, 470), (1100, 560)], 190, sleeve)                      # forearm in the sleeve
-    d.ellipse([430, 330, 720, 600], fill=skin)                              # the hand
-    d.ellipse([380, 500, 520, 600], fill=skin)                              # thumb and fingers around the pen
-    d.line([(250, 790), (760, 250)], fill=(25, 25, 30), width=24)           # one pen through the grip, tip at lower left
-    canvas = canvas.filter(ImageFilter.GaussianBlur(4))
+    _limb(d, [(700, 470), (1100, 560)], 190, sleeve)                              # forearm in the sleeve
+    for pad, col in ((4, edge), (0, skin)):
+        d.ellipse([470 - pad, 340 - pad, 730 + pad, 600 + pad], fill=col)          # back of the hand
+        _capsule(d, (560, 560), (470, 640), 46 + pad, 40 + pad, col)               # middle finger, under the pen
+    d.line([(250, 790), (760, 250)], fill=(25, 25, 30), width=24)                   # the pen
+    for pad, col in ((4, edge), (0, skin)):
+        _capsule(d, (600, 420), (440, 560), 44 + pad, 34 + pad, col)               # index finger, over the barrel
+        _capsule(d, (520, 600), (430, 610), 40 + pad, 34 + pad, col)               # thumb, opposed
+    canvas = canvas.filter(ImageFilter.GaussianBlur(3))
     mask = Image.new("L", (1024, 1024), 255)
-    out = pipe(prompt=("3d animated movie render, pixar style, close-up of a young woman's hand holding a slim black "
-                       f"pen, writing, the pen tip pointing down to the lower left, {SLEEVE[av]} sleeve cuff at the "
-                       "right edge, plain light gray background, soft lighting, natural hand with five fingers"),
-               negative_prompt=NEG + ", paper, notebook, text, two hands, pencil", image=canvas, mask_image=mask,
-               strength=0.8, guidance_scale=7.0, num_inference_steps=steps,
-               generator=torch.Generator("cuda").manual_seed(seed)).images[0]
+    out = _run(pipe, PROMPT["pen"].format(cuff=CUFF[av]), NEG["pen"], canvas, mask, 0.72, CFG, steps, seed)
     return finish_hand(cut(out, sess))
 
 
@@ -291,9 +579,11 @@ def finish_hand(rgba: Image.Image) -> tuple[Image.Image, list[int]] | None:
     rgba.thumbnail((256, 256), Image.LANCZOS)
     w, h = rgba.size
     al = np.asarray(rgba.getchannel("A"), dtype=np.float32)
-    # the sleeve fades out instead of ending in a hard cut at the crop edge
+    # the sleeve fades out instead of ending in a hard cut at the crop edge; only the sleeve (lower right),
+    # not the top of the pen that also reaches the right edge
     fade = np.clip((w - np.arange(w)) / (0.22 * w), 0, 1)[None, :]
-    rgba.putalpha(Image.fromarray((al * fade).astype(np.uint8)))
+    rows = np.clip((np.arange(h) - 0.3 * h) / (0.12 * h), 0, 1)[:, None]
+    rgba.putalpha(Image.fromarray((al * (1 - rows * (1 - fade))).astype(np.uint8)))
     final = np.asarray(rgba.getchannel("A"))
     if (final > 128).mean() < 0.06:
         return None
@@ -319,21 +609,23 @@ def sheet(row: list[Image.Image], path: str, cell: int = 256) -> None:
         bg = Image.new("RGBA", (cell, cell), (34, 34, 40, 255))
         bg.alpha_composite(t.convert("RGBA"), ((cell - t.width) // 2, (cell - t.height) // 2))
         s.paste(bg.convert("RGB"), (i * cell, 0))
-    s.save(path, quality=72)
+    s.save(path, quality=80)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--assets", default="web/assets/ira")
     ap.add_argument("--out", default="out")
-    ap.add_argument("--ids", default="ira,aria")
-    ap.add_argument("--n", type=int, default=3)
+    ap.add_argument("--ids", default="ira")
+    ap.add_argument("--n", type=int, default=2, help="seeds per strength (explain); write uses half")
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--only", default="explain,write,hand")
-    ap.add_argument("--modes", default="guide,clear", help="pose methods to try: guide (paint-over), clear (blank)")
-    ap.add_argument("--guides", action="store_true", help="only write the paint-over guides (no GPU) to check them")
+    ap.add_argument("--no-repair", action="store_true", help="skip the second pass on the explaining hand")
+    ap.add_argument("--guides", action="store_true", help="only write the guides and masks (no GPU) to check them")
     ap.add_argument("--pick", default="", help="av:explain=i,write=j,hand=k;av2:... copy chosen candidates into the rig")
     a = ap.parse_args()
+    global ASSETS
+    ASSETS = a.assets
     if a.pick:
         for spec in a.pick.split(";"):
             av, rest = spec.split(":")
@@ -361,20 +653,21 @@ def main() -> None:
             json.dump(rig, open(path, "w"), indent=1)
             print("rig", av, rig)
         return
-    global ASSETS
-    ASSETS = a.assets
     if a.guides:
         os.makedirs(a.out, exist_ok=True)
         for av in a.ids.split(","):
             src = Image.open(os.path.join(a.assets, av, "idle.webp")).convert("RGBA")
-            hm = Image.fromarray((hair_mask(src, av) * 255).astype(np.uint8)).convert("RGBA")
-            sheet([src, hm, guide(src, av, "explain"), guide(src, av, "write")], os.path.join(a.out, f"guides_{av}.jpg"))
+            row = [src]
+            for pose in ("explain", "write"):
+                m = pose_mask(av, pose, src)
+                row += [Image.fromarray((m * 255).astype(np.uint8)).convert("RGBA"), guide(src, av, pose)]
+            sheet(row, os.path.join(a.out, f"guides_{av}.jpg"))
         return
     from rembg import new_session
 
     pipe, sess = load_pipe(), new_session("isnet-general-use")
     only = set(a.only.split(","))
-    modes = a.modes.split(",")
+    seeds = [7 + 1000 * i for i in range(max(1, a.n))]
     for av in a.ids.split(","):
         os.makedirs(os.path.join(a.out, av), exist_ok=True)
         src = Image.open(os.path.join(a.assets, av, "idle.webp")).convert("RGBA")
@@ -382,15 +675,17 @@ def main() -> None:
         for pose in ("explain", "write"):
             if pose not in only:
                 continue
-            k = 0  # candidates are numbered across methods: explain_0.. guide seeds, then clear seeds
-            for mode in modes:
-                if pose == "write" and mode == "clear":
-                    continue  # drawn fresh, the arm wanders anywhere; the paint-over puts it on the pad
-                for i in range(a.n):
-                    im = make_pose(pipe, sess, av, src, pose, seed=1000 * i + 7, steps=a.steps, mode=mode)
+            k = 0
+            for strength in STRENGTHS[pose]:
+                for seed in (seeds if pose == "explain" else seeds[:max(1, len(seeds) // 2)]):
+                    im, raw = make_pose(pipe, sess, av, src, pose, seed=seed, steps=a.steps, strength=strength,
+                                        repair=not a.no_repair)
                     save_exact(im, os.path.join(a.out, av, f"{pose}_{k}.webp"))
+                    if raw is not None:
+                        save_exact(raw, os.path.join(a.out, av, f"{pose}_{k}_raw.webp"))
+                        row.append(raw)
                     row.append(im)
-                    print(av, pose, k, mode, flush=True)
+                    print(av, pose, k, f"strength {strength} seed {seed}", flush=True)
                     k += 1
         if "hand" in only:
             for i in range(a.n):
