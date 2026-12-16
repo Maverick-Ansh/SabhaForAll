@@ -1,5 +1,5 @@
 import { h, icon, autogrow } from './dom.js';
-import { get, put, post, del, getToken } from './api.js';
+import { get, put, post, patch, del, getToken } from './api.js';
 import { toast } from './notify.js';
 import { md } from './md.js';
 import { nav } from './nav.js';
@@ -1631,6 +1631,7 @@ export function createIra() {
     const stat = (label, value, fn) => button([small(label), h('strong', null, value)], fn);
     pulse.replaceChildren(
       stat('Active tasks', data.counts.active, () => open(1, 'tasks')),
+      stat('Open loops', (data.commitments || []).length, () => open(1, 'chief')),
       stat(
         'Up next',
         !data.channels.calendar.ok ? 'Link calendar' : next ? next.title : feed.agenda?.ok ? 'Clear' : '—',
@@ -1645,6 +1646,15 @@ export function createIra() {
       }),
     );
   }
+  async function runPlaybookNow(pb) {
+    open(0);
+    toast(`Running playbook: ${pb.name}`);
+    const out = await post(`${base}/playbooks/${encodeURIComponent(pb.id)}/run`, {});
+    chatKey = '';
+    sideKey = '';
+    await refresh();
+    if (out.message?.text && auto.checked) speak(out.message.text);
+  }
   function renderAssistant() {
     renderPulse();
     const key = JSON.stringify(data.approvals);
@@ -1653,46 +1663,77 @@ export function createIra() {
       approvals.replaceChildren(
         ...data.approvals.map((a) =>
           card(
-            title('Approval needed'),
+            title('Approval needed · L2 Outward Action'),
             a.summary,
             row(
-              ...['Approve', 'Deny'].map((label) =>
-                button(label, async () => {
-                  const result = await post('/api/personal/approvals/' + a.id, { decision: label.toLowerCase() });
-                  toast(result.status, { sub: result.result });
-                  await refresh();
-                }),
-              ),
+              button('Approve & Send', async () => {
+                const res = await post(`${base}/approvals/${encodeURIComponent(a.id)}/approve`, {});
+                const ap = res.approval || res;
+                toast(ap.status || 'Approved', { sub: ap.result || '' });
+                await refresh();
+              }, 'is-primary'),
+              button('Deny', async () => {
+                await post(`${base}/approvals/${encodeURIComponent(a.id)}/deny`, {});
+                toast('Denied');
+                await refresh();
+              }),
             ),
           ),
         ),
       );
     }
-    const next = avatar.id + JSON.stringify(data.chat);
+    const next = avatar.id + JSON.stringify(data.chat) + JSON.stringify((data.playbooks || []).map((p) => p.id));
     if (next === chatKey) return;
     chatKey = next;
     const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 90;
     thread.replaceChildren();
     if (!data.chat.length) {
       const first = data.owner.name?.split(' ')[0];
+      const pbs = (data.playbooks || []).slice(0, 4);
       thread.append(
         h(
           'div.is-welcome',
           null,
           icon('spark', 29),
           h('h2', null, 'What’s on your mind' + (first ? ', ' + first : '') + '?'),
-          small('Start with a question, or turn a list into scheduled tasks.'),
+          small('Ask anything — Ira now runs live web & price scout, searches your Code Codex & papers, tracks open loops, and drafts emails/calendar with 1-tap approval.'),
           row(
-            button('Plan my day', () => brief(false)),
-            button('Try a brain-dump', () =>
-              draft('dump', 'Research quiet cafés nearby and remind me in 30 minutes to take a walk.'),
-            ),
+            button('Plan my day', () => brief(false), 'is-primary'),
+            ...pbs.map((pb) => button(pb.name, () => runPlaybookNow(pb))),
           ),
         ),
       );
     }
     for (const m of data.chat) {
       const user = m.role === 'user';
+      const traces = Array.isArray(m.tool_trace) ? m.tool_trace : [];
+      const traceBar = traces.length
+        ? h(
+            'div.is-trace-bar',
+            null,
+            ...traces.map((tr) => {
+              const cls = 'is-trace-pill' + (tr.needs_approval ? ' is-wait' : tr.ok === false ? ' is-bad' : '');
+              const glyph = tr.needs_approval ? '⏳' : tr.ok === false ? '✕' : '✓';
+              const clickable = Boolean(tr.ref?.web_scout_id || tr.ref?.task_id);
+              return h(
+                clickable ? 'button' : 'span',
+                {
+                  type: clickable ? 'button' : null,
+                  class: cls + (clickable ? ' is-link' : ''),
+                  title: tr.summary || tr.tool,
+                  onclick: clickable
+                    ? () => {
+                        if (tr.ref?.web_scout_id) openWebScout(tr.ref.web_scout_id);
+                        else if (tr.ref?.task_id) inspectTask(tr.ref.task_id);
+                      }
+                    : null,
+                },
+                `${glyph} ${tr.tool}`,
+                tr.summary ? h('small', null, ` · ${tr.summary.slice(0, 46)}`) : null,
+              );
+            }),
+          )
+        : null;
       thread.append(
         h(
           'div.is-message' + (user ? '.is-user' : ''),
@@ -1701,9 +1742,10 @@ export function createIra() {
           h(
             'div.is-bubble',
             null,
-            md(m.text.replace(/\[(warm|excited|think|focused|idle|happy|curious)\]/gi, '')),
+            traceBar,
+            md(m.text.replace(/\[(warm|excited|think|focused|idle|happy|curious|laugh|surprised|concerned|sad|playful|proud|shy)\]/gi, '')),
             row(
-              small(date(m.ts)),
+              small(date(m.ts) + (m.source && m.source !== 'web' ? ` · ${m.source}` : '')),
               button('Speak', () => speak(m.text, { manual: true })),
             ),
           ),
@@ -1795,9 +1837,168 @@ export function createIra() {
     ),
     wOut,
   );
+  // Chief-of-Staff Proactive Feed, Open Loops (Commitments), and 1-Tap Playbooks
+  const proactiveList = h('div.is-chief-list');
+  const cmList = h('div.is-chief-list');
+  const pbList = h('div.is-pb-grid');
+  let chiefKey = '';
+
+  const cmTitle = h('input', { placeholder: 'Add an open loop or promise (e.g. Send deck to Rahul)…', 'aria-label': 'Commitment title' });
+  const cmOwner = select('Owner', [['me', 'I owe'], ['other', 'Waiting on']]);
+  const cmWho = h('input', { placeholder: 'Person (optional)', 'aria-label': 'Counterparty' });
+  const cmDue = h('input', { placeholder: 'Due (e.g. tomorrow 18:00)', 'aria-label': 'Due text' });
+  const cmForm = h('div.is-cm-form', null,
+    cmTitle,
+    row(cmOwner, cmWho, cmDue, button('Add loop', async () => {
+      const t = cmTitle.value.trim();
+      if (!t) return toast('Enter an open loop to track.');
+      await post(base + '/commitments', { title: t, owner: cmOwner.value, counterparty: cmWho.value.trim(), due_text: cmDue.value.trim() });
+      cmTitle.value = cmWho.value = cmDue.value = '';
+      chiefKey = '';
+      await refresh();
+      toast('Open loop tracked');
+    }, 'is-primary')),
+  );
+
+  const pbName = h('input', { placeholder: 'Playbook name (e.g. Weekly Investor Update)', 'aria-label': 'Playbook name' });
+  const pbPrompt = h('textarea', { rows: 2, placeholder: 'Exact instructions Ira should run with her tools…', 'aria-label': 'Playbook instructions' });
+  const pbAdd = h('details', null,
+    h('summary', null, '＋ Teach Ira a custom Playbook'),
+    pbName,
+    pbPrompt,
+    button('Save Playbook', async () => {
+      if (!pbName.value.trim() || !pbPrompt.value.trim()) return toast('Enter both playbook name and instructions.');
+      await post(base + '/playbooks', { name: pbName.value.trim(), prompt: pbPrompt.value.trim() });
+      pbName.value = pbPrompt.value = '';
+      pbAdd.open = false;
+      chiefKey = '';
+      await refresh();
+      toast('Playbook saved');
+    }, 'is-primary'),
+  );
+
+  const chiefCard = card(
+    row(
+      title('Chief-of-Staff · Proactive Pulse & Open Loops'),
+      button([icon('spark', 13), 'Run Pulse Now'], async () => {
+        await post(base + '/proactive/run', {});
+        chiefKey = '';
+        await refresh();
+        toast('Chief-of-Staff pulse updated');
+      }, 'is-primary'),
+    ),
+    proactiveList,
+    h('div.is-sub-hd', null, 'Open Loops & Commitments'),
+    cmForm,
+    cmList,
+    h('div.is-sub-hd', null, 'Personal Playbooks (1-Tap Skills)'),
+    pbList,
+    pbAdd,
+  );
+
+  function renderChief() {
+    if (!data) return;
+    const key = JSON.stringify([data.proactive || [], data.commitments || [], data.playbooks || []]);
+    if (key === chiefKey) return;
+    chiefKey = key;
+
+    // 1) Proactive cards
+    const pCards = data.proactive || [];
+    proactiveList.replaceChildren(
+      ...(pCards.length
+        ? pCards.map((c) =>
+            h('div', { class: 'is-pro-card' + (c.priority === 'high' ? ' is-hi' : '') },
+              row(
+                h('strong', null, c.title),
+                h('span.is-tag', null, c.kind || 'pulse'),
+              ),
+              md(c.body || ''),
+              row(
+                c.action_prompt
+                  ? button('Ask Ira to act →', () => { open(0); return submit(c.action_prompt); }, 'is-primary')
+                  : null,
+                button('Dismiss', async () => {
+                  await post(`${base}/proactive/${encodeURIComponent(c.id)}/dismiss`, {});
+                  chiefKey = '';
+                  await refresh();
+                }),
+              ),
+            ),
+          )
+        : [small('No proactive alerts right now. Tap "Run Pulse Now" to scan upcoming meetings, unread inbox, and open commitments.')]),
+    );
+
+    // 2) Open Commitments
+    const cms = data.commitments || [];
+    cmList.replaceChildren(
+      ...(cms.length
+        ? cms.map((c) => {
+            let armed = false, tm = 0;
+            const rm = button('×', async () => {
+              if (!armed) {
+                armed = true; rm.classList.add('is-danger-armed'); rm.textContent = 'del?';
+                clearTimeout(tm);
+                tm = setTimeout(() => { armed = false; rm.classList.remove('is-danger-armed'); rm.textContent = '×'; }, 4000);
+                return;
+              }
+              clearTimeout(tm);
+              await del(`${base}/commitments/${encodeURIComponent(c.id)}`);
+              chiefKey = '';
+              await refresh();
+            });
+            return h('div.is-cm-row', null,
+              button('✓', async () => {
+                await patch(`${base}/commitments/${encodeURIComponent(c.id)}`, { status: 'done' });
+                chiefKey = '';
+                await refresh();
+                toast('Loop closed');
+              }),
+              h('div.is-cm-body', null,
+                h('span.is-cm-title', null, c.title),
+                small([
+                  c.owner === 'other' ? `Waiting on ${c.counterparty || 'them'}` : (c.counterparty ? `For ${c.counterparty}` : 'I owe'),
+                  c.due_text ? `Due: ${c.due_text}` : '',
+                ].filter(Boolean).join(' · ')),
+              ),
+              rm,
+            );
+          })
+        : [small('All clear — no open loops tracked yet. Tell Ira in chat ("track that I need to send X by Friday") or add one above.')]),
+    );
+
+    // 3) Personal Playbooks
+    const pbs = data.playbooks || [];
+    pbList.replaceChildren(
+      ...pbs.map((pb) => {
+        let armed = false, tm = 0;
+        const delPb = !pb.builtin
+          ? button('×', async (e) => {
+              e.stopPropagation();
+              if (!armed) {
+                armed = true; delPb.classList.add('is-danger-armed'); delPb.textContent = 'del?';
+                clearTimeout(tm);
+                tm = setTimeout(() => { armed = false; delPb.classList.remove('is-danger-armed'); delPb.textContent = '×'; }, 4000);
+                return;
+              }
+              clearTimeout(tm);
+              await del(`${base}/playbooks/${encodeURIComponent(pb.id)}`);
+              chiefKey = '';
+              await refresh();
+            })
+          : null;
+        return h('div.is-pb-card', null,
+          row(h('strong', null, pb.name), delPb),
+          small(pb.description || ''),
+          button([icon('play', 12), 'Run'], () => runPlaybookNow(pb)),
+        );
+      }),
+    );
+  }
+
   const today = h(
     'div.is-scroll',
     null,
+    chiefCard,
     h('div.is-grid', null, card(title('Agenda'), agenda, scheduleForm), card(title('Recent inbox'), inbox)),
     scoutCard,
     row(title('Tasks & automations'), filters),
@@ -2535,9 +2736,10 @@ export function createIra() {
       thread.scrollTop = thread.scrollHeight;
     } else if (i === 1) {
       body.replaceChildren(today);
+      renderChief();
       renderFeeds();
       renderTasks();
-      anchor = { agenda, inbox, tasks }[target];
+      anchor = { chief: chiefCard, agenda, inbox, tasks }[target];
     } else if (i === 2) memory();
     else if (i === 3) {
       if (!panels.size) connectionsHub();
@@ -2625,7 +2827,7 @@ export function createIra() {
       }
       if (selectedTaskId) renderInspector();
       else if (tab === 0) renderAssistant();
-      else if (tab === 1) renderTasks();
+      else if (tab === 1) { renderChief(); renderTasks(); }
       renderSidebar();
       if (Date.now() - lastFeed > 90000) loadFeeds();
       status();

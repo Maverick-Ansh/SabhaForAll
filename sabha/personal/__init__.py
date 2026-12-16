@@ -529,7 +529,18 @@ class Personal:
                 await asyncio.to_thread(n.tg_send, chat, "I could not make out any words in that voice note.")
                 return
         try:
-            reply = await self.chat(text, voice=voice_in, origin="telegram voice" if voice_in else "telegram")
+            ira_mgr = getattr(self.hub, "ira", None)
+            if ira_mgr is not None:
+                res = await ira_mgr.talk(text, source="telegram_voice" if voice_in else "telegram")
+                raw_reply = ((res.get("message") or {}).get("text") or "").strip()
+                reply = re.sub(r"\[(?:warm|happy|excited|laugh|think|curious|focused|surprised|concerned|sad|playful|proud|shy)\]\s*", "", raw_reply, flags=re.I).strip() or "(no reply)"
+                traces = res.get("tool_trace") or []
+                if traces:
+                    used = ", ".join(t.get("tool", "") for t in traces[:4] if t.get("tool"))
+                    if used:
+                        reply += f"\n\n⚙️ Used: {used}"
+            else:
+                reply = await self.chat(text, voice=voice_in, origin="telegram voice" if voice_in else "telegram")
         except ApiError as e:
             reply = f"I could not answer: {e.message}"
         await asyncio.to_thread(n.tg_send, chat, (f"🎙 “{short(text, 300)}”\n\n" if voice_in else "") + reply[:3900])

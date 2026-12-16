@@ -37,6 +37,7 @@ from aiohttp import web
 from . import webtools
 from .ira_lipsync import build_timeline, parse_acted_text
 from .ira_memory import IraMemory, _extract_json
+from .ira_tools import run_ira_agent_loop
 from .codex import _parse_json_obj
 from .models import auth_headers
 from .personal import agenda as cal_agenda
@@ -134,17 +135,22 @@ Return ONLY valid JSON:
 }}"""
 
 IRA_CHAT_SYSTEM = (
-    "You are {companion_name}, the owner's warm, sharp, deeply personalized executive AI companion in Sabha. "
+    "You are {companion_name}, the owner's warm, sharp, deeply personalized Chief-of-Staff AI agent inside Sabha. "
     "Personality: {companion_vibe} "
-    "You coordinate their code analyses, paper studies, research, daily errands, calendar, and phone alerts. "
-    "Be concise, lively, natural, and conversational (ideal for speaking aloud in 2-4 sentences, or a clean bulleted list when reading out a schedule). "
-    "GROUNDING: When asked about the owner's calendar, schedule, agenda, inbox, tasks, or GPUs, report ONLY the exact real items given in the live context below. "
-    "NEVER invent, guess, or hallucinate fake meetings, events, or papers that are not listed. If a channel is not connected or empty, say so plainly. "
-    "ACTING CUES: Sprinkle 1 to 3 subtle inline emotion stage tags right before sentences when your mood shifts: "
-    "[warm], [happy], [excited], [laugh], [think], [curious], [focused], [surprised], [concerned], [sad], [playful], [proud], or [shy] "
-    "— e.g. '[warm] Hey! [think] Let me check your schedule... [excited] Awesome, you are free at 8 PM!' "
-    "Match the moment: [concerned] for bad news or a tough day, [proud] when they finish something, [playful] for teasing. "
-    "Never explain the tags; they drive your real-time 3D facial expressions while speaking."
+    "You have real native TOOLS for the owner's whole life and Sabha workspace:\n"
+    "- Personal life: check_email, read_email, send_email, agenda, add_event, call_phone, contacts, save_contact, approvals, message_me\n"
+    "- Live Web & Autonomous Polling: web_scout (multi-engine verified prices & deep search), list_web_scouts, start_watch\n"
+    "- Cross-Sabha Omniscience: search_codex (analyzed repos & code blocks), list_codex_ideas (inline Code Ideas), search_studies (saved research papers)\n"
+    "- Self-Editing Memory & Open Loops: memory_upsert (save preferences/people/projects/rules.md live), memory_search, commitment_add, commitment_list, commitment_done, schedule_task\n"
+    "OPERATING RULES:\n"
+    "1. ACT, DON'T JUST PROMISE: When a request needs live facts, prices, emails, calendar, codebases, papers, commitments, or scheduling, CALL THE TOOLS RIGHT AWAY (chain multiple tools if needed) before answering.\n"
+    "2. L2 APPROVAL SAFETY: Anything reaching ONLY the owner runs immediately. Anything reaching someone else (send_email to others, add_event with invites, call_phone to others) automatically stages an Approval Card — tell the owner clearly that it is staged for 1-tap approval.\n"
+    "3. LEARN LIVE: When the owner states a lasting preference, person, project, or correction ('always quote INR', 'keep briefs short'), call memory_upsert (use rules.md for corrections) so you never forget.\n"
+    "4. TRACK OPEN LOOPS: When the owner promises to do something or mentions waiting on someone, call commitment_add.\n"
+    "5. GROUNDING: Report ONLY real tool outputs & live context below. Never invent emails, events, prices, or papers.\n"
+    "6. ACTING CUES: Sprinkle 1 to 3 subtle inline emotion tags right before sentences when mood shifts: "
+    "[warm], [happy], [excited], [laugh], [think], [curious], [focused], [surprised], [concerned], [sad], [playful], [proud], or [shy]. "
+    "Never explain the tags; keep answers crisp and high-signal."
 )
 
 ERRAND_SYSTEM = (
@@ -505,9 +511,13 @@ class IraManager:
         self.chat_path = self.dir / "chat.json"
         self.sessions_path = self.dir / "sessions.json"
         self.cfg_path = self.dir / "config.json"
+        self.proactive_path = self.dir / "proactive.json"
         self.memory = IraMemory(self.dir)
         self.tasks: dict[str, dict] = self._load_tasks()
         self.sessions: list[dict] = self._load_sessions()
+        self.proactive_cards: list[dict] = self._load_proactive()
+        self._last_proactive_ts: float = 0.0
+        self._proactive_lock = asyncio.Lock()
         # Clean slate on every fresh hub boot: past conversations live in the sidebar.
         self.active_session_id: str = ""
         self.chat: list[dict] = []
@@ -556,6 +566,20 @@ class IraManager:
         except (OSError, ValueError):
             pass
         return []
+
+    def _load_proactive(self) -> list[dict]:
+        try:
+            raw = json.loads(self.proactive_path.read_text("utf-8"))
+            if isinstance(raw, list):
+                return [x for x in raw if isinstance(x, dict)][-40:]
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def _save_proactive(self) -> None:
+        tmp = self.proactive_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.proactive_cards[-40:], indent=1, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.proactive_path)
 
     def _save_chat(self) -> None:
         tmp = self.chat_path.with_suffix(".tmp")
@@ -1102,6 +1126,9 @@ class IraManager:
             "sessions": self.sessions_summary(),
             "chat": self.chat[-40:],
             "memory": self.memory.summary(),
+            "commitments": self.memory.list_commitments("open")[:30],
+            "playbooks": self.memory.list_playbooks(),
+            "proactive": [c for c in self.proactive_cards if not c.get("dismissed")][-12:],
             "vault": self.vault_status(),
             "stt": self.stt_status(),
         }
@@ -1396,16 +1423,16 @@ class IraManager:
         ps = self.hub.personal.cfg
         return "\nOwner preferences: " + ps.get("rules", "") + "\nContacts: " + json.dumps(ps["contacts"])[:3000]
 
-    async def talk(self, text: str) -> dict:
-        """Direct chat with Ira (grounded in personal memory, active tasks, fleet compute & autonomous spin-ups)."""
+    async def talk(self, text: str, *, source: str = "web") -> dict:
+        """Direct chat with Ira powered by her multi-step ReAct tool-calling brain (20+ tools)."""
         raw = str(text or "").strip()
         if not raw:
             raise ApiError(400, "message is empty")
         self.last_interaction_ts = now()
         self.state_mood = "thinking"
-        self.memory.record_episode("chat", raw)
+        self.memory.record_episode(f"chat:{source}", raw)
         self._ensure_session(raw)
-        self.chat.append({"id": new_id("im"), "role": "user", "text": raw, "kind": "chat", "ts": now()})
+        self.chat.append({"id": new_id("im"), "role": "user", "text": raw, "kind": "chat", "source": source, "ts": now()})
 
         # Immediate memory reaction if user says "remember ..." or "forget ..."
         mem_note = ""
@@ -1495,24 +1522,208 @@ class IraManager:
         )
         av_meta = next((a for a in IRA_AVATARS if a["id"] == self.cfg.get("avatar")), IRA_AVATARS[0])
         sys_p = IRA_CHAT_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + persona + self.owner_guidance()
-        reply = await self._llm(sys_p, prompt, max_tokens=900, temperature=0.3 if asks_cal else 0.45)
+        reply, tool_trace = await run_ira_agent_loop(
+            self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4,
+        )
+        if not reply and not tool_trace:
+            reply = await self._llm(sys_p, prompt, max_tokens=900, temperature=0.3 if asks_cal else 0.45)
         if not reply:
-            if mem_note:
+            if tool_trace:
+                reply = "Done — here is what I executed:\n" + "\n".join(
+                    f"- **{t['tool']}**: {t.get('summary') or ('ok' if t.get('ok') else 'failed')}" for t in tool_trace
+                )
+            elif mem_note:
                 reply = f"Got it — I've updated your personal memory.{mem_note}"
             else:
                 reply = (
-                    f"I'm here! {fleet['headline']}. You currently have {len(active)} active task(s) and "
+                    f"I'm here! {fleet['headline']}. You currently have {len(active)} active task(s), "
+                    f"{len(self.memory.list_commitments('open'))} open commitment(s), and "
                     f"{self.memory.summary()['total_facts']} saved memory facts. "
-                    "Ask me to spin up custom agent configs, pool another Colab T4, or switch fleet models anytime!"
+                    "Ask me to search prices, check your codebase or papers, manage calendar/email, or spin up agents!"
                 )
         elif mem_note and "memory" not in reply.lower():
             reply += mem_note
 
         self.memory.record_episode("ira_reply", short(reply, 400))
-        msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "chat", "ts": now()}
+        msg = {
+            "id": new_id("im"),
+            "role": "ira",
+            "text": reply,
+            "kind": "chat",
+            "source": source,
+            "tool_trace": tool_trace,
+            "ts": now(),
+        }
         self._append_chat(msg)
         self.state_mood = "idle"
-        return {"ok": True, "message": msg, "memory": self.memory.summary()}
+        personal_pub = self.hub.personal.public() if getattr(self.hub, "personal", None) else {}
+        pending_appr = [a for a in (personal_pub.get("approvals") or []) if a.get("status") == "pending"]
+        return {
+            "ok": True,
+            "message": msg,
+            "tool_trace": tool_trace,
+            "approvals": pending_appr,
+            "memory": self.memory.summary(),
+        }
+
+    async def run_playbook(self, pid: str) -> dict:
+        pb = self.memory.get_playbook(pid)
+        res = await self.talk(pb["prompt"], source=f"playbook:{pb['id']}")
+        return {"ok": True, "playbook": pb, **res}
+
+    # ------------------------------------------------------------ proactive chief-of-staff heartbeat
+
+    def _add_proactive_card(self, key: str, kind: str, title: str, body: str, *, action_prompt: str = "", priority: str = "normal") -> dict | None:
+        # Deduplicate active cards with the same key within 6 hours
+        cur = now()
+        for existing in self.proactive_cards:
+            if existing.get("key") == key and (cur - float(existing.get("created_ts") or 0)) < 21600:
+                return None
+        card = {
+            "id": new_id("pr"),
+            "key": key,
+            "kind": kind,  # meeting_prep | inbox_triage | commitment | digest
+            "title": short(title, 120),
+            "body": short(body, 2200),
+            "action_prompt": short(action_prompt, 400),
+            "priority": priority,
+            "dismissed": False,
+            "created_ts": cur,
+        }
+        self.proactive_cards.insert(0, card)
+        self.proactive_cards = self.proactive_cards[:40]
+        self._save_proactive()
+        return card
+
+    def dismiss_proactive(self, pid: str) -> dict:
+        for c in self.proactive_cards:
+            if c.get("id") == pid:
+                c["dismissed"] = True
+                self._save_proactive()
+                return c
+        raise ApiError(404, "proactive card not found")
+
+    async def _maybe_proactive_pulse(self) -> None:
+        if self.hub.cfg.demo:
+            return
+        # Run every 15 minutes during active hours (skip 23:00-07:00 local quiet hours)
+        if now() - self._last_proactive_ts < 900.0:
+            return
+        try:
+            hr = dt.datetime.now(ZoneInfo(self.owner_tz())).hour
+            if hr >= 23 or hr < 7:
+                return
+        except Exception:
+            pass
+        await self.run_proactive_pulse(force=False)
+
+    async def run_proactive_pulse(self, force: bool = True) -> dict:
+        """Chief-of-Staff anticipatory scan: upcoming meetings, overdue commitments, unread inbox & Sabha updates."""
+        async with self._proactive_lock:
+            self._last_proactive_ts = now()
+            created: list[dict] = []
+            tz = ZoneInfo(self.owner_tz())
+            now_dt = dt.datetime.now(tz)
+
+            # 1) Overdue & due-soon Open Commitments
+            due_soon = self.memory.overdue_commitments(horizon_s=86400.0)
+            if due_soon:
+                lines = []
+                for c in due_soon[:6]:
+                    tag = "OVERDUE" if c.get("overdue") else "Due soon"
+                    who = f" (waiting on {c['counterparty']})" if c.get("owner") == "other" and c.get("counterparty") else ""
+                    lines.append(f"- **[{tag}]** {c['title']}{who}" + (f" — {c['due_text']}" if c.get("due_text") else ""))
+                card = self._add_proactive_card(
+                    key=f"commitments:{now_dt.strftime('%Y-%m-%d')}:{len(due_soon)}",
+                    kind="commitment",
+                    title=f"{len(due_soon)} Open Loop{'s' if len(due_soon) != 1 else ''} Need Attention",
+                    body="\n".join(lines),
+                    action_prompt="Review my overdue and due-soon commitments and help me close or reschedule them.",
+                    priority="high" if any(c.get("overdue") for c in due_soon) else "normal",
+                )
+                if card:
+                    created.append(card)
+
+            # 2) Pre-Meeting Prep Dossier (events starting in next 5-60 min)
+            ch = self.channels_status()
+            if ch.get("calendar", {}).get("ok"):
+                ag = await self.feed("agenda", fresh=force)
+                if ag.get("ok"):
+                    for ev in (ag.get("events") or [])[:8]:
+                        if ev.get("all_day"):
+                            continue
+                        try:
+                            st_dt = dt.datetime.fromisoformat(str(ev.get("start") or ""))
+                            if st_dt.tzinfo is None:
+                                st_dt = st_dt.replace(tzinfo=tz)
+                            mins_away = (st_dt - now_dt).total_seconds() / 60.0
+                        except Exception:
+                            continue
+                        if 5 <= mins_away <= 60:
+                            ev_title = str(ev.get("title") or "Upcoming meeting")
+                            mem_hits = self.memory.search_memory(ev_title, limit=4)
+                            hit_txt = "\n".join(f"- [{h['source']}] {h['text']}" for h in mem_hits) if mem_hits else "- No prior notes found in memory."
+                            body = (
+                                f"Starts in **{int(round(mins_away))} min** ({st_dt.strftime('%H:%M')})"
+                                + (f" @ {ev['location']}" if ev.get("location") else "")
+                                + f"\n\n**Relevant memory & open loops:**\n{hit_txt}"
+                            )
+                            card = self._add_proactive_card(
+                                key=f"prep:{ev_title[:40]}:{st_dt.strftime('%Y-%m-%d-%H%M')}",
+                                kind="meeting_prep",
+                                title=f"Prep Dossier: {short(ev_title, 70)}",
+                                body=body,
+                                action_prompt=f"Build a full Pre-Meeting Dossier for '{ev_title}' starting at {st_dt.strftime('%H:%M')}.",
+                                priority="high",
+                            )
+                            if card:
+                                created.append(card)
+
+            # 3) Smart Inbox Triage (unread mail summary)
+            if ch.get("email", {}).get("ok"):
+                ib = await self.feed("inbox", fresh=force)
+                if ib.get("ok"):
+                    unread = [m for m in (ib.get("messages") or []) if m.get("unread")]
+                    if unread:
+                        lines = [f"- **{short(m.get('subject', '(no subject)'), 80)}** — {short(m.get('from', ''), 50)}" for m in unread[:5]]
+                        card = self._add_proactive_card(
+                            key=f"inbox:{now_dt.strftime('%Y-%m-%d-%H')}:{len(unread)}",
+                            kind="inbox_triage",
+                            title=f"Inbox Triage · {len(unread)} Unread",
+                            body="\n".join(lines),
+                            action_prompt="Triage my unread emails into Urgent, Action Needed, and FYI, and draft replies for my approval.",
+                        )
+                        if card:
+                            created.append(card)
+
+            # 4) Workspace & Watch Snapshot Digest (when manually triggered or if nothing else fired)
+            if force and not created:
+                open_cm = self.memory.list_commitments("open")
+                watches = self.list_watches()
+                scouts = self.hub.web_research.list()[:3] if getattr(self.hub, "web_research", None) else []
+                bits = [
+                    f"- **Open commitments:** {len(open_cm)}",
+                    f"- **Active autonomous watches:** {len([w for w in watches if w.get('status') in ('scheduled', 'running', 'queued')])}",
+                    f"- **Saved Web Scout runs:** {len(scouts)}",
+                ]
+                if scouts and scouts[0].get("top_offer"):
+                    top = scouts[0]["top_offer"]
+                    bits.append(f"- **Latest verified price:** {top.get('price_raw') or top.get('price')} @ {top.get('merchant')} ({short(scouts[0].get('query',''), 50)})")
+                card = self._add_proactive_card(
+                    key=f"pulse:{int(now() // 60)}",
+                    kind="digest",
+                    title="Chief-of-Staff Pulse · All Clear",
+                    body="\n".join(bits),
+                    action_prompt="Run my Morning CEO Brief and tell me my top 3 priorities right now.",
+                )
+                if card:
+                    created.append(card)
+
+            return {
+                "ok": True,
+                "created": created,
+                "cards": [c for c in self.proactive_cards if not c.get("dismissed")][-12:],
+            }
 
     # ------------------------------------------------------------ autonomous fleet & agent config orchestration
 
@@ -1980,6 +2191,7 @@ class IraManager:
                 await asyncio.sleep(5)
                 self._kick_due_tasks()
                 await self._maybe_auto_dream()
+                await self._maybe_proactive_pulse()
             except asyncio.CancelledError:
                 return
             except Exception as e:
@@ -2537,11 +2749,20 @@ class IraManager:
         t["result"] = f"Started Nirmana play **{picked['name']}** (`{run['id']}`). Watch it live in **Nirmana**."
 
     async def _exec_personal(self, t: dict, step) -> None:
-        low = t["prompt"].lower()
-        step("Running personal connector tool…")
+        step("Running Ira Chief-of-Staff tool loop for personal action…")
         if not getattr(self.hub, "personal", None):
             t["result"] = "Personal connectors unavailable."
             return
+        av_meta = next((a for a in IRA_AVATARS if a["id"] == self.cfg.get("avatar")), IRA_AVATARS[0])
+        sys_p = IRA_CHAT_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + self.owner_guidance()
+        reply, trace = await run_ira_agent_loop(
+            self, sys_p, f"Execute this scheduled personal task cleanly using your tools:\n{t['prompt']}", max_tokens=800,
+        )
+        if reply:
+            t["result"] = reply
+            t["tool_trace"] = trace
+            return
+        low = t["prompt"].lower()
         if "agenda" in low or "calendar" in low:
             txt, _ = await asyncio.to_thread(self.hub.personal.run_tool, "agenda", {"days": 2}, "ira")
             t["result"] = txt
@@ -2549,7 +2770,7 @@ class IraManager:
             txt, _ = await asyncio.to_thread(self.hub.personal.run_tool, "check_email", {"limit": 8}, "ira")
             t["result"] = txt
         else:
-            t["result"] = "Personal action queued — connect Email, Calendar, Telegram, or Twilio in **Ira > Channels** to execute outward actions with approval."
+            t["result"] = "Personal action queued — connect Email, Calendar, Telegram, or Twilio in **Ira > Connections** to execute outward actions with approval."
 
     async def _exec_agent_config(self, t: dict, step) -> None:
         step("Designing & spinning up custom agent configs across your pooled GPUs…")
@@ -3062,3 +3283,85 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
     router.add_get("/api/ira/listen/status", get_listen_status)
     router.add_post("/api/ira/listen", post_listen)
     router.add_post("/api/ira/speak", post_speak)
+
+    # ---------- Ira v2: Commitments (Open Loops), Playbooks, Proactive Pulse & Unified Approvals ----------
+    async def get_commitments(request):
+        st = request.query.get("status", "open")
+        return web.json_response({"commitments": ira(request).memory.list_commitments(st)})
+
+    async def post_commitment(request):
+        b = await body_of(request)
+        due_text = str(b.get("due_text") or "").strip()
+        due_ts = float(b.get("due_ts") or 0.0)
+        if due_text and not due_ts:
+            due_ts = _parse_when(due_text, 0, ira(request).owner_tz())
+        cm = ira(request).memory.add_commitment(
+            str(b.get("title") or ""),
+            owner=str(b.get("owner") or "me"),
+            counterparty=str(b.get("counterparty") or ""),
+            due_ts=due_ts,
+            due_text=due_text,
+            notes=str(b.get("notes") or ""),
+            source=str(b.get("source") or "ui"),
+        )
+        ira(request).backup_soon()
+        return web.json_response(cm, status=201)
+
+    async def patch_commitment(request):
+        b = await body_of(request)
+        cm = ira(request).memory.update_commitment(request.match_info["id"], b)
+        ira(request).backup_soon()
+        return web.json_response(cm)
+
+    async def del_commitment(request):
+        ira(request).memory.delete_commitment(request.match_info["id"])
+        ira(request).backup_soon()
+        return web.json_response({"ok": True})
+
+    async def get_playbooks(request):
+        return web.json_response({"playbooks": ira(request).memory.list_playbooks()})
+
+    async def post_playbook(request):
+        b = await body_of(request)
+        pb = ira(request).memory.save_playbook(b)
+        ira(request).backup_soon()
+        return web.json_response(pb, status=201)
+
+    async def del_playbook(request):
+        ira(request).memory.delete_playbook(request.match_info["id"])
+        ira(request).backup_soon()
+        return web.json_response({"ok": True})
+
+    async def post_playbook_run(request):
+        return web.json_response(await ira(request).run_playbook(request.match_info["id"]))
+
+    async def get_proactive(request):
+        cards = [c for c in ira(request).proactive_cards if not c.get("dismissed")][-12:]
+        return web.json_response({"cards": cards})
+
+    async def post_proactive_run(request):
+        return web.json_response(await ira(request).run_proactive_pulse(force=True))
+
+    async def post_proactive_dismiss(request):
+        return web.json_response(ira(request).dismiss_proactive(request.match_info["id"]))
+
+    async def post_approval_decide(request, yes: bool):
+        ps = getattr(hub_of(request), "personal", None)
+        if not ps:
+            raise ApiError(400, "personal approvals unavailable")
+        res = await ps.decide(request.match_info["id"], yes)
+        return web.json_response({"ok": True, "approval": res})
+
+    router.add_get("/api/ira/commitments", get_commitments)
+    router.add_post("/api/ira/commitments", post_commitment)
+    router.add_patch("/api/ira/commitments/{id}", patch_commitment)
+    router.add_delete("/api/ira/commitments/{id}", del_commitment)
+    router.add_get("/api/ira/playbooks", get_playbooks)
+    router.add_post("/api/ira/playbooks", post_playbook)
+    router.add_delete("/api/ira/playbooks/{id}", del_playbook)
+    router.add_post("/api/ira/playbooks/{id}/run", post_playbook_run)
+    router.add_get("/api/ira/proactive", get_proactive)
+    router.add_post("/api/ira/proactive/run", post_proactive_run)
+    router.add_post("/api/ira/proactive/{id}/dismiss", post_proactive_dismiss)
+    router.add_post("/api/ira/approvals/{id}/approve", lambda r: post_approval_decide(r, True))
+    router.add_post("/api/ira/approvals/{id}/deny", lambda r: post_approval_decide(r, False))

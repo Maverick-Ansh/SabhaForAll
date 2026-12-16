@@ -21,8 +21,9 @@ import json
 import re
 from pathlib import Path
 from typing import Awaitable, Callable
+import math
 
-from .util import ApiError, now, short
+from .util import ApiError, new_id, now, short
 
 DEFAULT_FILES: dict[str, tuple[str, str]] = {
     "profile.md": (
@@ -55,7 +56,72 @@ DEFAULT_FILES: dict[str, tuple[str, str]] = {
         "- Preferred alert channel: ntfy / Telegram\n"
         "- Quiet hours: \n",
     ),
+    "rules.md": (
+        "Learned Rules & Style",
+        "# Learned Rules & Corrections\n\n"
+        "*(Corrections and operating rules Ira learned from you — applied automatically on every turn.)*\n",
+    ),
 }
+
+DEFAULT_PLAYBOOKS: list[dict] = [
+    {
+        "id": "pb_morning_ceo",
+        "name": "Morning CEO Brief",
+        "icon": "sun",
+        "builtin": True,
+        "description": "Synthesizes today's calendar, unread inbox priorities, open commitments, and active price watches into a crisp 60-second executive brief.",
+        "prompt": (
+            "Run my Morning CEO Brief: check my calendar agenda for the next 2 days, check recent unread emails if connected, "
+            "list my open commitments (flagging anything overdue or due soon), and check any active web/price watches. "
+            "Give me a crisp executive brief with top 3 priorities for today."
+        ),
+    },
+    {
+        "id": "pb_inbox_triage",
+        "name": "Inbox Zero Triage",
+        "icon": "chat",
+        "builtin": True,
+        "description": "Scans unread emails, groups them into Urgent / Action Needed / FYI, and prepares draft replies (never sending without approval).",
+        "prompt": (
+            "Triage my inbox: check my recent unread emails, read any that look urgent or important, group them into "
+            "Urgent, Action Needed, and FYI/Noise, and tell me which ones need a reply (draft suggested responses for my approval — never send automatically)."
+        ),
+    },
+    {
+        "id": "pb_meeting_dossier",
+        "name": "Pre-Meeting Dossier",
+        "icon": "crew",
+        "builtin": True,
+        "description": "Looks at your next upcoming meeting and prepares a prep sheet from people.md, recent emails, and open commitments.",
+        "prompt": (
+            "Prepare a Pre-Meeting Dossier for my next upcoming calendar event: check my agenda, look up matching people "
+            "in contacts/memory and open commitments, check recent emails from them if email is connected, and give me "
+            "3 crisp talking points and open questions."
+        ),
+    },
+    {
+        "id": "pb_deal_hunter",
+        "name": "Best-Price Deal Hunter",
+        "icon": "search",
+        "builtin": True,
+        "description": "Runs multi-round SOTA Web Scout price verification and optionally turns it into an adaptive Watch.",
+        "prompt": (
+            "Check my saved Web Scout searches and active watches, summarize the lowest verified prices found so far, "
+            "and highlight any strong deals or recommended price targets."
+        ),
+    },
+    {
+        "id": "pb_sabha_digest",
+        "name": "Code & Paper Digest",
+        "icon": "braces",
+        "builtin": True,
+        "description": "Pulls your inline Code Codex ideas and saved Research Paper guides into an actionable builder roadmap.",
+        "prompt": (
+            "Review my analyzed Code Codex jobs (especially any inline Code Ideas I wrote) and my saved Research Paper Study guides. "
+            "Synthesize the top open ideas and suggest the highest-leverage next engineering steps."
+        ),
+    },
+]
 
 FILE_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,40}\.md$")
 
@@ -122,8 +188,205 @@ class IraMemory:
         self.episodes_path = self.base / "episodes.jsonl"
         self.dream_log_path = self.base / "dream_log.jsonl"
         self.meta_path = self.base / "memory_meta.json"
+        self.commitments_path = self.base / "commitments.json"
+        self.playbooks_path = self.base / "playbooks.json"
         self._ensure_defaults()
         self.meta = self._load_meta()
+        self.commitments: list[dict] = self._load_json_list(self.commitments_path)
+        self.playbooks: list[dict] = self._load_playbooks()
+
+    def _load_json_list(self, p: Path) -> list[dict]:
+        try:
+            d = json.loads(p.read_text("utf-8"))
+            if isinstance(d, list):
+                return [x for x in d if isinstance(x, dict)]
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def _save_json_list(self, p: Path, rows: list[dict]) -> None:
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+
+    def _load_playbooks(self) -> list[dict]:
+        custom = self._load_json_list(self.playbooks_path)
+        by_id = {p["id"]: {**p} for p in DEFAULT_PLAYBOOKS}
+        for p in custom:
+            if p.get("id"):
+                by_id[p["id"]] = p
+        return list(by_id.values())
+
+    # ------------------------------------------------------------ commitments (open loops)
+
+    def list_commitments(self, status: str = "open") -> list[dict]:
+        st = str(status or "open").lower()
+        rows = self.commitments if st == "all" else [c for c in self.commitments if (c.get("status") or "open") == st]
+        return sorted(rows, key=lambda c: (0 if c.get("due_ts") else 1, c.get("due_ts") or 9e12, -(c.get("created_ts") or 0)))
+
+    def add_commitment(
+        self,
+        title: str,
+        *,
+        owner: str = "me",
+        counterparty: str = "",
+        due_ts: float = 0.0,
+        due_text: str = "",
+        notes: str = "",
+        source: str = "chat",
+    ) -> dict:
+        clean = str(title or "").strip()[:240]
+        if not clean:
+            raise ApiError(400, "commitment title is required")
+        # Deduplicate open commitment with identical normalized title
+        norm = clean.lower()
+        for c in self.commitments:
+            if c.get("status") == "open" and str(c.get("title") or "").strip().lower() == norm:
+                if due_ts and not c.get("due_ts"):
+                    c["due_ts"] = float(due_ts)
+                if due_text and not c.get("due_text"):
+                    c["due_text"] = due_text[:80]
+                if notes:
+                    c["notes"] = short(notes, 400)
+                c["updated_ts"] = now()
+                self._save_json_list(self.commitments_path, self.commitments)
+                return c
+        rec = {
+            "id": new_id("cm"),
+            "title": clean,
+            "owner": "other" if str(owner).lower() in ("other", "waiting", "them") else "me",
+            "counterparty": str(counterparty or "").strip()[:100],
+            "due_ts": float(due_ts or 0.0),
+            "due_text": str(due_text or "").strip()[:80],
+            "notes": short(str(notes or "").strip(), 400),
+            "source": str(source or "chat")[:40],
+            "status": "open",
+            "created_ts": now(),
+            "updated_ts": now(),
+            "done_ts": 0.0,
+        }
+        self.commitments.insert(0, rec)
+        self.commitments = self.commitments[:200]
+        self._save_json_list(self.commitments_path, self.commitments)
+        return rec
+
+    def update_commitment(self, cid: str, patch: dict) -> dict:
+        for c in self.commitments:
+            if c.get("id") == cid:
+                for k in ("title", "counterparty", "due_text", "notes"):
+                    if k in patch and patch[k] is not None:
+                        c[k] = str(patch[k]).strip()[:240]
+                if "owner" in patch:
+                    c["owner"] = "other" if str(patch["owner"]).lower() in ("other", "waiting", "them") else "me"
+                if "due_ts" in patch and patch["due_ts"] is not None:
+                    c["due_ts"] = float(patch["due_ts"] or 0.0)
+                if "status" in patch and str(patch["status"]).lower() in ("open", "done", "dismissed"):
+                    c["status"] = str(patch["status"]).lower()
+                    if c["status"] == "done":
+                        c["done_ts"] = now()
+                c["updated_ts"] = now()
+                self._save_json_list(self.commitments_path, self.commitments)
+                return c
+        raise ApiError(404, "commitment not found")
+
+    def complete_commitment(self, cid: str) -> dict:
+        return self.update_commitment(cid, {"status": "done"})
+
+    def delete_commitment(self, cid: str) -> bool:
+        before = len(self.commitments)
+        self.commitments = [c for c in self.commitments if c.get("id") != cid]
+        if len(self.commitments) == before:
+            raise ApiError(404, "commitment not found")
+        self._save_json_list(self.commitments_path, self.commitments)
+        return True
+
+    def overdue_commitments(self, horizon_s: float = 86400.0) -> list[dict]:
+        t = now()
+        out = []
+        for c in self.commitments:
+            if c.get("status") != "open":
+                continue
+            due = float(c.get("due_ts") or 0.0)
+            if due > 0 and due <= t + horizon_s:
+                out.append({**c, "overdue": due < t})
+        return sorted(out, key=lambda x: x.get("due_ts") or 0)
+
+    # ------------------------------------------------------------ personal playbooks / skills
+
+    def list_playbooks(self) -> list[dict]:
+        return list(self.playbooks)
+
+    def get_playbook(self, pid: str) -> dict:
+        for p in self.playbooks:
+            if p.get("id") == pid:
+                return p
+        raise ApiError(404, "playbook not found")
+
+    def save_playbook(self, body: dict) -> dict:
+        name = str(body.get("name") or "").strip()[:80]
+        prompt = str(body.get("prompt") or "").strip()[:2000]
+        if not name or not prompt:
+            raise ApiError(400, "playbook name and prompt required")
+        pid = str(body.get("id") or "").strip() or new_id("pb")
+        rec = {
+            "id": pid,
+            "name": name,
+            "icon": str(body.get("icon") or "spark")[:24],
+            "description": str(body.get("description") or short(prompt, 140)).strip()[:240],
+            "prompt": prompt,
+            "builtin": False,
+            "updated_ts": now(),
+        }
+        self.playbooks = [p for p in self.playbooks if p.get("id") != pid] + [rec]
+        custom = [p for p in self.playbooks if not p.get("builtin")]
+        self._save_json_list(self.playbooks_path, custom)
+        return rec
+
+    def delete_playbook(self, pid: str) -> bool:
+        target = next((p for p in self.playbooks if p.get("id") == pid), None)
+        if not target:
+            raise ApiError(404, "playbook not found")
+        if target.get("builtin"):
+            raise ApiError(400, "built-in playbooks cannot be deleted")
+        self.playbooks = [p for p in self.playbooks if p.get("id") != pid]
+        custom = [p for p in self.playbooks if not p.get("builtin")]
+        self._save_json_list(self.playbooks_path, custom)
+        return True
+
+    # ------------------------------------------------------------ hybrid TF-IDF memory search
+
+    def search_memory(self, query: str, limit: int = 10) -> list[dict]:
+        q_terms = re.findall(r"[a-z0-9]{2,}", (query or "").lower())
+        if not q_terms:
+            return []
+        docs: list[tuple[str, str, float]] = []
+        for f in self.list_files():
+            for ln in f["content"].splitlines():
+                s = ln.strip()
+                if s.startswith("- ") and not s.endswith(":"):
+                    docs.append((f["name"], s, float(f.get("updated_ts") or 0)))
+        for c in self.list_commitments("open"):
+            due_s = f" (due {c['due_text']})" if c.get("due_text") else ""
+            who = f" [waiting on {c['counterparty']}]" if c.get("owner") == "other" and c.get("counterparty") else ""
+            docs.append(("commitments", f"- {c['title']}{who}{due_s}", float(c.get("updated_ts") or 0)))
+        if not docs:
+            return []
+        n_docs = len(docs)
+        df = {t: sum(1 for _, txt, _ in docs if t in txt.lower()) for t in set(q_terms)}
+        scored = []
+        t_now = now()
+        for src, txt, ts in docs:
+            low = txt.lower()
+            sc = 0.0
+            for t in set(q_terms):
+                if t in low:
+                    sc += math.log(1.0 + (n_docs + 1.0) / (df[t] + 1.0))
+            if sc > 0:
+                age_days = max(0.0, (t_now - ts) / 86400.0) if ts else 30.0
+                recency = 1.0 / (1.0 + 0.03 * age_days)
+                scored.append({"source": src, "text": txt, "score": round(sc * (0.8 + 0.2 * recency), 3)})
+        scored.sort(key=lambda x: -x["score"])
+        return scored[:limit]
 
     def _ensure_defaults(self) -> None:
         for fname, (_, template) in DEFAULT_FILES.items():
@@ -318,9 +581,9 @@ class IraMemory:
         used = 0
         # Always prioritize profile + preferences; include other files ranked by keyword overlap
         def score(f: dict) -> tuple[int, int]:
-            base = 2 if f["name"] in ("profile.md", "preferences.md") else 0
+            base = 3 if f["name"] in ("profile.md", "rules.md") else (2 if f["name"] == "preferences.md" else 0)
             hits = sum(1 for w in q_words if w in f["content"].lower()) if q_words else 1
-            return (base + min(hits, 5), f["facts"])
+            return (base + min(hits, 6), f["facts"])
 
         for f in sorted(files, key=score, reverse=True):
             body = f["content"].strip()
@@ -334,6 +597,16 @@ class IraMemory:
                 break
             chunks.append(block)
             used += len(block)
+
+        open_cm = self.list_commitments("open")[:8]
+        if open_cm:
+            cm_lines = []
+            for c in open_cm:
+                who = f" (waiting on {c['counterparty']})" if c.get("owner") == "other" and c.get("counterparty") else ""
+                due = f" [due {c['due_text']}]" if c.get("due_text") else ""
+                cm_lines.append(f"- [{c['id']}] {c['title']}{who}{due}")
+            cm_blk = "### Open Commitments & Follow-ups\n" + "\n".join(cm_lines) + "\n"
+            chunks.append(cm_blk)
 
         uncons, _ = self.unconsolidated_episodes()
         if uncons:
@@ -354,6 +627,8 @@ class IraMemory:
             "last_dream_ts": float(self.meta.get("last_dream_ts") or 0.0),
             "dream_count": int(self.meta.get("dream_count") or 0),
             "dream_log": self.dream_logs(15),
+            "commitments_open": len(self.list_commitments("open")),
+            "playbooks_count": len(self.playbooks),
         }
 
     # ------------------------------------------------------------ dreaming consolidation

@@ -317,6 +317,27 @@ html.is-ira-full { overflow:hidden }
 /* Two-tap armed delete button across Ira tasks/watches */
 .is-danger-armed { background:rgba(244,63,94,.18) !important; border-color:rgba(244,63,94,.65) !important; color:#fda4af !important; font-weight:600 }
 
+/* ---------- Ira v2: Inline Tool Trace, Chief-of-Staff Proactive Feed, Open Loops & Playbooks ---------- */
+.is-trace-bar { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:8px }
+.is-trace-pill { display:inline-flex; align-items:center; gap:4px; padding:3px 8px; border-radius:999px; font-size:11px; font-weight:600; background:rgba(16,185,129,.12); border:1px solid rgba(16,185,129,.3); color:#6ee7b7; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.is-trace-pill small { font-weight:400; opacity:.82 }
+.is-trace-pill.is-wait { background:rgba(245,158,11,.14); border-color:rgba(245,158,11,.42); color:#fcd34d }
+.is-trace-pill.is-bad { background:rgba(244,63,94,.14); border-color:rgba(244,63,94,.4); color:#fda4af }
+.is-trace-pill.is-link { cursor:pointer }
+.is-trace-pill.is-link:hover { filter:brightness(1.16) }
+
+.is-sub-hd { font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.05em; color:var(--ink-2); margin-top:6px }
+.is-chief-list { display:flex; flex-direction:column; gap:8px }
+.is-pro-card { padding:11px 12px; border-radius:11px; border:1px solid var(--line); background:rgba(96,165,250,.06); display:flex; flex-direction:column; gap:6px }
+.is-pro-card.is-hi { border-color:rgba(245,158,11,.48); background:rgba(245,158,11,.08) }
+.is-cm-form { display:flex; flex-direction:column; gap:6px }
+.is-cm-row { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:10px; border:1px solid var(--line); background:rgba(255,255,255,.02) }
+.is-cm-body { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px }
+.is-cm-title { font-size:13px; font-weight:600; color:var(--ink) }
+.is-pb-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(210px,1fr)); gap:8px }
+.is-pb-card { padding:10px 11px; border-radius:11px; border:1px solid var(--line); background:rgba(255,255,255,.025); display:flex; flex-direction:column; gap:6px; justify-content:space-between }
+.is-pb-card strong { font-size:13px; color:var(--ink) }
+
 /* ---------- SOTA Web Scout Workspace (Sidebar + Guide Tour + Prices + See Map) ---------- */
 .ws-shell { position:relative; display:grid; grid-template-columns:256px minmax(0,1fr); height:100%; min-height:0; overflow:hidden }
 .ws-shell.ws-rail-closed { grid-template-columns:0 minmax(0,1fr) }
