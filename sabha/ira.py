@@ -166,7 +166,7 @@ ACKS = {
     "diya": ("Haan, one sec.", "Okay, checking.", "Got it, looking now."),
     "chloe": ("Right, one moment.", "Let me look.", "On it."),
     "sora": ("On it!", "Checking now.", "Okay, one sec."),
-    "meera": ("Understood. Checking.", "One moment.", "On it."),
+    "meera": ("Understood, checking.", "One moment.", "On it."),  # one sentence each: the cache key is the clause
     "tara": ("On it.", "Give me a sec.", "Let me pull that up."),
 }
 
@@ -1000,7 +1000,8 @@ class IraManager:
             self._sched_task = asyncio.create_task(self._scheduler_loop())
         if not self.hub.cfg.demo:
             self.polls.start()
-            self._warm_task = asyncio.create_task(self._warm_acks())
+            if getattr(self, "_warm_task", None) is None or self._warm_task.done():
+                self._warm_task = asyncio.create_task(self._warm_acks())
             self._restore_colab_vault()
             asyncio.create_task(asyncio.to_thread(self.restore_from_cloud))
 
@@ -1016,8 +1017,13 @@ class IraManager:
                 pass
         await self.turns.close()
         await self.polls.close()
-        if getattr(self, "_warm_task", None):
-            self._warm_task.cancel()
+        warm = getattr(self, "_warm_task", None)
+        if warm is not None and not warm.done():
+            warm.cancel()
+            try:
+                await warm
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._tts_http is not None:
             await self._tts_http.close()
             self._tts_http = None
@@ -1616,13 +1622,15 @@ class IraManager:
         reply, tool_trace = await run_ira_agent_loop(
             self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4, turn=turn,
         )
-        if turn is not None and turn.answer_text():
-            # What the owner saw and heard is the reply (lead-ins before tools included).
+        if turn is not None and turn.model_text():
+            # What the owner saw and heard is the reply (acknowledgement and lead-ins before tools included).
             reply = turn.answer_text()
         if not reply and not tool_trace:
             reply = await self._llm(sys_p, prompt, max_tokens=900, temperature=0.3 if asks_cal else 0.45)
             if turn is not None and reply:
                 turn.publish(reply)
+                turn.end_hop()
+                reply = turn.answer_text() or reply
         if not reply:
             if tool_trace:
                 reply = "Done — here is what I executed:\n" + "\n".join(
@@ -1639,8 +1647,12 @@ class IraManager:
                 )
         elif mem_note and "memory" not in reply.lower():
             reply += mem_note
-        if turn is not None and not turn.answer_text():
+        if turn is not None and not turn.model_text():
             turn.publish(reply.replace(mem_note, "") if mem_note else reply)
+            turn.end_hop()
+            said = turn.answer_text()  # what she actually said: the acknowledgement, then this
+            if said:
+                reply = said + (mem_note if mem_note and mem_note not in said else "")
 
         self.memory.record_episode("ira_reply", short(reply, 400))
         msg = {
@@ -1674,15 +1686,32 @@ class IraManager:
         r = self.cfg.get("speech_rate") or "+2%"
         return "+0%" if r == "+2%" else r  # what the page sends (web/js/ira.js maps +2% to +0%)
 
-    async def _warm_acks(self, delay: float = 25.0) -> None:
-        """Put the acknowledgements in the speech cache, so the first thing she says costs no synthesis."""
-        await asyncio.sleep(delay)  # let the GPU voice come up first
-        if not os.environ.get("SABHA_TTS_URL"):
+    async def _warm_acks(self, delay: float = 5.0, every: float = 15.0, tries: int = 80) -> None:
+        """Put the acknowledgements in the speech cache through the GPU voice, so the first thing she says costs
+        no synthesis. The GPU voice starts only after the model is up (box.py), so wait for it to answer its
+        health check (up to ~20 min) and never warm through the cloud voice: a cloud clip cached now would be
+        what she says all session, in a different voice from the rest of the answer."""
+        url = (os.environ.get("SABHA_TTS_URL") or "").strip().rstrip("/")
+        if not url:
             return  # the cloud voice is too slow to spend on warming; it fills on first use instead
+        import aiohttp
+
+        await asyncio.sleep(delay)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as http:
+            for _ in range(tries):
+                try:
+                    async with http.get(url + "/health") as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(every)
+            else:
+                return
         voice = self.cfg.get("voice") or ""
         for ack in ACKS.get(self.cfg.get("avatar") or "", ACKS["default"]):
             try:
-                await self.synthesize_speech_sync(ack, voice, self._speech_rate_key(), priority=3)
+                await self.synthesize_speech_sync(ack, voice, self._speech_rate_key(), priority=3, local_only=True)
             except Exception:
                 return
 
@@ -3098,8 +3127,13 @@ class IraManager:
         self.backup_soon(3.0)
         return self.snapshot()
 
-    async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%", *, priority: int = 1) -> dict:
-        """Synthesize free neural TTS (edge-tts) WITH exact millisecond WordBoundary visemes & emotions."""
+    def _local_voice_ready(self) -> bool:
+        return bool((os.environ.get("SABHA_TTS_URL") or "").strip()) and time.monotonic() >= self._tts_local_down_until
+
+    async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%", *, priority: int = 1,
+                                     local_only: bool = False) -> dict:
+        """Synthesize free neural TTS (edge-tts) WITH exact millisecond WordBoundary visemes & emotions.
+        The GPU voice (SABHA_TTS_URL) is used first when it answers; `local_only` never falls back to edge-tts."""
         clean, cues = parse_acted_text(text)
         if not clean:
             raise ApiError(400, "nothing to speak")
@@ -3107,17 +3141,27 @@ class IraManager:
         if not re.fullmatch(r"[+-]\d{1,2}%", rate):
             raise ApiError(400, "Invalid speech rate")
         key = (v, rate, clean)
-        if key in self._speech_cache:
+        cached = self._speech_cache.get(key)
+        # A cloud clip cached while the GPU voice was down gives way once it is back, so one answer never mixes
+        # two voices; a GPU clip is always reused.
+        if cached is not None and (cached[0].get("engine") == "kokoro" or not self._local_voice_ready()):
             self._speech_cache.move_to_end(key)
-            audio, words, sentences = self._speech_cache[key]
+            audio, words, sentences = cached
             return {**audio, **build_timeline(clean, cues, words, sentences)}
         local = await self._local_speech(clean, v, rate, priority)
         if local is not None:
             audio, word_bounds = local
             self._speech_cache[key] = (audio, word_bounds, [])
+            self._speech_cache.move_to_end(key)
             if len(self._speech_cache) > 64:
                 self._speech_cache.popitem(last=False)
             return {**audio, **build_timeline(clean, cues, word_bounds, [])}
+        if local_only:
+            raise ApiError(503, "the GPU voice did not answer")
+        if cached is not None:
+            self._speech_cache.move_to_end(key)
+            audio, words, sentences = cached
+            return {**audio, **build_timeline(clean, cues, words, sentences)}
         try:
             import edge_tts  # type: ignore
         except ImportError:
@@ -3160,7 +3204,7 @@ class IraManager:
             log.warning("ira voice %s failed after 3 tries: %s", v, failure)
             raise ApiError(503, "The neural voice did not answer. Try again in a moment.")
         audio = {"ok": True, "voice": v, "mime": "audio/mpeg", "rate": rate, "text": clean,
-                 "audio_b64": base64.b64encode(buf).decode("ascii")}
+                 "audio_b64": base64.b64encode(buf).decode("ascii"), "engine": "edge"}
         self._speech_cache[key] = (audio, word_bounds, sent_bounds)
         if len(self._speech_cache) > 64:
             self._speech_cache.popitem(last=False)

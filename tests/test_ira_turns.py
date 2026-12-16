@@ -280,6 +280,10 @@ def test_ack_echo_guard() -> None:
         ("Let me tell you a story about a fox who could not sleep.", "Let me tell you a story about a fox who could not sleep."),
         ("word0 word1 word2", "word0 word1 word2"),
         ("Checking.", ""),
+        ("Sure, your flight is at 6.", "Sure, your flight is at 6."),   # a fact after the lead-in is kept
+        ("Okay, I cannot access Gmail.", "Okay, I cannot access Gmail."),
+        ("Checking account: $40.", "Checking account: $40."),
+        ("[focused] Let me check. You prefer INR.", "[focused] You prefer INR."),  # the acting tag stays
     ]
 
     async def run() -> None:
@@ -293,6 +297,23 @@ def test_ack_echo_guard() -> None:
                 t.end_hop()
                 got = t.answer_text()
                 assert got == ("On it. " + want).strip(), (raw, cuts, got)
+        # an empty first hop (straight to a tool) keeps the guard for the next one
+        t = Turn("t", text="x", source="text")
+        t.acknowledge("On it.")
+        t.end_hop()
+        t.step("web_search", "searching")
+        t.publish("Let me check. Found it.")
+        t.end_hop()
+        assert t.answer_text() == "On it. Found it.", t.answer_text()
+        # an unpunctuated lead-in right before a tool call is still recognised
+        t = Turn("t", text="x", source="text")
+        t.acknowledge("On it.")
+        t.publish("Let me check")
+        t.step("web_search", "searching")
+        t.publish("Found it.")
+        t.end_hop()
+        assert t.answer_text() == "On it. Found it.", t.answer_text()
+        assert t.model_text() == "Found it.", t.model_text()
     asyncio.run(run())
 
 

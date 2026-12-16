@@ -139,12 +139,21 @@ _FAST_OK = re.compile(
 
 # After an instant acknowledgement ("On it."), a model lead-in that only acknowledges again is dropped,
 # so she never says "Okay, let me check. Let me check."
+# Only whole sentences made of acknowledgement phrases count: "Sure, your flight is at 6." or "Checking
+# account: $40." are answers and are kept. Bare "Yes." / "Right." are answers too, so they are not listed.
+_ACK_LEAD = r"(?:okay|ok|sure|alright|all right|got it|on it|haan|understood|hmm)"
+_ACK_DO = (r"(?:let me (?:check|look|see|search|dig in|find out|take a look|look into (?:it|that|this)|look (?:that|it) up|"
+           r"pull (?:that|it) up|check (?:that|this|on (?:that|it)))|one (?:sec|second|moment)|just a (?:sec|second|moment)|"
+           r"give me a (?:sec|second|moment)|checking(?: (?:now|that|on (?:that|it)))?|looking(?: (?:now|into it|it up))?|on it)")
 ACK_ECHO = re.compile(
-    r"^\s*(?:(?:okay|ok|sure|alright|right|got it|on it|haan|understood|hmm)[\s,!.]*)*"
-    r"(?:let me (?:check|look|see|pull|find|search|take a look)|one (?:sec|second|moment)|checking|looking|"
-    r"give me a (?:sec|second|moment)|on it|sure|okay|ok|got it)\b[^.!?\n]{0,28}[.!?\u2026]+\s*$",
-    re.I,
-)
+    rf"^\s*(?:{_ACK_LEAD}[\s,!.\u2026-]*)*(?:{_ACK_DO}(?: (?:for you|now|right now|real quick))?)?[\s.!?\u2026]*$", re.I)
+_TAGS = re.compile(r"^\s*((?:\[[a-z_-]+\]\s*)+)", re.I)
+
+
+def is_ack_echo(sentence: str) -> bool:
+    """True if a sentence (acting tags aside) only acknowledges: "Okay, let me check." / "[focused] One sec"."""
+    body = _TAGS.sub("", sentence)
+    return bool(body.strip(" \t\n.!?,\u2026-")) and bool(ACK_ECHO.match(body))
 
 
 def choose_lane(text: str) -> str:
@@ -189,6 +198,7 @@ class Turn:
         self._delta_index = 0
         self._hop_has_text = False
         self._echo: str | None = None    # held first sentence after an ack, while it may be an echo
+        self.ack = ""                     # the instant acknowledgement said for this turn, if any
 
     # ---- timing
     def ms(self) -> int:
@@ -224,6 +234,8 @@ class Turn:
 
     def step(self, step_id: str, label: str, state: str = "running", *, kind: str = "step", **extra) -> None:
         """Upsert one visible step. States: queued running waiting succeeded partial failed cancelled."""
+        if self._echo:
+            self._release("", final=True)  # words held by the echo guard go out before the step
         cur = self.steps.get(step_id)
         if cur is None:
             cur = {"step_id": step_id, "kind": kind, "label": short(label, 120), "state": state, "started_ms": self.ms()}
@@ -242,9 +254,18 @@ class Turn:
     # ---- answer text
     def acknowledge(self, text: str) -> None:
         """Say a short acknowledgement now, and drop the model's own lead-in if it only repeats one."""
-        self._queue(text.strip() + " ")
+        self.ack = text.strip()
+        self._queue(self.ack + " ")
         self._flush_now()
         self._echo = ""
+
+    def model_text(self) -> str:
+        """What the model itself has said so far: the published answer without the acknowledgement. Retry and
+        fallback decisions use this; a turn that only said "On it." has not answered yet."""
+        t = self.answer_text()
+        if self.ack and t.startswith(self.ack):
+            t = t[len(self.ack):]
+        return t.strip()
 
     def publish(self, piece: str) -> None:
         """Feed raw model text; publishes only safe text, coalesced into ~30 ms batches."""
@@ -260,12 +281,16 @@ class Turn:
         m = re.search(r"[.!?\u2026]+\s", self._echo)
         if not m and len(self._echo) < 90 and not final:
             return  # first sentence still open
+        if final and not self._echo.strip():
+            self._echo = ""  # a hop with no words (a tool call): keep guarding the next hop's first sentence
+            return
         held, self._echo = self._echo, None
         cut = m.end() if m else len(held)
         first, rest = held[:cut], held[cut:]
-        if ACK_ECHO.match(first):
-            first, rest = "", rest.lstrip()
-        if first or rest:
+        if is_ack_echo(first):
+            tags = _TAGS.match(first)
+            first, rest = (tags.group(1) if tags else ""), rest.lstrip()  # keep the acting cue, drop the words
+        if first.strip() or rest:
             self._queue(first + rest)
 
     def end_hop(self) -> None:

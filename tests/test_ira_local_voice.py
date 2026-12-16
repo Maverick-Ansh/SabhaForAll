@@ -172,8 +172,80 @@ def box_wiring() -> None:
     print("PASS  box supervisor starts the GPU voice only when installed, wanted, and not a worker")
 
 
+async def warming() -> None:
+    """Acknowledgements are warmed only through the GPU voice, once it answers its health check; a cloud
+    clip cached during an outage gives way when the GPU voice is back; closing awaits the warming task."""
+    from sabha.ira import ACKS
+    from sabha.util import ApiError
+
+    health = {"left": 2}
+
+    async def fake_health(request):
+        if health["left"] > 0:
+            health["left"] -= 1
+            return web.json_response({"ok": False}, status=503)
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/tts", fake_tts)
+    app.router.add_get("/health", fake_health)
+    with tempfile.TemporaryDirectory(prefix="sabha_warm_", ignore_cleanup_errors=True) as td:
+        hub = Hub(Config(data_dir=Path(td) / "hub", no_auth=True))
+        ira = hub.ira
+        edge = FakeEdge()
+        CALLS.clear()
+        try:
+            with patch("edge_tts.Communicate", edge):
+                # an outage clip, cached while there is no GPU voice
+                os.environ.pop("SABHA_TTS_URL", None)
+                out = await ira.synthesize_speech_sync("Spoken during the outage")
+                assert out["engine"] == "edge" and edge.calls == 1
+                async with TestServer(app) as ts:
+                    os.environ["SABHA_TTS_URL"] = str(ts.make_url("")).rstrip("/")
+                    await ira._warm_acks(delay=0, every=0.01, tries=20)
+                    acks = ACKS.get(ira.cfg.get("avatar") or "", ACKS["default"])
+                    assert health["left"] == 0, "waited for the GPU voice to come up"
+                    assert edge.calls == 1 and len(CALLS) == len(acks), (edge.calls, CALLS)
+                    assert all(c["priority"] == 3 for c in CALLS)
+                    warm = [v for k, v in ira._speech_cache.items() if k[2] in acks]
+                    assert len(warm) == len(acks) and all(v[0]["engine"] == "kokoro" for v in warm)
+                    # the outage clip gives way now that the GPU voice answers, then the GPU clip is reused
+                    out = await ira.synthesize_speech_sync("Spoken during the outage")
+                    assert out["engine"] == "kokoro" and len(CALLS) == len(acks) + 1 and edge.calls == 1
+                    await ira.synthesize_speech_sync("Spoken during the outage")
+                    assert len(CALLS) == len(acks) + 1, "cached GPU clip"
+                    # while the GPU voice is parked a cached cloud clip is still fine to reuse
+                    ira._speech_cache.clear()
+                    ira._tts_local_down_until = time.monotonic() + 30
+                    await ira.synthesize_speech_sync("Parked clip")
+                    assert edge.calls == 2
+                    await ira.synthesize_speech_sync("Parked clip")
+                    assert edge.calls == 2, "parked: the cloud clip is reused, nothing waits"
+                    ira._tts_local_down_until = 0.0
+                # the GPU voice is gone: local_only never falls back to the cloud voice
+                try:
+                    await ira.synthesize_speech_sync("Only the GPU voice", local_only=True)
+                    raise AssertionError("local_only fell back")
+                except ApiError:
+                    pass
+                assert edge.calls == 2
+                # it never came up: warming gives up after its tries without speaking
+                n = len(CALLS)
+                await ira._warm_acks(delay=0, every=0.01, tries=3)
+                assert len(CALLS) == n and edge.calls == 2
+            print("PASS  warming waits for the GPU voice, never caches cloud clips, outage clips give way")
+            ira._warm_task = asyncio.create_task(ira._warm_acks(delay=60))
+            await asyncio.sleep(0)
+        finally:
+            os.environ.pop("SABHA_TTS_URL", None)
+            await hub.close()
+        assert ira._warm_task.done(), "close awaits the warming task"
+        print("PASS  closing the hub cancels and awaits warming")
+
+
 def test_local_voice() -> None:
     asyncio.run(scenario())
+    asyncio.run(warming())
     asyncio.run(gate_order())
     box_wiring()
 

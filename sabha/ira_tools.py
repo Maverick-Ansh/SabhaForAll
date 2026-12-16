@@ -704,7 +704,7 @@ async def run_ira_agent_loop(
             )
         except ChatError as e:
             # Some local servers reject `tools` if tool-call parser isn't enabled; retry cleanly once without tools
-            published = turn is not None and turn.answer_text()
+            published = turn is not None and turn.model_text()  # the acknowledgement alone is not an answer
             if hop == 0 and not published and ("tool" in str(e).lower() or "400" in str(e)):
                 log.info("ira tool loop falling back to plain completion: %s", e)
                 try:
