@@ -234,6 +234,9 @@ def unit_tests() -> None:
         ("inv ($\\Delta \\mathbf{A}$)$^{-}$1 done", "$(\\Delta \\mathbf{A})^{-1}$"),
         ("root $√¯\\alpha_{t}$ and $√1 - ¯\\alpha_{t}$", "\\sqrt{\\bar{\\alpha}_{t}}"),
         ("braces $\\{x_{1}, x_{2}$ and $W_{i}}$", r"\}"),
+        ("negated $\\tilde{a}_{t}\u0338 = a_{t}$ check", r"\neq"),
+        ("cot \\[ L = \\sum_{k=1}^n \\sqrt{a_k} + \\ lambda \\] end", r"\[L = \sum_{k=1}^n \sqrt{a_k} + \lambda\]"),
+        ("outer paren $(\\bar{\\theta} \\leftarrow \\theta$, as in I-JEPA)", "($\\bar{\\theta} \\leftarrow \\theta$, as in I-JEPA)"),
     ]
     for raw_s, expected_sub in san_cases:
         got_s = study_docs._sanitize_para_math(raw_s)

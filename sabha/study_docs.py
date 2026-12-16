@@ -50,17 +50,17 @@ _CMR_FONT_RE = re.compile(r"(?:^|\+)CMR\d", re.I)
 _LIGATURE_TRANS = str.maketrans({
     "\x1b": "ff", "\x1c": "fi", "\x1d": "fl", "\x1e": "ffi", "\x1f": "ffl",
     "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
-    "\r": "", "\xa0": " ", "\u200b": "",
+    "\r": "", "\xa0": " ", "\u200b": "", "\ufe00": "", "\ufe01": "",
 })
 
 _UNICODE_TO_TEX = {
     "α": r"\alpha ", "β": r"\beta ", "γ": r"\gamma ", "δ": r"\delta ", "ε": r"\epsilon ",
     "ϵ": r"\varepsilon ", "ζ": r"\zeta ", "η": r"\eta ", "θ": r"\theta ", "ϑ": r"\vartheta ",
-    "ι": r"\iota ", "κ": r"\kappa ", "λ": r"\lambda ", "μ": r"\mu ", "ν": r"\nu ",
+    "ι": r"\iota ", "κ": r"\kappa ", "λ": r"\lambda ", "μ": r"\mu ", "µ": r"\mu ", "ν": r"\nu ",
     "ξ": r"\xi ", "π": r"\pi ", "ρ": r"\rho ", "σ": r"\sigma ", "τ": r"\tau ",
     "υ": r"\upsilon ", "φ": r"\varphi ", "ϕ": r"\phi ", "χ": r"\chi ", "ψ": r"\psi ", "ω": r"\omega ",
-    "Γ": r"\Gamma ", "Δ": r"\Delta ", "Θ": r"\Theta ", "Λ": r"\Lambda ", "Ξ": r"\Xi ",
-    "Π": r"\Pi ", "Σ": r"\Sigma ", "Φ": r"\Phi ", "Ψ": r"\Psi ", "Ω": r"\Omega ",
+    "Γ": r"\Gamma ", "Δ": r"\Delta ", "∆": r"\Delta ", "Θ": r"\Theta ", "Λ": r"\Lambda ", "Ξ": r"\Xi ",
+    "Π": r"\Pi ", "Σ": r"\Sigma ", "Φ": r"\Phi ", "Ψ": r"\Psi ", "Ω": r"\Omega ", "Ω": r"\Omega ",
     "ℝ": r"\mathbb{R}", "𝔼": r"\mathbb{E}", "ℤ": r"\mathbb{Z}", "ℕ": r"\mathbb{N}",
     "ℂ": r"\mathbb{C}", "ℚ": r"\mathbb{Q}", "ℙ": r"\mathbb{P}",
     "≤": r"\le ", "≥": r"\ge ", "≠": r"\neq ", "≈": r"\approx ", "≡": r"\equiv ",
@@ -71,14 +71,14 @@ _UNICODE_TO_TEX = {
     "⇒": r"\Rightarrow ", "⇐": r"\Leftarrow ", "⇔": r"\Leftrightarrow ", "↦": r"\mapsto ",
     "∞": r"\infty ", "∇": r"\nabla ", "∂": r"\partial ", "∀": r"\forall ", "∃": r"\exists ",
     "∑": r"\sum ", "∏": r"\prod ", "∫": r"\int ", "∥": r"\| ", "⊥": r"\perp ", "⊤": r"\top ",
-    "∼": r"\sim ", "∝": r"\propto ", "∘": r"\circ ", "⊗": r"\otimes ", "⊕": r"\oplus ",
+    "∼": r"\sim ", "∝": r"\propto ", "∘": r"\circ ", "◦": r"\circ ", "⊗": r"\otimes ", "⊕": r"\oplus ",
     "⊙": r"\odot ", "−": "-", "∗": "*", "′": "'", "″": "''",
     "¬": r"\neg ", "∧": r"\wedge ", "∨": r"\vee ", "⋯": r"\cdots ",
     "⟨": r"\langle ", "⟩": r"\rangle ", "⌊": r"\lfloor ", "⌋": r"\rfloor ",
     "⌈": r"\lceil ", "⌉": r"\rceil ", "ℓ": r"\ell ", "∅": r"\emptyset ", "△": r"\triangle ",
 }
 _MATH_SYM_SET = frozenset(_UNICODE_TO_TEX.keys()) | frozenset("=<>|√")
-_ACCENT_PREFIX = {"¯": "bar", "ˆ": "hat", "˜": "tilde", "˙": "dot", "¨": "ddot", "ˇ": "check"}
+_ACCENT_PREFIX = {"¯": "bar", "ˆ": "hat", "˜": "tilde", "˙": "dot", "¨": "ddot", "ˇ": "check", "´": "acute"}
 _ACCENT_COMB = {
     "\u0304": "bar", "\u0302": "hat", "\u0303": "tilde",
     "\u0307": "dot", "\u0308": "ddot", "\u030c": "check", "\u20d7": "vec",
@@ -89,9 +89,10 @@ _MATH_OP_WORDS = frozenset((
     "lim", "inf", "sup", "Pr", "gcd", "ker", "deg", "hom", "ln",
 ))
 _NAKED_TEX_RE = re.compile(
+    r"\\frac\{[^{}]*\}\{[^{}]*\}|"
     r"\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|"
     r"sigma|tau|upsilon|varphi|phi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Phi|Psi|Omega|"
-    r"mathcal|mathbb|mathrm|mathbf|boldsymbol|mathfrak|bar|hat|tilde|dot|ddot|check|vec|sqrt|frac|"
+    r"mathcal|mathbb|mathrm|mathbf|boldsymbol|mathfrak|bar|hat|tilde|dot|ddot|check|vec|acute|sqrt|"
     r"times|cdot|approx|equiv|simeq|cong|le|ge|neq|ll|gg|sim|in|notin|to|leftarrow|leftrightarrow|"
     r"Rightarrow|Leftarrow|Leftrightarrow|mapsto|sum|prod|int|nabla|partial|infty|forall|exists|ell|"
     r"top|perp|otimes|oplus|odot|circ|propto|langle|rangle|lfloor|rfloor|lceil|rceil|subset|subseteq|"
@@ -214,6 +215,8 @@ def _tex_escape_math(text: str, font: str) -> str:
             out.append(r"\backslash ")
         elif ch == "…":
             out.append(r"\ldots ")
+        elif ch == "•":
+            out.append(r"\bullet ")
         else:
             out.append(ch)
     return "".join(out)
@@ -252,9 +255,15 @@ def _balance_tex_braces(tex: str) -> str:
 
 
 def _fold_math_tex(tex: str) -> str:
-    """Fold PDF spacing/combining accents, square roots, and brace imbalances inside a math run."""
+    """Fold PDF spacing/combining accents, negated relations, square roots, and brace imbalances."""
     if not tex:
         return ""
+    # 0. Combining long solidus overlay `\u0338` (e.g. `̸ =` -> `\neq`, `̸ \in` -> `\notin`)
+    if "\u0338" in tex:
+        tex = re.sub(r"\u0338\s*=|=\s*\u0338", r" \\neq ", tex)
+        tex = re.sub(r"\u0338\s*\\in\b|\\in\s*\u0338", r" \\notin ", tex)
+        tex = re.sub(r"\u0338\s*\\(equiv|subset|subseteq|sim|approx)\b", r" \\not\\\1 ", tex)
+        tex = tex.replace("\u0338", "")
     # 1. Combining accent marks after a token (e.g. \theta\u0304 -> \bar{\theta})
     for mark, cmd in _ACCENT_COMB.items():
         if mark in tex:
@@ -343,22 +352,31 @@ def _sanitize_para_math(text: str) -> str:
             t,
         )
 
-    # 4. Walk inline `$...$` spans vs prose chunks: sanitize inside math, catch leaked accents/TeX outside
-    # Tokenize only unescaped `$` that delimit valid non-prose inline math (skipping currency like $2 per hour)
-    pieces: list[tuple[bool, str]] = []
+    # 4. Walk math spans (`$$...$$`, `\[...\]`, `\(...\)`, `$...$`) vs prose chunks:
+    #    sanitize inside math, catch leaked accents/TeX outside (never inject `$` inside `\[...\]`/`\(...\)`!)
+    pieces: list[tuple[str, str]] = []  # (kind: 'prose'|'inline'|'display'|'bracket'|'paren', body)
     i = 0
     n = len(t)
     buf: list[str] = []
     while i < n:
+        if t[i] == "\\" and i + 1 < n and t[i + 1] in ("[", "("):
+            close = "\\]" if t[i + 1] == "[" else "\\)"
+            j = t.find(close, i + 2)
+            if j != -1:
+                if buf:
+                    pieces.append(("prose", "".join(buf)))
+                    buf = []
+                pieces.append(("bracket" if close == "\\]" else "paren", t[i + 2:j]))
+                i = j + 2
+                continue
         if t[i] == "$" and (i == 0 or t[i - 1] != "\\"):
-            # Skip display $$...$$ as-is
             if i + 1 < n and t[i + 1] == "$":
                 j = t.find("$$", i + 2)
                 if j != -1:
                     if buf:
-                        pieces.append((False, "".join(buf)))
+                        pieces.append(("prose", "".join(buf)))
                         buf = []
-                    pieces.append((True, "$" + t[i + 2:j] + "$"))
+                    pieces.append(("display", t[i + 2:j]))
                     i = j + 2
                     continue
             j = i + 1
@@ -371,41 +389,54 @@ def _sanitize_para_math(text: str) -> str:
                 j += 1
             if j < n and t[j] == "$":
                 inner = t[i + 1:j]
-                # Reject currency spans or multi-word prose accidentally spanned by a lone currency `$`
                 plain_inner = re.sub(r"\\(?:text|mathrm|mathbf|mathcal|mathbb|operatorname)\{[^{}]*\}", " ", inner)
                 plain_inner = re.sub(r"\\[A-Za-z]+", " ", plain_inner)
                 looks_prose = bool(re.search(r"(?:^|[\s,;:(])[A-Za-z]{3,}(?:[\s,;:-]+[A-Za-z]{3,}){3,}", plain_inner))
                 looks_currency = bool(re.match(r"^\d[\d,.]*[KMBkmb]?\s+[A-Za-z]{2,}", inner) and not re.search(r"[\\_^=<>+\-*/|{}]", inner))
                 if inner.strip() and not looks_prose and not looks_currency:
                     if buf:
-                        pieces.append((False, "".join(buf)))
+                        pieces.append(("prose", "".join(buf)))
                         buf = []
-                    pieces.append((True, inner))
+                    pieces.append(("inline", inner))
                     i = j + 1
                     continue
         buf.append(t[i])
         i += 1
     if buf:
-        pieces.append((False, "".join(buf)))
+        pieces.append(("prose", "".join(buf)))
 
     out_parts: list[str] = []
-    for is_math, chunk in pieces:
-        if is_math:
-            if chunk.startswith("$") and chunk.endswith("$") and len(chunk) >= 2:
-                body = _fold_math_tex(chunk[1:-1])
-                if body:
-                    out_parts.append(f"$${body}$$")
+    for kind, chunk in pieces:
+        if kind in ("display", "bracket", "paren"):
+            # Strip any accidental nested unescaped `$` inside literal printed LaTeX (e.g. CoT transcripts)
+            cleaned_c = re.sub(r"(?<!\\)\$", "", chunk)
+            cleaned_c = re.sub(r"\\\s+(frac|sqrt|left|right|lambda|sum|prod|int|partial|cdot|times|neq|le|ge|approx|ldots|cdots)\b", r"\\\1", cleaned_c)
+            body = _fold_math_tex(cleaned_c)
+            if not body:
                 continue
+            if kind == "display":
+                out_parts.append(f"$${body}$$")
+            elif kind == "bracket":
+                out_parts.append(f"\\[{body}\\]")
+            else:
+                out_parts.append(f"\\({body}\\)")
+        elif kind == "inline":
             body = _fold_math_tex(chunk)
             if not body:
                 continue
-            # Trim unmatched leading `)` or trailing `(` outside the `$...$` delimiters
+            # Trim unmatched outer parens outside `$...$` delimiters
             lead_out, trail_out = "", ""
             while body.startswith(")") and body.count(")") > body.count("("):
                 lead_out += ")"
                 body = body[1:].lstrip()
+            while body.startswith("(") and body.count("(") > body.count(")"):
+                lead_out += "("
+                body = body[1:].lstrip()
             while body.endswith("(") and body.count("(") > body.count(")"):
                 trail_out = "(" + trail_out
+                body = body[:-1].rstrip()
+            while body.endswith(")") and body.count(")") > body.count("("):
+                trail_out = ")" + trail_out
                 body = body[:-1].rstrip()
             if body:
                 out_parts.append(f"{lead_out}${body}${trail_out}")
@@ -413,6 +444,9 @@ def _sanitize_para_math(text: str) -> str:
                 out_parts.append(lead_out + trail_out)
         else:
             p = chunk
+            if "\u0338" in p:
+                p = re.sub(r"\u0338\s*=|=\s*\u0338", r" $\\neq$ ", p)
+                p = p.replace("\u0338", "")
             # Fold any leaked accent + letter/macro outside math into crisp inline KaTeX
             for glyph, cmd in _ACCENT_PREFIX.items():
                 if glyph in p:
