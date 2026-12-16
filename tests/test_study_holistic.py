@@ -184,6 +184,26 @@ def unit_tests() -> None:
           "FlashKV" in lres["title"] and "compress KV" in lres["abstract"] and len(lres["sections"]) >= 2,
           str(lres.get("title")))
 
+    # 4) OT1 PDF ligatures + inline math span reconstruction
+    cleaned = study_docs._clean_text("zero quantization \x1door and video di\x1busion with di\x1berential e\x1ecient")
+    check("ot1 ligatures: restores floor, diffusion, differential, efficient",
+          cleaned == "zero quantization floor and video diffusion with differential efficient", repr(cleaned))
+    sample_line = {
+        "spans": [
+            {"font": "F42", "size": 10.9, "origin": (68.0, 676.3), "text": "Suppose observation "},
+            {"font": "CMMI10", "size": 10.9, "origin": (180.0, 676.3), "text": "o"},
+            {"font": "CMMI8", "size": 8.0, "origin": (186.0, 677.9), "text": "t"},
+            {"font": "CMR8", "size": 8.0, "origin": (190.0, 677.9), "text": "+1"},
+            {"font": "F42", "size": 10.9, "origin": (205.0, 676.3), "text": " in "},
+            {"font": "MSBM10", "size": 10.9, "origin": (220.0, 676.3), "text": "R"},
+            {"font": "CMMI8", "size": 8.0, "origin": (228.0, 672.3), "text": "d"},
+            {"font": "CMR6", "size": 6.0, "origin": (232.0, 673.7), "text": "LLM"},
+        ]
+    }
+    ltxt, mc, tc, _ = study_docs._reconstruct_line_math(sample_line)
+    check("pdf math spans: reconstructs o_{t+1} and \\mathbb{R}^{d_{\\mathrm{LLM}}}",
+          "$o_{t+1}$" in ltxt and "\\mathbb{R}^{d_{\\mathrm{LLM}}}" in ltxt, repr(ltxt))
+
 
 def live_auth_hub_e2e() -> None:
     token = "tok_test_holistic_9911"

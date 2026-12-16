@@ -43,7 +43,7 @@ function paintPara(el, text, s = null, e = null) {
   const nodes = [];
   const on = (a, b) => s != null && a < e && b > s;
   for (const pc of mathPieces(text || '')) {
-    if (pc.tex != null) { const m = texNode(pc.tex); nodes.push(on(pc.s, pc.e) ? h('mark.st-hl', null, m) : m); continue; }
+    if (pc.tex != null) { const m = texNode(pc.tex, pc.display); nodes.push(on(pc.s, pc.e) ? h('mark.st-hl', null, m) : m); continue; }
     if (!on(pc.s, pc.e)) { nodes.push(document.createTextNode(text.slice(pc.s, pc.e))); continue; }
     const a = Math.max(s, pc.s), b = Math.min(e, pc.e);
     if (a > pc.s) nodes.push(document.createTextNode(text.slice(pc.s, a)));
@@ -52,6 +52,14 @@ function paintPara(el, text, s = null, e = null) {
   }
   el.replaceChildren(...nodes);
 }
+
+const SURFACES = [
+  { id: 'dark', name: 'Bright Dark', swatch: '#141821', ring: '#edf0f7' },
+  { id: 'sepia', name: 'Sepia', swatch: '#f4ecd8', ring: '#5c4328' },
+  { id: 'paper', name: 'Paper', swatch: '#faf9f5', ring: '#1a1d24' },
+  { id: 'slate', name: 'Night Slate', swatch: '#1c2433', ring: '#e8eef8' },
+  { id: 'forest', name: 'Eye-Care Sage', swatch: '#e8f1eb', ring: '#1d3629' },
+];
 
 export function createStudy() {
   let currentId = null, study = null, paper = null, pollT = 0, active = false, list = [];
@@ -69,8 +77,8 @@ export function createStudy() {
   const picked = new Set(GUIDES.map((g) => g.id));
   let linked = (location.hash.match(/^#\/council\/(st_\w+)/) || [])[1] || null;
 
-  // Reading preferences (persisted)
-  let prefs = { size: 'md', font: 'serif' };
+  // Reading preferences (persisted: surface theme, brightness %, font size, font family, line spacing)
+  let prefs = { size: 'md', font: 'serif', surface: 'dark', bright: 105, leading: 'comfort' };
   try {
     const saved = JSON.parse(localStorage.getItem('sabha.study.prefs') || 'null');
     if (saved && typeof saved === 'object') prefs = { ...prefs, ...saved };
@@ -289,6 +297,10 @@ export function createStudy() {
   function applyPrefs() {
     paperEl.dataset.size = prefs.size;
     paperEl.dataset.font = prefs.font;
+    paperEl.dataset.leading = prefs.leading || 'comfort';
+    session.dataset.surface = prefs.surface || 'dark';
+    const br = Math.max(80, Math.min(125, Number(prefs.bright) || 105));
+    session.style.setProperty('--st-bright', (br / 100).toFixed(2));
   }
   applyPrefs();
 
@@ -491,7 +503,7 @@ export function createStudy() {
 
   paperEl.addEventListener('mouseover', (e) => {
     const p = e.target.closest('.st-p');
-    if (!p || p.dataset.kind !== 'p') return;
+    if (!p || (p.dataset.kind !== 'p' && p.dataset.kind !== 'eq')) return;
     lampBtn.hidden = false; lampBtn.dataset.i = p.dataset.i;
     lampBtn.style.top = `${p.offsetTop + 2}px`;
   });
@@ -589,24 +601,61 @@ export function createStudy() {
     lightbox.hidden = false;
   }
 
-  // ---------- Typography popover ----------
-  function toggleTypo() {
-    if (!typoPop.hidden) { typoPop.hidden = true; return; }
+  // ---------- Eye-Comfort & Typography Studio Popover ----------
+  function renderTypo() {
+    const brVal = Math.max(80, Math.min(125, Number(prefs.bright) || 105));
+    const brLbl = h('span.micro.mono.st-br-val', null, `${brVal}%`);
+    const brSlider = h('input.st-br-range', {
+      type: 'range', min: '80', max: '125', step: '5', value: String(brVal),
+      'aria-label': 'Text brightness',
+      oninput: (e) => {
+        prefs.bright = Number(e.target.value);
+        setText(brLbl, `${prefs.bright}%`);
+        savePrefs();
+        applyPrefs();
+      },
+    });
     typoPop.replaceChildren(
       h('div.st-typo-row', null,
+        h('span.micro.dim', null, 'Theme'),
+        h('div.st-swatches', null, SURFACES.map((sf) => h('button', {
+          type: 'button',
+          class: 'st-swatch' + (prefs.surface === sf.id ? ' on' : ''),
+          title: sf.name,
+          'aria-label': sf.name,
+          'aria-pressed': String(prefs.surface === sf.id),
+          style: { background: sf.swatch, color: sf.ring },
+          onclick: () => { prefs.surface = sf.id; savePrefs(); applyPrefs(); renderTypo(); },
+        }, sf.name.split(' ')[0])))),
+      h('div.st-typo-row', null,
+        h('span.micro.dim', null, 'Brightness'),
+        brSlider, brLbl),
+      h('div.st-typo-row', null,
         h('span.micro.dim', null, 'Size'),
-        ['sm', 'md', 'lg'].map((sz) => h('button', {
+        [['sm', 'A−'], ['md', 'A'], ['lg', 'A+'], ['xl', 'XL']].map(([sz, lbl]) => h('button', {
+          type: 'button',
           class: 'btn ghost sm' + (prefs.size === sz ? ' on' : ''),
-          onclick: () => { prefs.size = sz; savePrefs(); applyPrefs(); toggleTypo(); toggleTypo(); },
-        }, sz === 'sm' ? 'A−' : sz === 'md' ? 'A' : 'A+'))),
+          onclick: () => { prefs.size = sz; savePrefs(); applyPrefs(); renderTypo(); },
+        }, lbl))),
       h('div.st-typo-row', null,
         h('span.micro.dim', null, 'Font'),
-        ['serif', 'sans'].map((ft) => h('button', {
+        [['serif', 'Serif'], ['sans', 'Sans']].map(([ft, lbl]) => h('button', {
+          type: 'button',
           class: 'btn ghost sm' + (prefs.font === ft ? ' on' : ''),
-          onclick: () => { prefs.font = ft; savePrefs(); applyPrefs(); toggleTypo(); toggleTypo(); },
-        }, ft === 'serif' ? 'Serif' : 'Sans'))),
+          onclick: () => { prefs.font = ft; savePrefs(); applyPrefs(); renderTypo(); },
+        }, lbl))),
+      h('div.st-typo-row', null,
+        h('span.micro.dim', null, 'Spacing'),
+        [['compact', 'Compact'], ['comfort', 'Comfort'], ['airy', 'Airy']].map(([ld, lbl]) => h('button', {
+          type: 'button',
+          class: 'btn ghost sm' + ((prefs.leading || 'comfort') === ld ? ' on' : ''),
+          onclick: () => { prefs.leading = ld; savePrefs(); applyPrefs(); renderTypo(); },
+        }, lbl))),
     );
-    typoPop.hidden = false;
+  }
+  function toggleTypo() {
+    typoPop.hidden = !typoPop.hidden;
+    if (!typoPop.hidden) renderTypo();
   }
 
   // ---------- Guide cards & Header ----------
@@ -698,6 +747,7 @@ export function createStudy() {
       if (p.n_words) bits.push(`${fmtNum(p.n_words)} words · ~${Math.max(1, Math.round(p.n_words / 230))} min`);
       if (p.page_count) bits.push(`${p.page_count} pages`);
       if (p.n_figures) bits.push(`${p.n_figures} figures`);
+      if (p.n_equations) bits.push(`${p.n_equations} equations`);
       if (bits.length) metaEl.append(h('span', null, bits.join(' · ')));
     } else if (s.source) metaEl.append(h('span', null, s.source));
     const busy = s.status === 'fetching' || Object.values(s.guides).some((g) => BUSY.includes(g.state));
@@ -726,7 +776,11 @@ export function createStudy() {
           onclick: () => { showOutline = !showOutline; renderOutline(); renderHead(); },
         }, icon('log', 13), 'Outline'));
       }
-      headActs.append(h('button.btn.ghost.sm', { title: 'Reading typography', onclick: toggleTypo }, 'Aa'));
+      headActs.append(h('button', {
+        class: 'btn ghost sm' + (!typoPop.hidden ? ' on' : ''),
+        title: 'Eye comfort: Sepia, Paper, Dark, Brightness & Font',
+        onclick: toggleTypo,
+      }, 'Aa · Comfort'));
       const saveBtn = h('button.btn.ghost.sm', {
         title: 'Save analyzed document to box & cloud archive',
         onclick: async () => {
@@ -770,6 +824,22 @@ export function createStudy() {
             title: `View original page ${p.page}`,
             onclick: () => { origPage = p.page; setViewMode(innerWidth >= 1100 ? 'split' : 'original'); },
           }, icon('book', 11), `Page ${p.page}`)));
+      }
+      if (p.kind === 'eq' && p.img) {
+        const eqUrl = authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(p.img)}`);
+        const eqEl = h('div.st-p.st-eq', { 'data-i': p.i, 'data-kind': 'eq', onclick: () => { setDocked(false); openLantern(p.i); } },
+          h('div.st-eq-body', null,
+            h('img.st-eq-img', { src: eqUrl, alt: p.text || 'Equation', loading: 'lazy' })),
+          h('div.st-eq-bar', null,
+            p.eq_num ? h('span.micro.mono.st-eq-num', null, `Eq ${p.eq_num}`) : h('span.micro.dim', null, 'Equation'),
+            h('span.spacer'),
+            h('button.btn.ghost.sm.st-eq-ask', {
+              type: 'button',
+              title: 'Lantern breaks down this equation symbol by symbol',
+              onclick: (e) => { e.stopPropagation(); setDocked(false); openLantern(p.i); },
+            }, glyph('lantern', 13), 'Explain equation')));
+        paperEl.append(eqEl);
+        continue;
       }
       if (p.kind === 'fig' && p.img) {
         const imgUrl = authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(p.img)}`);
@@ -911,7 +981,7 @@ export function createStudy() {
     if (mark) {
       const p = paraEl(mark.i);
       const item = paper && paper.paras[mark.i];
-      if (p && item && item.kind !== 'fig') paintPara(p, item.text);
+      if (p && item && item.kind !== 'fig' && item.kind !== 'eq') paintPara(p, item.text);
       mark = null;
     }
     for (const f of paperEl.querySelectorAll('.st-focus')) { f.classList.remove('st-focus'); f.removeAttribute('data-hue'); }
@@ -926,7 +996,7 @@ export function createStudy() {
     const p = paraEl(at.i);
     if (!p) return null;
     p.classList.add('st-focus'); p.setAttribute('data-hue', hue);
-    if (item.kind !== 'fig' && at.s != null && at.e > at.s) {
+    if (item.kind !== 'fig' && item.kind !== 'eq' && at.s != null && at.e > at.s) {
       paintPara(p, item.text, at.s, at.e);
       mark = { i: at.i };
     }
@@ -1089,9 +1159,9 @@ export function createStudy() {
     tour.idx = n; showStop();
   }
 
-  // ---------- Lantern (paragraphs & figures) ----------
-  const isReadable = (i) => paper && paper.paras[i] && (paper.paras[i].kind === 'p' || paper.paras[i].kind === 'fig');
-  function firstPara(from) { if (from != null && isReadable(from)) return from; return paper ? (paper.paras.find((p) => p.kind === 'p' || p.kind === 'fig') || {}).i ?? 0 : 0; }
+  // ---------- Lantern (paragraphs, equations & figures) ----------
+  const isReadable = (i) => paper && paper.paras[i] && (paper.paras[i].kind === 'p' || paper.paras[i].kind === 'eq' || paper.paras[i].kind === 'fig');
+  function firstPara(from) { if (from != null && isReadable(from)) return from; return paper ? (paper.paras.find((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig') || {}).i ?? 0 : 0; }
   function nextPara(i) { for (let j = i + 1; paper && j < paper.paras.length; j++) if (isReadable(j)) return j; return null; }
   function prevPara(i) { for (let j = i - 1; j >= 0; j--) if (isReadable(j)) return j; return null; }
 
@@ -1101,8 +1171,8 @@ export function createStudy() {
     const item = paper.paras[i];
     if (!item) return;
     tour = { gid: 'lantern', i };
-    const total = paper.paras.filter((p) => p.kind === 'p' || p.kind === 'fig').length;
-    const k = paper.paras.slice(0, i + 1).filter((p) => p.kind === 'p' || p.kind === 'fig').length;
+    const total = paper.paras.filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig').length;
+    const k = paper.paras.slice(0, i + 1).filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig').length;
     const secTitle = (paper.sections[item.sec] || {}).title || '';
     spot({ i }, 'sun');
     const slot = h('div.st-lantern');
@@ -1120,13 +1190,20 @@ export function createStudy() {
         alt: item.caption || 'Figure',
         onclick: () => openLightbox(item),
       }));
+    } else if (item.kind === 'eq' && item.img) {
+      bodyNodes.push(h('div.st-lantern-eq', null,
+        h('img.st-eq-img', {
+          src: authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(item.img)}`),
+          alt: item.text || 'Equation',
+        })));
     }
     bodyNodes.push(slot);
-    const label = item.kind === 'fig' ? `figure · ${k} of ${total}` : `paragraph ${k} of ${total}`;
+    const label = item.kind === 'fig' ? `figure · ${k} of ${total}` : item.kind === 'eq' ? `equation ${item.eq_num || ''} · ${k} of ${total}`.replace(/\s+/g, ' ') : `paragraph ${k} of ${total}`;
     frame('lantern', `${label}${secTitle ? ' · ' + secTitle : ''}`, bodyNodes, [jump, h('span.spacer'), back, next], () => ({ i }), false, item.page || null);
     const have = explains.get(i);
     if (have) { slot.append(md(have)); return; }
-    slot.append(h('div.st-think.big', null, h('i'), h('i'), h('i')), h('div.micro.dim', null, item.kind === 'fig' ? 'Lantern is studying this figure' : 'Lantern is reading this paragraph'));
+    const waitMsg = item.kind === 'fig' ? 'Lantern is studying this figure' : item.kind === 'eq' ? 'Lantern is breaking down this equation' : 'Lantern is reading this paragraph';
+    slot.append(h('div.st-think.big', null, h('i'), h('i'), h('i')), h('div.micro.dim', null, waitMsg));
     const streamKey = `${currentId}:${i}`;
     const sv = createStreamView();
     lanternStreams.set(streamKey, { slot, sv, started: false });

@@ -38,8 +38,38 @@ log = logging.getLogger("sabha.study_docs")
 SUPPORTED_EXTS = frozenset({".pdf", ".docx", ".pptx", ".md", ".markdown", ".txt", ".html", ".htm", ".tex"})
 MAX_UPLOAD_BYTES = 50 * 2**20   # 50 MB max upload per document
 MAX_FIGURES = 36                # cap extracted figures per document so huge books stay fast
+MAX_EQUATIONS = 48              # cap cropped display equations per PDF
 MAX_PARAS = 460
 ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+
+_EQ_TAG_RE = re.compile(r"^\(\d{1,3}(?:\.\d{1,2})?[a-z]?\)$")
+_MATH_FONT_RE = re.compile(r"(?:CMMI|CMSY|CMEX|MSBM|MSAM|EUFM|EUSM|LMMath|STIX|CambriaMath|Math|Symbol|MTMI|MTSY)", re.I)
+_CMR_FONT_RE = re.compile(r"(?:^|\+)CMR\d", re.I)
+
+_LIGATURE_TRANS = str.maketrans({
+    "\x1b": "ff", "\x1c": "fi", "\x1d": "fl", "\x1e": "ffi", "\x1f": "ffl",
+    "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
+    "\r": "", "\xa0": " ", "\u200b": "",
+})
+
+_UNICODE_TO_TEX = {
+    "α": r"\alpha ", "β": r"\beta ", "γ": r"\gamma ", "δ": r"\delta ", "ε": r"\epsilon ",
+    "ϵ": r"\varepsilon ", "ζ": r"\zeta ", "η": r"\eta ", "θ": r"\theta ", "ϑ": r"\vartheta ",
+    "ι": r"\iota ", "κ": r"\kappa ", "λ": r"\lambda ", "μ": r"\mu ", "ν": r"\nu ",
+    "ξ": r"\xi ", "π": r"\pi ", "ρ": r"\rho ", "σ": r"\sigma ", "τ": r"\tau ",
+    "υ": r"\upsilon ", "φ": r"\varphi ", "ϕ": r"\phi ", "χ": r"\chi ", "ψ": r"\psi ", "ω": r"\omega ",
+    "Γ": r"\Gamma ", "Δ": r"\Delta ", "Θ": r"\Theta ", "Λ": r"\Lambda ", "Ξ": r"\Xi ",
+    "Π": r"\Pi ", "Σ": r"\Sigma ", "Φ": r"\Phi ", "Ψ": r"\Psi ", "Ω": r"\Omega ",
+    "≤": r"\le ", "≥": r"\ge ", "≠": r"\neq ", "≈": r"\approx ", "≡": r"\equiv ",
+    "∈": r"\in ", "∉": r"\notin ", "⊂": r"\subset ", "⊆": r"\subseteq ", "∪": r"\cup ", "∩": r"\cap ",
+    "·": r"\cdot ", "×": r"\times ", "±": r"\pm ", "∓": r"\mp ", "÷": r"\div ",
+    "→": r"\to ", "←": r"\leftarrow ", "⇒": r"\Rightarrow ", "⇔": r"\Leftrightarrow ", "↦": r"\mapsto ",
+    "∞": r"\infty ", "∇": r"\nabla ", "∂": r"\partial ", "∀": r"\forall ", "∃": r"\exists ",
+    "∑": r"\sum ", "∏": r"\prod ", "∫": r"\int ", "∥": r"\| ", "⊥": r"\perp ", "∼": r"\sim ",
+    "∝": r"\propto ", "∘": r"\circ ", "⊗": r"\otimes ", "⊕": r"\oplus ", "−": "-",
+    "⟨": r"\langle ", "⟩": r"\rangle ", "ℓ": r"\ell ", "∅": r"\emptyset ",
+}
+_MATH_SYM_SET = frozenset(_UNICODE_TO_TEX.keys()) | frozenset("=<>|")
 
 _CAPTION_RE = re.compile(
     r"^\s*(?:Fig(?:ure|\.)?|Scheme|Chart|Diagram|Plate|Exhibit)\s*(\d+[A-Za-z]?)\s*(?:[:.\-–—]|\s|$)",
@@ -70,13 +100,199 @@ def mime_for_asset(name: str) -> str:
     return _IMG_EXT_MIME.get(Path(name).suffix.lower(), "application/octet-stream")
 
 
+def _fix_ligatures(t: str) -> str:
+    t = t.translate(_LIGATURE_TRANS)
+    # Strip stray non-printable control chars (except \n, \t) left by legacy Type-1 PDF encodings
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1a\x7f]", "", t)
+
+
 def _clean_text(t: str) -> str:
-    t = t.replace("\r", "").replace("\xa0", " ").replace("\u200b", "")
+    t = _fix_ligatures(t)
     # De-hyphenate soft line breaks common in two-column PDFs (e.g., "trans-\nformer" -> "transformer")
     t = re.sub(r"([A-Za-z]{2,})-\n([a-z]{2,})", r"\1\2", t)
     t = re.sub(r"[ \t\f]+", " ", t)
     t = re.sub(r" ?\n ?", "\n", t)
     return t.strip()
+
+
+def _span_is_math(font: str, text: str) -> bool:
+    if _MATH_FONT_RE.search(font):
+        return True
+    if any(ch in _UNICODE_TO_TEX for ch in text):
+        return True
+    return False
+
+
+def _tex_escape_math(text: str, font: str) -> str:
+    """Translate a single PDF math span into clean KaTeX LaTeX."""
+    s = _fix_ligatures(text)
+    f_up = font.upper()
+    if "MSBM" in f_up:
+        return re.sub(r"[A-Z]", lambda m: f"\\mathbb{{{m.group(0)}}}", s)
+    if "CMSY" in f_up:
+        s = re.sub(r"[A-Z]", lambda m: f"\\mathcal{{{m.group(0)}}}", s)
+    out = []
+    for ch in s:
+        if ch in _UNICODE_TO_TEX:
+            out.append(_UNICODE_TO_TEX[ch])
+        elif ch == "$":
+            out.append(r"\$")
+        else:
+            out.append(ch)
+    res = "".join(out)
+    # Multi-letter upright words in CMR (e.g. "serial", "step", "LLM", "float", "log")
+    if _CMR_FONT_RE.search(font) and re.fullmatch(r"\s*[A-Za-z]{2,12}\s*", res):
+        w = res.strip()
+        if w in ("log", "exp", "sin", "cos", "min", "max", "arg", "det", "dim", "lim", "inf", "sup", "Pr"):
+            res = f"\\{w} "
+        else:
+            res = f"\\mathrm{{{w}}}"
+    return res
+
+
+def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
+    """Reconstruct a PyMuPDF line with inline KaTeX `$...$` from font & baseline-offset spans.
+
+    Returns (line_text, math_chars, total_chars, has_cmex).
+    """
+    spans = [sp for sp in ln.get("spans", []) if sp.get("text")]
+    if not spans:
+        return "", 0, 0, False
+
+    # Dominant baseline & font size for this line (weighted by char length)
+    sizes = [float(sp.get("size") or 10.0) for sp in spans if (sp.get("text") or "").strip()]
+    base_size = max(sizes) if sizes else 10.0
+    base_ys = [float((sp.get("origin") or (0, 0))[1]) for sp in spans
+               if (sp.get("text") or "").strip() and float(sp.get("size") or 0) >= base_size * 0.9]
+    base_y = statistics.median(base_ys) if base_ys else float((spans[0].get("origin") or (0, 0))[1])
+
+    # Classify each span as math or prose (CMR spans next to math spans count as math too)
+    flags = []
+    math_chars = 0
+    total_chars = 0
+    has_cmex = False
+    for sp in spans:
+        font = sp.get("font") or ""
+        txt = _fix_ligatures(sp.get("text") or "")
+        st = txt.strip()
+        if "CMEX" in font.upper():
+            has_cmex = True
+        is_m = _span_is_math(font, txt)
+        is_cmr = bool(_CMR_FONT_RE.search(font))
+        sz = float(sp.get("size") or base_size)
+        oy = float((sp.get("origin") or (0, base_y))[1])
+        is_script = bool(st and sz <= base_size * 0.85 and (oy > base_y + 0.7 or oy < base_y - 1.3))
+        if is_script and (is_m or is_cmr):
+            is_m = True
+        flags.append([txt, font, sz, oy, is_m, is_cmr, is_script])
+        if st:
+            total_chars += len(st)
+            if is_m or is_cmr:
+                math_chars += len(st)
+
+    # Promote CMR punctuation/digits/operators adjacent to math spans into the same math run
+    for idx in range(len(flags)):
+        txt, font, sz, oy, is_m, is_cmr, is_script = flags[idx]
+        if not is_m and is_cmr:
+            prev_m = idx > 0 and flags[idx - 1][4]
+            next_m = idx + 1 < len(flags) and flags[idx + 1][4]
+            if prev_m or next_m:
+                flags[idx][4] = True
+
+    # Emit prose + wrapped `$...$` math runs with subscript/superscript grouping
+    out: list[str] = []
+    i = 0
+    n = len(flags)
+    while i < n:
+        if not flags[i][4]:
+            out.append(flags[i][0])
+            i += 1
+            continue
+        # Gather contiguous math run (allowing single whitespace span between two math spans)
+        run = []
+        while i < n:
+            if flags[i][4]:
+                run.append(flags[i])
+                i += 1
+            elif not flags[i][0].strip() and i + 1 < n and flags[i + 1][4]:
+                run.append(flags[i])
+                i += 1
+            else:
+                break
+        # Trim leading/trailing spaces outside the $...$ delimiters
+        lead_sp = ""
+        trail_sp = ""
+        while run and not run[0][0].strip():
+            lead_sp += run.pop(0)[0]
+        while run and not run[-1][0].strip():
+            trail_sp = run.pop()[0] + trail_sp
+        if not run:
+            out.append(lead_sp + trail_sp)
+            continue
+
+        # Build TeX expression from the run, grouping consecutive sub/super spans
+        tex_parts: list[str] = []
+        has_rich = False
+        r_idx = 0
+        while r_idx < len(run):
+            txt, font, sz, oy, _im, _ic, _is = run[r_idx]
+            if not txt.strip():
+                tex_parts.append(" ")
+                r_idx += 1
+                continue
+            if sz <= base_size * 0.85 and oy > base_y + 0.7:
+                # Subscript group (merge adjacent subscript spans at similar lowered y)
+                sub_parts = [_tex_escape_math(txt.strip(), font)]
+                r_idx += 1
+                while r_idx < len(run) and run[r_idx][0].strip() and run[r_idx][2] <= base_size * 0.85 and run[r_idx][3] > base_y + 0.7:
+                    sub_parts.append(_tex_escape_math(run[r_idx][0].strip(), run[r_idx][1]))
+                    r_idx += 1
+                sub_s = "".join(sub_parts).strip()
+                if sub_s:
+                    tex_parts.append(f"_{{{sub_s}}}")
+                    has_rich = True
+                continue
+            if sz <= base_size * 0.85 and oy < base_y - 1.3:
+                # Superscript group (also supports nested sub-in-super like R^{d_{LLM}})
+                sup_y = oy
+                sup_sz = sz
+                sup_parts = [_tex_escape_math(txt.strip(), font)]
+                r_idx += 1
+                while r_idx < len(run) and run[r_idx][0].strip() and run[r_idx][2] <= base_size * 0.85 and run[r_idx][3] < base_y - 0.5:
+                    t2, f2, sz2, oy2 = run[r_idx][0].strip(), run[r_idx][1], run[r_idx][2], run[r_idx][3]
+                    piece2 = _tex_escape_math(t2, f2)
+                    if sz2 < sup_sz * 0.86 and oy2 > sup_y + 0.6:
+                        sup_parts.append(f"_{{{piece2}}}")
+                    else:
+                        sup_parts.append(piece2)
+                    r_idx += 1
+                sup_s = "".join(sup_parts).strip()
+                if sup_s:
+                    tex_parts.append(f"^{{{sup_s}}}")
+                    has_rich = True
+                continue
+            piece = _tex_escape_math(txt, font)
+            if "\\" in piece or any(ch in _MATH_SYM_SET for ch in txt):
+                has_rich = True
+            tex_parts.append(piece)
+            r_idx += 1
+
+        tex = re.sub(r"\s+", " ", "".join(tex_parts)).strip()
+        # Separate trailing prose punctuation (like "." or "," or ")") outside $...$ when unbalanced
+        tail_punct = ""
+        if tex and tex[-1] in ".,;:" and not tex.endswith(r"\."):
+            tail_punct = tex[-1]
+            tex = tex[:-1].rstrip()
+        if tex and (has_rich or (len(tex) <= 3 and re.fullmatch(r"[A-Za-z]", tex))):
+            # Avoid wrapping standalone punctuation or plain numbers without operators
+            if re.fullmatch(r"[0-9.,;:()\[\]\-\s]+", tex):
+                out.append(lead_sp + tex + tail_punct + trail_sp)
+            else:
+                out.append(f"{lead_sp}${tex}${tail_punct}{trail_sp}")
+        else:
+            out.append(lead_sp + tex + tail_punct + trail_sp)
+
+    return "".join(out), math_chars, total_chars, has_cmex
 
 
 def _split_long_text(t: str, size: int = 1500) -> list[str]:
@@ -613,12 +829,16 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                 sizes: list[float] = []
                 bold_chars = 0
                 total_chars = 0
+                math_chars = 0
+                has_cmex = False
                 for ln in blk.get("lines", []):
-                    ltxt = "".join(sp.get("text", "") for sp in ln.get("spans", []))
+                    ltxt, mc, tc, cmex = _reconstruct_line_math(ln)
+                    math_chars += mc
+                    has_cmex = has_cmex or cmex
                     if ltxt.strip():
                         lines_txt.append(ltxt)
                     for sp in ln.get("spans", []):
-                        st = (sp.get("text") or "").strip()
+                        st = _fix_ligatures(sp.get("text") or "").strip()
                         if not st:
                             continue
                         sz = float(sp.get("size") or 0)
@@ -635,9 +855,11 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                 x0, y0, x1, y1 = [float(v) for v in blk["bbox"]]
                 dom_size = statistics.median(sizes) if sizes else 10.0
                 is_bold = (bold_chars / max(1, total_chars)) >= 0.6
+                math_ratio = math_chars / max(1, total_chars)
                 tblocks.append({
                     "kind": "text", "x0": x0, "y0": y0, "x1": x1, "y1": y1,
                     "text": txt, "size": dom_size, "bold": is_bold, "page": pno + 1,
+                    "math_ratio": math_ratio, "has_cmex": has_cmex, "n_lines": len(lines_txt),
                 })
                 if page_count >= 3 and len(txt) < 110 and (y1 < ph * 0.095 or y0 > ph * 0.905):
                     norm_edge = re.sub(r"\d+", "#", txt.lower()).strip()
@@ -648,11 +870,12 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
         noise_edges = {k for k, cnt in edge_texts.items() if cnt >= max(3, int(page_count * 0.35))}
         repeated_xrefs = {xr for xr, cnt in xref_pages.items() if cnt >= 3 and page_count >= 4}
 
-        # Pass 2: extract figures (caption-anchored vector+raster crops + standalone raster images)
+        # Pass 2: extract figures + crisp display equations (kind='eq')
         if assets_dir is not None:
             assets_dir.mkdir(parents=True, exist_ok=True)
         fig_count = 0
-        all_items: list[dict] = []  # unified stream of text + fig items across pages
+        eq_count = 0
+        all_items: list[dict] = []  # unified stream of text + fig + eq items across pages
 
         for rp in raw_pages:
             pno, pw, ph = rp["pno"], rp["pw"], rp["ph"]
@@ -822,7 +1045,135 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                              round(b["x1"] / pw, 4), round(b["y1"] / ph, 4)]
                 kept_tblocks.append(b)
 
-            ordered = _order_page_blocks(kept_tblocks + fig_items, pw)
+            # Pass 2b: Detect & crop crisp display equations (`kind: "eq"`) so multi-line LaTeX
+            # equations (fractions, big brackets, integrals, expectations) render losslessly!
+            eq_items: list[dict] = []
+            consumed_eq_ids: set[int] = set()
+            if assets_dir is not None and eq_count < MAX_EQUATIONS:
+                def _is_eq_tag(b: dict) -> str:
+                    s = re.sub(r"\s+", " ", b["text"]).strip()
+                    m = re.search(r"(\(\d{1,3}(?:\.\d{1,2})?[a-z]?\))$", s)
+                    if m and len(s) <= 14 and b["x0"] > pw * 0.58:
+                        return m.group(1)
+                    return ""
+
+                def _is_math_block(b: dict) -> bool:
+                    s = b["text"]
+                    if len(s) > 420 or _CAPTION_RE.match(s) or _TABLE_CAP_RE.match(s):
+                        return False
+                    # Count normal multi-letter English prose words (outside LaTeX commands)
+                    plain = re.sub(r"\\[a-zA-Z]+", " ", s)
+                    eng_words = re.findall(r"\b[a-z]{4,}\b", plain)
+                    if len(eng_words) >= 8 and b.get("math_ratio", 0.0) < 0.55:
+                        return False
+                    return bool(
+                        b.get("has_cmex")
+                        or b.get("math_ratio", 0.0) >= 0.48
+                        or (b.get("math_ratio", 0.0) >= 0.30 and any(op in s for op in ("=", "\\le", "\\ge", "\\approx", "\\sum", "\\int", "\\mathbb", "\\mathcal")))
+                    )
+
+                # Anchor 1: Right-aligned numbered equation tags `(1)`, `(8)`, etc.
+                page_eq_idx = 0
+                for idx_b, b in enumerate(kept_tblocks):
+                    if idx_b in consumed_eq_ids or eq_count >= MAX_EQUATIONS:
+                        continue
+                    tag = _is_eq_tag(b)
+                    if not tag:
+                        continue
+                    # Gather all math blocks vertically overlapping or closely bracketing this equation tag
+                    band_y0, band_y1 = b["y0"] - 18.0, b["y1"] + 16.0
+                    members = [idx_b]
+                    changed = True
+                    while changed:
+                        changed = False
+                        for j, ob in enumerate(kept_tblocks):
+                            if j in members or j in consumed_eq_ids:
+                                continue
+                            if not _is_math_block(ob):
+                                continue
+                            # Same vertical band (allow multi-line aligned equations up to 16pt gap)
+                            if ob["y1"] >= band_y0 - 14.0 and ob["y0"] <= band_y1 + 14.0:
+                                members.append(j)
+                                band_y0 = min(band_y0, ob["y0"])
+                                band_y1 = max(band_y1, ob["y1"])
+                                changed = True
+                    if len(members) < 2:
+                        continue
+                    xs0 = [kept_tblocks[j]["x0"] for j in members]
+                    ys0 = [kept_tblocks[j]["y0"] for j in members]
+                    xs1 = [kept_tblocks[j]["x1"] for j in members]
+                    ys1 = [kept_tblocks[j]["y1"] for j in members]
+                    rect = (min(xs0), min(ys0), max(xs1), max(ys1))
+                    if (rect[2] - rect[0]) < 80 or (rect[3] - rect[1]) < 10 or (rect[3] - rect[1]) > ph * 0.38:
+                        continue
+                    pad_x, pad_y = 10.0, 6.0
+                    clip = fitz.Rect(max(0.0, rect[0] - pad_x), max(0.0, rect[1] - pad_y),
+                                     min(pw, rect[2] + pad_x), min(ph, rect[3] + pad_y))
+                    scale = min(2.6, 1800.0 / max(clip.width, clip.height, 1.0))
+                    pix = pg.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), alpha=False)
+                    page_eq_idx += 1
+                    fname = f"eq_p{pno + 1}_{page_eq_idx}.png"
+                    atomic_write_bytes(assets_dir / fname, pix.tobytes("png"))
+                    eq_count += 1
+                    consumed_eq_ids.update(members)
+                    eq_text = " ".join(kept_tblocks[j]["text"] for j in sorted(members, key=lambda k: (kept_tblocks[k]["y0"], kept_tblocks[k]["x0"])))
+                    eq_items.append({
+                        "kind": "eq", "img": fname, "eq_num": tag,
+                        "width": pix.width, "height": pix.height,
+                        "page": pno + 1,
+                        "x0": rect[0], "y0": rect[1], "x1": rect[2], "y1": rect[3],
+                        "bbox": [round(rect[0] / pw, 4), round(rect[1] / ph, 4),
+                                 round(rect[2] / pw, 4), round(rect[3] / ph, 4)],
+                        "text": f"Equation {tag}: {eq_text}"[:700],
+                    })
+
+                # Anchor 2: Unnumbered display equation blocks containing CMEX big brackets/integrals
+                for idx_b, b in enumerate(kept_tblocks):
+                    if idx_b in consumed_eq_ids or eq_count >= MAX_EQUATIONS:
+                        continue
+                    if not (b.get("has_cmex") and _is_math_block(b)):
+                        continue
+                    band_y0, band_y1 = b["y0"] - 8.0, b["y1"] + 8.0
+                    members = [idx_b]
+                    for j, ob in enumerate(kept_tblocks):
+                        if j in members or j in consumed_eq_ids or not _is_math_block(ob):
+                            continue
+                        if ob["y1"] >= band_y0 - 10.0 and ob["y0"] <= band_y1 + 10.0:
+                            members.append(j)
+                            band_y0 = min(band_y0, ob["y0"])
+                            band_y1 = max(band_y1, ob["y1"])
+                    rect = (
+                        min(kept_tblocks[j]["x0"] for j in members),
+                        min(kept_tblocks[j]["y0"] for j in members),
+                        max(kept_tblocks[j]["x1"] for j in members),
+                        max(kept_tblocks[j]["y1"] for j in members),
+                    )
+                    if (rect[2] - rect[0]) < 80 or (rect[3] - rect[1]) > ph * 0.34:
+                        continue
+                    clip = fitz.Rect(max(0.0, rect[0] - 10.0), max(0.0, rect[1] - 6.0),
+                                     min(pw, rect[2] + 10.0), min(ph, rect[3] + 6.0))
+                    scale = min(2.6, 1800.0 / max(clip.width, clip.height, 1.0))
+                    pix = pg.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), alpha=False)
+                    page_eq_idx += 1
+                    fname = f"eq_p{pno + 1}_{page_eq_idx}.png"
+                    atomic_write_bytes(assets_dir / fname, pix.tobytes("png"))
+                    eq_count += 1
+                    consumed_eq_ids.update(members)
+                    eq_text = " ".join(kept_tblocks[j]["text"] for j in sorted(members, key=lambda k: (kept_tblocks[k]["y0"], kept_tblocks[k]["x0"])))
+                    eq_items.append({
+                        "kind": "eq", "img": fname, "eq_num": "",
+                        "width": pix.width, "height": pix.height,
+                        "page": pno + 1,
+                        "x0": rect[0], "y0": rect[1], "x1": rect[2], "y1": rect[3],
+                        "bbox": [round(rect[0] / pw, 4), round(rect[1] / ph, 4),
+                                 round(rect[2] / pw, 4), round(rect[3] / ph, 4)],
+                        "text": f"Equation: {eq_text}"[:700],
+                    })
+
+                if consumed_eq_ids:
+                    kept_tblocks = [b for idx_b, b in enumerate(kept_tblocks) if idx_b not in consumed_eq_ids]
+
+            ordered = _order_page_blocks(kept_tblocks + fig_items + eq_items, pw)
             all_items.extend(ordered)
 
         # Pass 3: detect title, abstract, sections & paragraphs while preserving page + bbox + figures
@@ -885,6 +1236,16 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                     "caption": item.get("caption", ""), "width": item.get("width", 0),
                     "height": item.get("height", 0), "page": item["page"],
                     "bbox": item["bbox"], "text": item.get("caption") or f"Figure (p. {item['page']})",
+                })
+                continue
+            if item["kind"] == "eq":
+                if cur_sec < 0:
+                    ensure_sec("Document")
+                paras.append({
+                    "sec": cur_sec, "kind": "eq", "img": item["img"],
+                    "eq_num": item.get("eq_num", ""), "width": item.get("width", 0),
+                    "height": item.get("height", 0), "page": item["page"],
+                    "bbox": item["bbox"], "text": item.get("text") or f"Equation (p. {item['page']})",
                 })
                 continue
 

@@ -30,24 +30,25 @@ function mathNode(tex, display) {
   return el;
 }
 
-// Paper text with only its math rendered (Study): pieces {s, e, tex} in order, tex null for plain text, so a caller
+// Paper text with only its math rendered (Study): pieces {s, e, tex, display} in order, tex null for plain text, so a caller
 // can rebuild the text and wrap any character range in a <mark> while every formula stays whole.
-const MATH_ONLY = /\$\$([^$]+?)\$\$|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])/g;
+const MATH_ONLY = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])/g;
 export function mathPieces(text) {
   const out = [];
   let last = 0, m;
   MATH_ONLY.lastIndex = 0;
   while ((m = MATH_ONLY.exec(text))) {
-    if (m.index > last) out.push({ s: last, e: m.index, tex: null });
-    out.push({ s: m.index, e: m.index + m[0].length, tex: m[1] || m[2] || m[3] });
+    if (m.index > last) out.push({ s: last, e: m.index, tex: null, display: false });
+    const display = m[1] !== undefined || m[2] !== undefined;
+    out.push({ s: m.index, e: m.index + m[0].length, tex: m[1] ?? m[2] ?? m[3] ?? m[4], display });
     last = m.index + m[0].length;
   }
-  if (last < text.length) out.push({ s: last, e: text.length, tex: null });
+  if (last < text.length) out.push({ s: last, e: text.length, tex: null, display: false });
   return out;
 }
-export const texNode = (tex) => mathNode(tex, false);
+export const texNode = (tex, display = false) => mathNode(tex, display);
 
-const INLINE = /\$\$([^$]+?)\$\$|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])|(`+)([\s\S]*?[^`]|[^`])\4(?!`)|\*\*([^*][\s\S]*?)\*\*|__([^_][\s\S]*?)__|\*([^*\s][^*]*?)\*|(^|[^\w])_([^_\s][^_]*?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"*_])/g;
+const INLINE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])|(`+)([\s\S]*?[^`]|[^`])\5(?!`)|\*\*([^*][\s\S]*?)\*\*|__([^_][\s\S]*?)__|\*([^*\s][^*]*?)\*|(^|[^\w])_([^_\s][^_]*?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"*_])/g;
 
 function safeHref(url) {
   const u = String(url || '').trim();
@@ -66,18 +67,19 @@ export function inline(text, depth = 0) {
   let last = 0, m;
   while ((m = re.exec(text))) {
     let start = m.index;
-    if (m[9] !== undefined) start += m[9].length;
+    if (m[10] !== undefined) start += m[10].length;
     if (start > last) pushText(out, text.slice(last, start));
     if (m[1] !== undefined) out.push(mathNode(m[1], true));
-    else if (m[2] !== undefined) out.push(mathNode(m[2], false));
+    else if (m[2] !== undefined) out.push(mathNode(m[2], true));
     else if (m[3] !== undefined) out.push(mathNode(m[3], false));
-    else if (m[4] !== undefined) out.push(h('code', null, m[5]));
-    else if (m[6] !== undefined) out.push(h('strong', null, inline(m[6], depth + 1)));
+    else if (m[4] !== undefined) out.push(mathNode(m[4], false));
+    else if (m[5] !== undefined) out.push(h('code', null, m[6]));
     else if (m[7] !== undefined) out.push(h('strong', null, inline(m[7], depth + 1)));
-    else if (m[8] !== undefined) out.push(h('em', null, inline(m[8], depth + 1)));
-    else if (m[10] !== undefined) out.push(h('em', null, inline(m[10], depth + 1)));
-    else if (m[11] !== undefined) out.push(link(m[11], m[12]));
-    else if (m[13] !== undefined) out.push(link(m[13], m[13]));
+    else if (m[8] !== undefined) out.push(h('strong', null, inline(m[8], depth + 1)));
+    else if (m[9] !== undefined) out.push(h('em', null, inline(m[9], depth + 1)));
+    else if (m[11] !== undefined) out.push(h('em', null, inline(m[11], depth + 1)));
+    else if (m[12] !== undefined) out.push(link(m[12], m[13]));
+    else if (m[14] !== undefined) out.push(link(m[14], m[14]));
     last = re.lastIndex;
     if (m[0].length === 0) re.lastIndex++;
   }

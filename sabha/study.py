@@ -80,8 +80,15 @@ matters, ordered as a story with the headline result first. Answer with ONE JSON
 LANTERN_TASK = """Explain the paragraph above to a smart learner who is new to this field. Use this markdown shape:
 **In plain words** 2 to 4 sentences.
 **Why it is here** one sentence on what this paragraph does for the paper.
-**Terms** up to 3 bullets `term: meaning`, only for words a newcomer would not know. Leave this part out if there are none.
-Under 170 words. If there is math, say what each symbol means. Do not repeat the paragraph."""
+**Math & symbols** if there are any formulas, variables, or equations, break down EACH key symbol/term in bullets using clean LaTeX `$symbol$`: meaning (and what the whole expression computes). Leave this part out only if there is no math.
+**Terms** up to 3 bullets `term: meaning`, only for jargon a newcomer would not know. Leave out if none.
+Under 220 words. Always wrap math symbols in `$...$` so KaTeX renders them cleanly. Do not repeat the paragraph."""
+
+LANTERN_EQUATION_TASK = """Walk a smart learner carefully through this equation from the paper. Use this exact markdown shape:
+**In plain words** 2 to 3 crisp sentences on what this equation expresses intuitively.
+**Symbol by symbol** bullet list explaining every key variable, subscript, superscript, and operator using clean LaTeX `$symbol$`: what it stands for in this paper.
+**Intuition** 1 to 2 sentences on what each term pushes the model to do (or what breaks if a term is removed).
+Under 240 words. Always wrap math in `$...$` or `$$...$$` so KaTeX renders cleanly."""
 
 HORIZON_QUERIES = """Give 3 arXiv search queries for newer work related to this paper: follow-ups, rivals, and the
 same problem solved another way. Each query is 2 to 4 keywords, not a sentence. Answer with ONE JSON object only:
@@ -483,10 +490,10 @@ class StudyManager:
         # Restore extracted figure assets if referenced in paper.json
         try:
             pjson = json.loads((dest / "paper.json").read_text("utf-8"))
-            figs = [x.get("img") for x in (pjson.get("paras") or []) if x.get("kind") == "fig" and x.get("img")]
+            figs = [x.get("img") for x in (pjson.get("paras") or []) if x.get("kind") in ("fig", "eq") and x.get("img")]
             if figs:
                 (dest / "assets").mkdir(parents=True, exist_ok=True)
-                for img_name in figs[:study_docs.MAX_FIGURES]:
+                for img_name in figs[:study_docs.MAX_FIGURES + study_docs.MAX_EQUATIONS]:
                     if not study_docs.ASSET_NAME_RE.fullmatch(str(img_name)):
                         continue
                     try:
@@ -675,9 +682,10 @@ class StudyManager:
             )
             paras = raw["paras"]
             secs = raw["sections"]
-            if not any(p["kind"] in ("p", "fig") for p in paras):
+            if not any(p["kind"] in ("p", "fig", "eq") for p in paras):
                 raise webtools.WebError("no paragraphs or figures were found in the document")
             n_figs = sum(1 for p in paras if p["kind"] == "fig")
+            n_eqs = sum(1 for p in paras if p["kind"] == "eq")
             paper = {
                 "title": raw["title"],
                 "authors": raw["authors"][:16],
@@ -691,6 +699,7 @@ class StudyManager:
                 "source_kind": raw.get("source_kind") or st.get("source_kind") or "",
                 "filename": raw.get("filename") or st.get("filename") or "",
                 "n_figures": n_figs,
+                "n_equations": n_eqs,
             }
             atomic_write_json(d / "paper.json", paper)
             self._put_paper_cache(st["id"], paper)
@@ -703,6 +712,7 @@ class StudyManager:
                 "n_words": sum(len(p["text"].split()) for p in paras if p["kind"] == "p"),
                 "n_sections": len(secs),
                 "n_figures": n_figs,
+                "n_equations": n_eqs,
                 "has_pdf": paper["has_pdf"],
                 "page_count": paper["page_count"],
                 "source_kind": paper["source_kind"],
@@ -827,7 +837,8 @@ class StudyManager:
             items = [p for p in paper["paras"] if p["sec"] == si]
             text = "\n\n".join(
                 ("### " + p["text"]) if p["kind"] == "h"
-                else (f"[Figure: {p.get('caption') or p['text']}]" if p["kind"] == "fig" else p["text"])
+                else (f"[Figure: {p.get('caption') or p['text']}]" if p["kind"] == "fig"
+                      else (f"[{p['text']}]" if p["kind"] == "eq" else p["text"]))
                 for p in items
             )
             blocks.append((sec["title"], text))
@@ -1036,7 +1047,7 @@ class StudyManager:
     def _next_paras(self, paper: dict, i: int, n: int) -> list[int]:
         out = []
         for p in paper["paras"][i + 1:]:
-            if p["kind"] == "p":
+            if p["kind"] in ("p", "eq"):
                 out.append(p["i"])
                 if len(out) >= n:
                     break
@@ -1097,12 +1108,19 @@ class StudyManager:
                     + "**What this figure shows** 2 to 3 plain sentences.\n"
                     + "**Why it matters** 1 to 2 sentences linking it to the paper's main claim.\nUnder 160 words.")
             return await self._ask(st, "lantern", user, 450, f"figure {i}", on_delta=stream_cb)
-        n = sum(1 for q in paper["paras"] if q["kind"] == "p")
-        k = sum(1 for q in paper["paras"][:i + 1] if q["kind"] == "p")
+        if p["kind"] == "eq":
+            eq_lbl = p.get("eq_num") or f"on page {p.get('page', '?')}"
+            user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
+                    + (f"PARAGRAPH BEFORE THE EQUATION:\n{_clip(prev, 900)}\n" if prev else "")
+                    + (f"PARAGRAPH AFTER THE EQUATION:\n{_clip(nxt, 700)}\n" if nxt else "")
+                    + f"\nTHE EQUATION ({eq_lbl}):\n{p['text']}\n\n{LANTERN_EQUATION_TASK}")
+            return await self._ask(st, "lantern", user, 560, f"equation {i}", on_delta=stream_cb)
+        n = sum(1 for q in paper["paras"] if q["kind"] in ("p", "eq"))
+        k = sum(1 for q in paper["paras"][:i + 1] if q["kind"] in ("p", "eq"))
         user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
                 + (f"THE PARAGRAPH BEFORE: {_clip(prev, 700)}\n" if prev else "")
-                + f"\nTHE PARAGRAPH TO EXPLAIN (paragraph {k} of {n}):\n{p['text']}\n\n{LANTERN_TASK}")
-        return await self._ask(st, "lantern", user, 450, f"paragraph {i}", on_delta=stream_cb)
+                + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_TASK}")
+        return await self._ask(st, "lantern", user, 520, f"paragraph {i}", on_delta=stream_cb)
 
     # ------------------------------------------------------------ ask a guide anything
 
@@ -1273,6 +1291,7 @@ def add_routes(router, hub_of, body_of) -> None:
             "source_kind": p.get("source_kind") or "",
             "filename": p.get("filename") or "",
             "n_figures": int(p.get("n_figures") or sum(1 for x in p["paras"] if x.get("kind") == "fig")),
+            "n_equations": int(p.get("n_equations") or sum(1 for x in p["paras"] if x.get("kind") == "eq")),
         })
 
     async def asset(request):
