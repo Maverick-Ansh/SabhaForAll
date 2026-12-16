@@ -208,7 +208,18 @@ class PagePoller:
             self._wake.set()
 
     async def poll(self, p: dict) -> dict:
-        """One check. Returns {"changed", "status", ...}; schedules the next one."""
+        """One check. Returns {"changed", "status", ...}; schedules the next one.
+
+        A check started by hand (the API, Ira's tool) marks the watch as running so the background loop
+        does not check it at the same moment and alert twice.
+        """
+        self._running.add(p["id"])
+        try:
+            return await self._poll(p)
+        finally:
+            self._running.discard(p["id"])
+
+    async def _poll(self, p: dict) -> dict:
         if self._http is None or self._http.closed:
             self._http = ClientSession(timeout=ClientTimeout(total=20, sock_connect=8))
         headers = {"User-Agent": webtools.UA, "Accept-Language": "en"}
