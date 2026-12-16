@@ -13,6 +13,9 @@ import {
   EMOTIONS,
   emotionLabel,
 } from './ira_avatar.js';
+import { startTurn, newRequestId } from './ira_turn.js';
+import { createClauseSealer } from './ira_clauses.js';
+import { createTrace } from './ira_trace.js';
 
 const base = '/api/ira';
 const tabs = ['Assistant', 'Today & Tasks', 'Memory', 'Connections', 'Fleet & Spin-Up', 'Web Scout'];
@@ -218,6 +221,13 @@ export function createIra() {
     },
   });
   stage.setActive(false);
+  // Esc stops a live answer anywhere in the Ira view: sound, text and the server-side generation.
+  addEventListener('keydown', (e) => {
+    if (active && e.key === 'Escape' && liveTurn && !liveTurn.ended) {
+      e.preventDefault();
+      stopLive('stop');
+    }
+  });
   const voice = select('Voice', [], () => {
     saveConfig({ voice: voice.value });
     speak('[warm] This is how I sound. Ready when you are.');
@@ -1095,6 +1105,19 @@ export function createIra() {
     status();
     if (micActive && handsFree) resumeCallAfterTurn();
   }
+  // One clause of neural voice with its viseme/emotion timeline (POST /api/ira/speak).
+  function clauseFetcher(selected, rate) {
+    return async (chunk, signal) => {
+      const res = await fetch(base + '/speak', {
+        method: 'POST',
+        signal,
+        headers: { ...auth(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: chunk, voice: selected, rate, sync: true }),
+      });
+      if (!res.ok) throw Error('Speech service offline');
+      return res.json();
+    };
+  }
   function speak(raw, opts = {}) {
     if (!active || !raw) return;
     if (muted) {
@@ -1118,16 +1141,7 @@ export function createIra() {
     show(text.split(/\s+/).slice(0, 18).join(' '), 0);
     stage.stream(
       text,
-      async (chunk, signal) => {
-        const res = await fetch(base + '/speak', {
-          method: 'POST',
-          signal,
-          headers: { ...auth(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: chunk, voice: selected, rate, sync: true }),
-        });
-        if (!res.ok) throw Error('Speech service offline');
-        return res.json();
-      },
+      clauseFetcher(selected, rate),
       rate,
       () => {
         if (voiceEpoch === epoch) {
@@ -1540,9 +1554,121 @@ export function createIra() {
   );
   const composer = h('div.is-composer', null, prompts, h('div.is-write', null, input, row(modes, mic, send)));
   const assistant = h('div.is-assistant', null, pulse, approvals, thread, composer);
+  // ---- live turns: the answer is shown and spoken while it is being written (sabha/ira_turns.py)
+  let liveTurn = null,
+    liveOff = false; // the box has no /api/ira/turns (older hub): stay on the one-shot path
+  function openRef(ref) {
+    if (ref?.web_scout_id) openWebScout(ref.web_scout_id);
+    else if (ref?.task_id) inspectTask(ref.task_id);
+  }
+  function stopLive(reason = 'stop') {
+    const t = liveTurn;
+    if (!t || t.ended) return;
+    t.stopped = true;
+    t.handle?.cancel(reason);
+    t.sealer?.cancel();
+    t.speech?.abort();
+    stage.stopAudio();
+    speaking = false;
+    status();
+  }
+  async function liveSubmit(text, isVoice) {
+    const wantVoice = active && !muted && (handsFree || auto.checked || Boolean(full));
+    const answerEl = h('div.ira-live-text');
+    const trace = createTrace({ onStop: () => stopLive('stop'), openRef });
+    const iraRow = h('div.is-message.is-live-row', null, iraAvatar(30), h('div.is-bubble.is-live', null, trace.el, answerEl));
+    const userRow = h('div.is-message.is-user', null, h('div.is-bubble', null, md(text)));
+    const t = (liveTurn = { text, ts: Date.now() / 1000, el: h('div.ira-live', null, userRow, iraRow), raw: '', ended: false });
+    thread.querySelector('.is-welcome')?.remove();
+    thread.append(t.el);
+    thread.scrollTop = thread.scrollHeight;
+    const marks = { submit: performance.now() };
+    if (wantVoice) {
+      t.speech = stage.beginSpeech({
+        fetchClause: clauseFetcher(voice.value, speed.value),
+        rate: speed.value,
+        onStart: () => {
+          marks.firstAudio = performance.now();
+          speaking = true;
+          status();
+        },
+        onDone: () => {
+          if (liveTurn !== t && !t.ended) return;
+          speaking = false;
+          status();
+          if (t.ended) resumeCallAfterTurn();
+        },
+      });
+      t.sealer = createClauseSealer({ onClause: (c) => t.speech.push(c) });
+      speaking = true; // her face holds its mood while the first clause is fetched
+    }
+    let painted = false;
+    const paint = () => {
+      painted = false;
+      answerEl.textContent = stripEmotionTags(t.raw);
+      if (thread.scrollHeight - thread.scrollTop - thread.clientHeight < 140) thread.scrollTop = thread.scrollHeight;
+    };
+    t.handle = startTurn(
+      { text, source: isVoice ? 'voice' : 'text', request_id: newRequestId() },
+      {
+        headers: auth(),
+        onEvent(ev) {
+          if (liveTurn !== t) return;
+          const p = ev.payload;
+          if (ev.type === 'ira.step') trace.apply(p);
+          else if (ev.type === 'ira.delta') {
+            marks.firstText ??= performance.now();
+            t.raw += p.text;
+            if (!painted) (painted = true), requestAnimationFrame(paint);
+            t.sealer?.push(p.text);
+            if (!wantVoice) show(t.raw.split(/\s+/).slice(-18).join(' '), 0);
+          } else if (ev.type === 'ira.note') onNote(p);
+          else if (ev.type === 'ira.end') {
+            t.ended = true;
+            t.sealer?.finish();
+            t.speech?.finish();
+            trace.finish(p.state, p.metrics || {});
+            if (!t.speech?.active) {
+              speaking = false;
+              status();
+            }
+            const client = {
+              first_text_ms: marks.firstText ? Math.round(marks.firstText - marks.submit) : null,
+              first_audio_ms: marks.firstAudio ? Math.round(marks.firstAudio - marks.submit) : null,
+            };
+            window.__iraLastTurn = { server: p.metrics, client, lane: p.lane, state: p.state };
+          }
+        },
+      },
+    );
+    try {
+      await t.handle.done;
+    } catch (e) {
+      if (!t.stopped) {
+        trace.finish('failed', {});
+        throw e;
+      }
+    } finally {
+      if (!wantVoice) show('', 1);
+      if (liveTurn === t) {
+        liveTurn = null;
+        chatKey = '';
+        await refresh().catch(() => {});
+        t.el.remove();
+      }
+      if (!t.speech?.active) resumeCallAfterTurn();
+    }
+  }
+  function onNote(note) {
+    if (note?.status !== 'saved' || !note.text) return;
+    stage.writeNote?.(note.text);
+    toast('Saved to memory · ' + note.text.slice(0, 60), { tone: 'mint' });
+  }
+
   async function submit(custom, opts = {}) {
     const text = custom || input.value.trim();
-    if (!text || busy || !data) return;
+    if (text && liveTurn && !liveTurn.ended && !opts.inbox) stopLive('superseded'); // typing over her
+    if (!text || (busy && !liveTurn) || !data) return;
     const isVoice = Boolean(opts.voice || micActive);
     const isInbox = Boolean(opts.inbox || (custom && !opts.voice));
     // Pause mic during thinking so noise can NEVER bump voiceEpoch or drop Ira's answer!
@@ -1559,6 +1685,15 @@ export function createIra() {
     }
     try {
       const endpoint = isInbox ? 'chat' : handsFree ? 'chat' : mode;
+      if (endpoint === 'chat' && !isInbox && !liveOff && !data.demo) {
+        try {
+          await liveSubmit(text, isVoice);
+          return;
+        } catch (e) {
+          if (!/HTTP 404|HTTP 405/.test(e.message || '')) throw e;
+          liveOff = true; // an older box: fall through to the one-shot endpoint
+        }
+      }
       const res = await post(base + '/' + endpoint, {
         text,
         source: isVoice ? 'voice' : 'text',
@@ -1579,7 +1714,7 @@ export function createIra() {
       resumeCallAfterTurn();
       throw e;
     } finally {
-      busy = false;
+      busy = Boolean(liveTurn && !liveTurn.ended); // a newer live turn may have superseded this one
       status();
     }
   }
@@ -1705,6 +1840,7 @@ export function createIra() {
       );
     }
     for (const m of data.chat) {
+      if (liveTurn && m.role === 'user' && m.text === liveTurn.text && m.ts >= liveTurn.ts - 30) continue;
       const user = m.role === 'user';
       const traces = Array.isArray(m.tool_trace) ? m.tool_trace : [];
       const traceBar = traces.length
@@ -1752,6 +1888,7 @@ export function createIra() {
         ),
       );
     }
+    if (liveTurn) thread.append(liveTurn.el);
     if (bottom || busy) thread.scrollTop = thread.scrollHeight;
   }
 

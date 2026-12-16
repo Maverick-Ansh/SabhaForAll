@@ -513,3 +513,60 @@ html.is-ira-full { overflow:hidden }
   .ws-guide-strip { grid-template-columns:repeat(2, minmax(0,1fr)) }
   .ws-map-wrap { height:380px }
 }
+
+/* ---- live turn: walk-through of real steps + streaming answer (ira_trace.js, ira_turn.js) */
+.ira-live { display:contents }
+.is-bubble.is-live { min-width:min(100%,420px) }
+.ira-live-text { white-space:pre-wrap; line-height:1.6; min-height:1.6em; padding-bottom:8px }
+.ira-live-text:empty::before { content:''; display:inline-block; width:7px; height:15px; vertical-align:-2px; border-radius:2px; background:var(--lilac); animation:ira-caret 1s steps(2) infinite }
+.ira-trace { margin:-2px 0 10px; border-radius:12px; background:var(--soft); font-size:12px; line-height:1.45; overflow:hidden }
+.ira-trace-head { display:flex; align-items:center; gap:8px; padding:7px 10px; color:var(--ink-2) }
+.ira-trace-verb { flex:1; min-width:0; color:var(--ink); font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.ira-trace-clock { font-variant-numeric:tabular-nums; font-size:11px }
+.ira-trace-pulse { width:8px; height:8px; flex:none; border-radius:50%; background:var(--mint-deep) }
+.ira-trace.is-live .ira-trace-pulse { background:var(--lilac); box-shadow:0 0 0 0 rgba(167,139,250,.6); animation:ira-pulse 1.4s ease-out infinite }
+.ira-trace[data-end=cancelled] .ira-trace-pulse { background:var(--ink-2) }
+.ira-trace[data-end=failed] .ira-trace-pulse { background:var(--coral-deep) }
+.is-studio .ira-trace button.ira-trace-stop { padding:3px 11px; border-radius:20px; font-size:11px; color:var(--coral-deep); background:var(--coral-soft); border:0 }
+.is-studio .ira-trace button.ira-trace-toggle { width:22px; height:22px; padding:0; border:0; background:none; font-size:0 }
+.ira-trace-toggle::before { content:'▾'; font-size:12px; color:var(--ink-2); display:inline-block; transition:transform .2s }
+.ira-trace.is-collapsed .ira-trace-toggle::before { transform:rotate(-90deg) }
+.ira-trace.is-collapsed .ira-trace-list { display:none }
+.ira-trace-list { list-style:none; margin:0; padding:0 10px 8px 12px; max-height:220px; overflow:auto; border-left:0 }
+.ira-trace-row { display:grid; grid-template-columns:16px 1fr auto auto; align-items:baseline; gap:6px; padding:3px 0; opacity:0; transform:translateY(3px); transition:opacity .22s ease, transform .22s ease }
+.ira-trace-row.is-in { opacity:1; transform:none }
+.ira-trace-glyph { display:inline-grid; place-items:center; width:14px; height:14px; font-size:11px; color:var(--mint-deep) }
+.ira-trace-row[data-state=running] .ira-trace-glyph::before { content:''; width:9px; height:9px; border-radius:50%; border:1.6px solid var(--lilac); border-right-color:transparent; animation:ira-spin .8s linear infinite }
+.ira-trace-row[data-state=failed] .ira-trace-glyph { color:var(--coral-deep) }
+.ira-trace-row[data-state=waiting] .ira-trace-glyph { color:var(--sun-deep) }
+.ira-trace-row[data-state=cancelled] { color:var(--ink-2) }
+.ira-trace-row[data-kind=tool] .ira-trace-label { font-weight:550 }
+.ira-trace-label { min-width:0; overflow-wrap:anywhere }
+.ira-trace-time { font-variant-numeric:tabular-nums; font-size:11px; color:var(--ink-2) }
+.ira-trace-note { grid-column:2/-1; color:var(--ink-2); font-size:11px; overflow-wrap:anywhere }
+.is-studio .ira-trace button.ira-trace-link { padding:1px 8px; font-size:11px; border-radius:20px; border:1px solid var(--line); background:none }
+@keyframes ira-spin { to { transform:rotate(360deg) } }
+@keyframes ira-pulse { to { box-shadow:0 0 0 7px rgba(167,139,250,0) } }
+@keyframes ira-caret { 50% { opacity:0 } }
+@media (prefers-reduced-motion:reduce) {
+  .ira-trace-row { transition:none; opacity:1; transform:none }
+  .ira-trace.is-live .ira-trace-pulse,.ira-trace-row[data-state=running] .ira-trace-glyph::before,.ira-live-text:empty::before { animation:none }
+}
+
+/* ---- writing receipt: a pad at the stage edge, written letter by letter when a memory write commits */
+.ira-pad { position:absolute; right:-7%; bottom:3%; z-index:4; width:min(58%,220px); padding:9px 12px 10px; border-radius:6px 10px 8px 12px; background:linear-gradient(#fffdf6,#fbf6e6); color:#1e1b4b; box-shadow:0 10px 26px rgba(0,0,0,.38),0 1px 0 rgba(255,255,255,.6) inset; transform:translate(18%,22%) rotate(5deg) scale(.86); opacity:0; transition:transform .42s cubic-bezier(.2,.9,.25,1.15),opacity .3s ease; pointer-events:none; background-image:repeating-linear-gradient(transparent 0 19px,rgba(99,102,241,.18) 19px 20px); background-position:0 26px }
+.ira-pad.is-in { transform:rotate(-3.5deg); opacity:1 }
+.ira-pad.is-leaving { transform:translate(10%,30%) rotate(4deg) scale(.9); opacity:0; transition-duration:.5s }
+.ira-pad::before { content:""; position:absolute; left:10px; top:-6px; width:40px; height:12px; border-radius:2px; background:rgba(var(--av-a),.55); transform:rotate(-4deg) }
+.ira-pad-head { font:600 9.5px/1.2 ui-sans-serif,system-ui,sans-serif; letter-spacing:.08em; text-transform:uppercase; color:rgba(30,27,75,.5); margin-bottom:5px }
+.ira-pad-lines { list-style:none; margin:0; padding:0; display:grid; gap:2px }
+.ira-pad-line { position:relative; font:500 14.5px/20px "Segoe Print","Bradley Hand","Noteworthy","Comic Neue","Patrick Hand",cursive; color:#27206b; overflow-wrap:anywhere; padding-right:18px }
+.ira-pad-ink { white-space:pre-wrap }
+.ira-pad-pen { display:inline-block; width:22px; height:22px; margin:-14px 0 0 -2px; vertical-align:middle; color:rgb(var(--av-a)); transform-origin:10% 90%; animation:ira-pen .19s ease-in-out infinite alternate; filter:drop-shadow(1px 2px 1px rgba(0,0,0,.25)) }
+.ira-pad-pen svg { width:100%; height:100% }
+@keyframes ira-pen { from { transform:translate(-1px,1px) rotate(-6deg) } to { transform:translate(1px,-1px) rotate(4deg) } }
+.ira-pad-line::after { content:""; position:absolute; right:0; top:4px; width:12px; height:7px; border-left:2px solid #16a34a; border-bottom:2px solid #16a34a; transform:rotate(-45deg) scale(0); transform-origin:30% 70%; transition:transform .24s cubic-bezier(.3,1.6,.5,1) }
+.ira-pad-line.is-done::after { transform:rotate(-45deg) scale(1) }
+.ira-full .ira-pad { right:2%; bottom:18%; width:min(34%,280px) }
+.ira-full .ira-pad-line { font-size:17px; line-height:24px }
+@media (prefers-reduced-motion: reduce) { .ira-pad,.ira-pad.is-in,.ira-pad.is-leaving { transform:none; transition:opacity .2s ease } .ira-pad-pen { animation:none } }
