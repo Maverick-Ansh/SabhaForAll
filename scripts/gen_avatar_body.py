@@ -62,6 +62,9 @@ OUTFIT = {"ira": ((40, 62, 111), (235, 226, 223)), "aria": ((180, 140, 110), (23
 # Crossed arms: the y where they begin (512 frame). Below it the band is repainted; above it the
 # original clothing stays. Companions not listed have their arms down.
 ARMS_TOP = {"ira": 350, "zara": 340, "tara": 350}
+# Where the crossed arms end, when what is below them must stay (Zara's blouse is tucked into black jeans; carried
+# down, the blouse replaced them). Not listed: the arms run into the bottom fade.
+ARMS_BOTTOM = {"zara": 448}
 # The presenting arm: wrist and elbow (512 frame), measured clear of each one's hair by Astra.
 EXPLAIN_ARM = {"ira": ((113, 321), (139, 405)), "zara": ((102, 368), (138, 446)), "aria": ((100, 366), (130, 438))}
 # The writing arm's elbow; the forearm then leaves through the bottom edge at WRITE_EXIT.
@@ -88,7 +91,8 @@ PROMPT = {
 }
 NEG = {
     "explain": ("crossed arms, extra arms, extra hands, extra fingers, missing fingers, fused fingers, fist, gloves, "
-                "stiff salute, objects, books, sweater, chunky knit, haze, blur, text, watermark"),
+                "bare forearm, short sleeves, waving, stiff salute, objects, books, sweater, chunky knit, haze, blur, "
+                "text, watermark"),
     "write": ("crossed arms, extra arms, visible hands, raised hand, pen, paper, book, desk, gloves, sweater, chunky "
               "knit, haze, blur, text, watermark"),
     "pen": ("extra hands, extra fingers, fused fingers, missing fingers, floating pen, bent pen, second pen, pencil, "
@@ -283,8 +287,11 @@ def arm_layer(av: str, pose: str, src: Image.Image) -> tuple[Image.Image, np.nda
         if crossed:  # the other forearm now hangs down from where it crossed
             top = ARMS_TOP[av] - 0.3 * e
             _limb(d, [(cx + w - 0.2 * arm, top), (cx + w + 0.05 * arm, 540)], arm * 0.95, jacket)
-        _limb(d, [sh, elbow], arm, jacket)
-        _limb(d, [elbow, cuff], arm * 0.86, jacket)
+        if crossed:
+            _limb(d, [sh, elbow], arm, jacket)
+            _limb(d, [elbow, cuff], arm * 0.86, jacket)
+        else:  # her upper arm already hangs where it should: the forearm rises from the elbow
+            _limb(d, [(elbow[0] + 0.1 * arm, elbow[1] + 0.25 * arm), elbow, cuff], arm * 0.86, jacket)
         _, v = _hand_axes()
         d.line([(cuff[0] - v[0] * 0.33 * e, cuff[1] - v[1] * 0.33 * e), (cuff[0] + v[0] * 0.33 * e, cuff[1] + v[1] * 0.33 * e)],
                fill=tuple(int(x * 0.8) for x in jacket), width=max(2, int(0.1 * e)))  # the cuff's edge
@@ -312,13 +319,17 @@ def pose_mask(av: str, pose: str, src: Image.Image) -> np.ndarray:
     _, cov, _ = arm_layer(av, pose, src)
     yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
     m = _grow(cov, 14)
-    top = y_sh - 0.2 * e
+    # Crossed arms: the whole side the moving arm hung in. Arms down: her upper arm already hangs where it should,
+    # so only below the elbow, where the forearm hung; the jacket under her hair stays the original's (repainted
+    # beside kept hair, it came back a patchwork of the two).
+    elbow_y = (explain_arm(av)[1] if pose == "explain" else write_elbow(av))[1]
+    top = y_sh - 0.2 * e if av in ARMS_TOP else elbow_y - 0.25 * e
     if pose == "explain":
         m = np.maximum(m, ((xx < cx - 0.75 * w) & (yy > top)).astype(np.float32))
     else:
         m = np.maximum(m, ((xx > cx + 0.75 * w) & (yy > top)).astype(np.float32))
     if av in ARMS_TOP:
-        m = np.maximum(m, (yy >= ARMS_TOP[av]).astype(np.float32))
+        m = np.maximum(m, ((yy >= ARMS_TOP[av]) & (yy < ARMS_BOTTOM.get(av, 512))).astype(np.float32))
     m[:, :36] = 0
     m = _soft(m, 3.5)
     return m * (1 - neck_mask(av)) * (1 - kept_hair(src, av, pose))
@@ -337,7 +348,8 @@ def guide(src: Image.Image, av: str, pose: str) -> Image.Image:
         row = im[y0 - 6].copy()
         row[hair_mask(src, av)[y0 - 6] > 0.3] = OUTFIT[av][0]  # hair at that row does not run on down
         inside = alpha[y0 - 6] > 0.5
-        im[y0:] = np.where(inside[None, :, None], row[None, :, :], np.array(BG, dtype=np.float32))
+        y1 = ARMS_BOTTOM.get(av, 512)
+        im[y0:y1] = np.where(inside[None, :, None], row[None, :, :], np.array(BG, dtype=np.float32))
     else:  # arms down: where the moving arm hung is her jacket's side, then background
         jacket = np.array(OUTFIT[av][0], dtype=np.float32)
         yy, xx = np.mgrid[0:512, 0:512]
@@ -390,6 +402,18 @@ def hair_mask(src: Image.Image, av: str) -> np.ndarray:
     m = np.isin(lab, list(keep))
     m = ndimage.binary_opening(m, iterations=1)
     m = ndimage.binary_dilation(m, iterations=1)  # fine strands at the edge
+    # small gaps between strands stay with the hair, and specks are dropped: islands of repaint inside the hair
+    # came back as pale flecks
+    holes = ndimage.binary_fill_holes(m) & ~m
+    lab, n = ndimage.label(holes)
+    if n:
+        sizes = ndimage.sum(holes, lab, range(1, n + 1))
+        m |= np.isin(lab, [i + 1 for i, z in enumerate(sizes) if z < 80])
+    m = _soft(m.astype(np.float32), 1.0) > 0.5
+    lab, n = ndimage.label(m)
+    if n:
+        sizes = ndimage.sum(m, lab, range(1, n + 1))
+        m = np.isin(lab, [i + 1 for i, z in enumerate(sizes) if z >= 150])
     return _soft(m.astype(np.float32), 1.2)
 
 
@@ -699,6 +723,11 @@ def main() -> None:
         row = [src]
         for pose in ("explain", "write"):
             if pose not in only:
+                continue
+            if pose == "write" and av not in ARMS_TOP:
+                # arms down, hands already below the frame: writing on the pad looks the same as resting, so the
+                # body stays and only the pen hand moves
+                print(av, "write skipped: arms already down", flush=True)
                 continue
             k = 0
             for strength in STRENGTHS[pose]:
