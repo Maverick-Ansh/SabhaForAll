@@ -54,14 +54,16 @@ IRA_EXTRA_TOOLS: list[dict] = [
             "description": (
                 "Run SOTA live web research & verified price comparison (multi-engine RRF + live page JSON-LD price extraction). "
                 "Automatically saves the full report, prices, and See Map into Sabha's Web Scout sidebar. "
-                "Use depth='quick' for fast answers (~10s) or 'deep' for 2-round gap-checked comparisons."
+                "Use depth='quick' for fast answers (~10s) or 'deep' for 2-round gap-checked comparisons. "
+                "depth='extended' is a long search (up to 8 waves, ~10 min) that runs on its own: you get a receipt "
+                "at once and the owner is told when it is done; use it when they ask for a thorough or long search."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "What to search or compare live on the web"},
                     "mode": {"type": "string", "enum": ["", "shopping", "tech", "news", "general"]},
-                    "depth": {"type": "string", "enum": ["quick", "deep"]},
+                    "depth": {"type": "string", "enum": ["quick", "deep", "extended"]},
                 },
                 "required": ["query"],
             },
@@ -472,7 +474,15 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any, progress=None) -> 
             if not q:
                 trace["ok"] = False
                 return "web_scout requires a non-empty query.", trace
-            depth = "deep" if str(args.get("depth") or "").lower() == "deep" else "quick"
+            depth = str(args.get("depth") or "").lower()
+            if depth == "extended" and getattr(hub, "scout_jobs", None) is not None:
+                job = hub.scout_jobs.start(q, mode=str(args.get("mode") or ""), source="ira")
+                trace["ref"] = {"tab": "ira", "scout_job_id": job["id"]}
+                trace["summary"] = f"Long search started ({job['id']}): up to 8 waves, ~10 min"
+                return (f"Started a long search `{job['id']}` on '{q}': it searches wave after wave until the web has "
+                        "nothing new, for up to about 10 minutes, and the owner is told here and on their phone when it "
+                        "is done. Tell them it is running; do not wait for it."), trace
+            depth = "deep" if depth in ("deep", "extended") else "quick"
             rec = await hub.web_research.run(
                 q,
                 mode=str(args.get("mode") or ""),
