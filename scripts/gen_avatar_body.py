@@ -670,6 +670,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--only", default="explain,write,hand")
     ap.add_argument("--no-repair", action="store_true", help="skip the second pass on the explaining hand")
+    ap.add_argument("--hand-seed", type=int, default=500, help="first pen-hand seed (another run: new hands)")
     ap.add_argument("--guides", action="store_true", help="only write the guides and masks (no GPU) to check them")
     ap.add_argument("--pick", default="", help="av:explain=i,write=j,hand=k;av2:... copy chosen candidates into the rig")
     a = ap.parse_args()
@@ -743,7 +744,7 @@ def main() -> None:
                     k += 1
         if "hand" in only:
             for i in range(a.n):
-                made = make_hand(pipe, sess, av, seed=500 + 1000 * i, steps=a.steps)
+                made = make_hand(pipe, sess, av, seed=a.hand_seed + 1000 * i, steps=a.steps)
                 if made is None:
                     print(av, "hand", i, "rejected: the cut-out is empty", flush=True)
                     continue
