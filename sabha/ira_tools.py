@@ -386,7 +386,33 @@ def _search_studies_sync(hub, query: str = "") -> tuple[str, dict]:
     return f"Saved Research Paper Studies ({len(matched)}):\n" + "\n".join(lines), {"count": len(matched)}
 
 
-async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict]:
+class _SubSteps:
+    """Progress inside one tool call, drawn as indented rows under it: each new phase finishes the last."""
+
+    def __init__(self, turn, parent: str):
+        self.turn, self.parent, self.n, self.cur = turn, parent, 0, None
+
+    def __call__(self, label: str, detail: dict | None = None) -> None:
+        self.close(True)
+        self.n += 1
+        self.cur = f"{self.parent}.{self.n}"
+        d = {k: v for k, v in (detail or {}).items() if k in ("phase", "round", "queries", "domains", "gap", "sources", "pages", "found")}
+        self.turn.step(self.cur, label, "running", kind="sub", parent=self.parent, detail=d or None)
+
+    def close(self, ok: bool) -> None:
+        if self.cur:
+            self.turn.step(self.cur, "", "succeeded" if ok else "failed")
+            self.cur = None
+
+
+def _sub_steps(turn, parent: str) -> _SubSteps:
+    reg = turn.__dict__.setdefault("_sub_steps", {})
+    if parent not in reg:
+        reg[parent] = _SubSteps(turn, parent)
+    return reg[parent]
+
+
+async def execute_ira_tool(ira_mgr, name: str, raw_args: Any, progress=None) -> tuple[str, dict]:
     """Execute one Ira tool safely and return (tool_output_text, trace_entry)."""
     args = _parse_args(raw_args)
     hub = ira_mgr.hub
@@ -430,6 +456,7 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
                 max_rounds=2 if depth == "deep" else 1,
                 owner_context=ira_mgr.memory.context_for(q, max_chars=700),
                 save=True,
+                progress_cb=progress,
             )
             st = rec.get("stats") or {}
             offers = rec.get("offers") or []
@@ -691,7 +718,10 @@ async def run_ira_agent_loop(
             fn = tc["function"]["name"]
             if turn is not None:
                 turn.step(tc["id"], tool_label(fn, tc["function"]["arguments"]), kind="tool", tool=fn)
-            out_txt, tr = await execute_ira_tool(ira_mgr, fn, tc["function"]["arguments"])
+            out_txt, tr = await execute_ira_tool(ira_mgr, fn, tc["function"]["arguments"],
+                                                 progress=_sub_steps(turn, tc["id"]) if turn is not None else None)
+            if turn is not None:
+                _sub_steps(turn, tc["id"]).close(bool(tr.get("ok", True)))
             traces.append(tr)
             if turn is not None and isinstance(tr.get("note"), dict):
                 note = tr.pop("note")

@@ -570,3 +570,12 @@ html.is-ira-full { overflow:hidden }
 .ira-full .ira-pad { right:2%; bottom:18%; width:min(34%,280px) }
 .ira-full .ira-pad-line { font-size:17px; line-height:24px }
 @media (prefers-reduced-motion: reduce) { .ira-pad,.ira-pad.is-in,.ira-pad.is-leaving { transform:none; transition:opacity .2s ease } .ira-pad-pen { animation:none } }
+/* phases inside a tool call (search angles, pages read): indented under the tool, with chips */
+.ira-trace-row[data-kind=sub] { padding-left:26px; font-size:11.5px; color:var(--ink-2) }
+.ira-trace-row[data-kind=sub] .ira-trace-glyph { transform:scale(.8) }
+.ira-trace-chips { grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:4px; margin:3px 0 1px }
+.ira-trace-chip { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:1px 7px; border-radius:999px; font-size:10.5px; line-height:16px; background:rgba(var(--av-a,167,139,250),.14); color:var(--ink-2); animation:ira-chip-in .28s ease both }
+.ira-trace-chip.is-site { background:rgba(45,212,191,.14) }
+.ira-trace-chip:nth-child(2) { animation-delay:.05s } .ira-trace-chip:nth-child(3) { animation-delay:.1s } .ira-trace-chip:nth-child(4) { animation-delay:.15s } .ira-trace-chip:nth-child(5) { animation-delay:.2s } .ira-trace-chip:nth-child(n+6) { animation-delay:.25s }
+@keyframes ira-chip-in { from { opacity:0; transform:translateY(3px) } to { opacity:1; transform:none } }
+@media (prefers-reduced-motion: reduce) { .ira-trace-chip { animation:none } }

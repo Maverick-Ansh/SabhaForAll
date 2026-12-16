@@ -382,6 +382,7 @@ class WebResearchManager:
         seed_queries: list[str] | None = None,
         save: bool = True,
         step_cb=None,
+        progress_cb=None,
     ) -> dict:
         t0 = time.time()
         q = " ".join((query or "").split())[:500]
@@ -393,12 +394,15 @@ class WebResearchManager:
         inferred_mode = mode_in if mode_in in ("shopping", "tech", "news", "general") else detect_mode(q)
         region = detect_region(q)
 
-        def step(msg: str) -> None:
-            if step_cb:
-                try:
-                    step_cb(msg)
-                except Exception:
-                    pass
+        def step(msg: str, **detail) -> None:
+            # step_cb gets the plain line (watches, logs); progress_cb also gets the structure the
+            # live walk-through draws: the angles searched, the sites read, the gap being chased.
+            for cb, args in ((step_cb, (msg,)), (progress_cb, (msg, detail))):
+                if cb:
+                    try:
+                        cb(*args)
+                    except Exception:
+                        pass
 
         # Demo mode: deterministic mock evidence so unit tests & --demo work offline
         if getattr(self.hub.cfg, "demo", False):
@@ -464,7 +468,8 @@ class WebResearchManager:
         for rd in range(1, max_rounds + 1):
             rounds_done = rd
             all_queries.extend(cur_queries)
-            step(f"Round {rd}/{max_rounds}: searching {len(cur_queries)} angles in parallel…")
+            step(f"Round {rd}/{max_rounds}: searching {len(cur_queries)} angles in parallel…",
+                 phase="search", round=rd, queries=list(cur_queries))
             sr = await asyncio.to_thread(
                 webtools.multi_search, cur_queries, mode=inferred_mode,
                 max_results=14 if rd == 1 else 8, per_engine=6, max_per_domain=2, gl=region,
@@ -482,7 +487,9 @@ class WebResearchManager:
             # Parallel live page reading (bypassing 6h cache, extracting JSON-LD prices + Jina JS fallback)
             fetch_n = (6 if depth == "deep" else 4) if rd == 1 else 4
             if new_urls:
-                step(f"Round {rd}/{max_rounds}: reading {min(fetch_n, len(new_urls))} live pages & extracting prices/facts…")
+                step(f"Round {rd}/{max_rounds}: reading {min(fetch_n, len(new_urls))} live pages & extracting prices/facts…",
+                     phase="read", round=rd, domains=[webtools.domain_of(u) for u in new_urls[:fetch_n]],
+                     found=len(all_results))
                 pages = await asyncio.to_thread(
                     webtools.fetch_pages_parallel, new_urls, fresh=True, max_pages=fetch_n, max_chars=5200,
                 )
@@ -520,6 +527,8 @@ class WebResearchManager:
             fqs = [str(x).strip()[:150] for x in (crit.get("follow_up_queries") or []) if str(x or "").strip()][:3]
             if not fqs:
                 break
+            step(f"Not enough yet: {short(gap, 90) or 'chasing what is missing'}", phase="gap", round=rd, gap=gap[:200],
+                 queries=fqs)
             cur_queries = fqs
 
         merged_offers = merge_offers(all_offers)
@@ -557,7 +566,9 @@ class WebResearchManager:
             for o in merged_offers[:12]
         )
 
-        step(f"Synthesizing verified report from {len(sources)} sources & {len(merged_offers)} offers…")
+        step(f"Synthesizing verified report from {len(sources)} sources & {len(merged_offers)} offers…",
+             phase="write", sources=len(sources), pages=sum(1 for p in fetched_pages.values() if p.get("ok")),
+             domains=list(dict.fromkeys(s["domain"] for s in sources))[:8])
         sys_p = SYNTH_SHOPPING if inferred_mode == "shopping" else SYNTH_GENERAL
         usr_p = (
             f"USER GOAL: {q}\n"

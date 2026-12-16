@@ -46,7 +46,9 @@ export function createTrace({ onStop, openRef } = {}) {
       const label = h('span.ira-trace-label');
       const time = h('span.ira-trace-time');
       const note = h('div.ira-trace-note');
-      const li = h('li.ira-trace-row', { 'data-kind': step.kind || 'step' }, glyph, label, time, note);
+      const attrs = { 'data-kind': step.kind || 'step' };
+      if (step.parent) attrs['data-parent'] = step.parent; // a phase inside a tool call (search angles, pages read)
+      const li = h('li.ira-trace-row', attrs, glyph, label, time, note);
       r = { li, glyph, label, time, note, since: performance.now() - (step.elapsed_ms || 0), state: '' };
       rows.set(step.step_id, r);
       list.append(li);
@@ -59,6 +61,18 @@ export function createTrace({ onStop, openRef } = {}) {
     if (step.elapsed_ms != null && step.state !== 'running') r.time.textContent = fmt(step.elapsed_ms);
     r.note.textContent = step.summary && step.state !== 'running' ? step.summary : '';
     r.note.hidden = !r.note.textContent;
+    if (step.detail && !r.chips) {
+      // What a long search is actually doing: the angles it is trying and the sites it is reading.
+      const d = step.detail;
+      const items = [
+        ...(d.queries || []).slice(0, 5).map((q) => h('span.ira-trace-chip.is-query', { title: q }, '“' + q + '”')),
+        ...(d.domains || []).slice(0, 6).map((x) => h('span.ira-trace-chip.is-site', null, x)),
+      ];
+      if (items.length) {
+        r.chips = h('div.ira-trace-chips', null, ...items);
+        r.li.append(r.chips);
+      }
+    }
     const ref = step.ref;
     if (ref && openRef && !r.link && (ref.web_scout_id || ref.task_id || ref.studio)) {
       r.link = h('button.ira-trace-link', { type: 'button', onclick: () => openRef(ref) }, 'Open');
