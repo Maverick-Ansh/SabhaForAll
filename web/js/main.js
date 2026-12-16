@@ -15,6 +15,7 @@ import { createCodex } from './codex.js';
 import { createIra } from './ira.js';
 import { createArchive } from './archive.js';
 import { createBoot } from './boot.js';
+import { createFloats } from './floats.js';
 import { openDrawer } from './drawer.js';
 import { openCrew } from './crew.js';
 import { openPalette } from './palette.js';
@@ -57,7 +58,8 @@ topbar = createTopbar({
 });
 const viewsEl = h('main.views', null, Object.values(views).map((v) => v.el));
 const bootStrip = createBoot();
-root.append(topbar.el, bootStrip.el, viewsEl, topbar.tabbar, archive.scrim, archive.drawer);
+const floats = createFloats({ views, getMode: () => mode });
+root.append(topbar.el, bootStrip.el, viewsEl, topbar.tabbar, archive.scrim, archive.drawer, floats.el);
 for (const [k, v] of Object.entries(views)) { v.el.hidden = true; v.el.dataset.view = k; }
 
 // Pressing the tab you are already on takes that page back to its top (the page and anything scrolled inside it).

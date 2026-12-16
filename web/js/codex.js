@@ -1336,7 +1336,15 @@ export function createCodex() {
       const localN = ln.n - off;
       const lineKey = `line:${ln.n}`;
       const lineNotes = notesList().filter((n) => n.scope === 'line' && n.global_line === ln.n);
-      const row = h('div', { class: 'cx-loc' + (match ? ' match' : '') + (lineNotes.length ? ' has-idea' : ''), style: { '--h': blk ? hueOf(blk.hue) : 'transparent' } });
+      const row = h('div', {
+        id: 'cx-loc-' + ln.n,
+        class: 'cx-loc' + (match ? ' match' : '') + (lineNotes.length ? ' has-idea' : ''),
+        'data-gline': String(ln.n),
+        'data-lline': String(localN),
+        'data-file': filePath || '',
+        'data-blk': blk ? blk.id : '',
+        style: { '--h': blk ? hueOf(blk.hue) : 'transparent' },
+      });
       const rail = h('div.cx-loc-rail');
       const num = h('div.cx-loc-num', null, String(localN));
       const noteBtn = h('button', {
@@ -1414,9 +1422,114 @@ export function createCodex() {
     await loadJob(id);
   }
 
+  function getContext() {
+    if (!art) {
+      const first = jobs && jobs[0];
+      return { jobId: first ? first.id : null, jobTitle: first ? first.title : '', subView, file: '', blockId: '', blockTitle: '', lineStart: null, globalLine: null, notesCount: (first && first.counts && first.counts.notes) || 0 };
+    }
+    let file = openFile || '';
+    let blockId = '';
+    let blockTitle = '';
+    let lineStart = null;
+    let globalLine = null;
+    if (subView === 'code' && active) {
+      const mr = mainCol.getBoundingClientRect();
+      const targetY = mr.top + Math.min(180, mr.height * 0.28);
+      const rows = workspace.querySelectorAll('.cx-loc');
+      let best = null, bestD = Infinity;
+      for (const r of rows) {
+        const rc = r.getBoundingClientRect();
+        if (rc.bottom < mr.top || rc.top > mr.bottom) continue;
+        const d = Math.abs(rc.top - targetY);
+        if (d < bestD) { bestD = d; best = r; }
+      }
+      if (best) {
+        if (best.dataset.file) file = best.dataset.file;
+        if (best.dataset.blk) blockId = best.dataset.blk;
+        if (best.dataset.lline) lineStart = Number(best.dataset.lline);
+        if (best.dataset.gline) globalLine = Number(best.dataset.gline);
+      }
+    }
+    if (!file && art.doc && art.doc.cells && art.doc.cells[0]) {
+      file = fileOfCell(art.doc.cells[0]);
+    }
+    if (blockId) {
+      const b = (art.blocks || []).find((x) => x.id === blockId);
+      if (b) blockTitle = b.title || '';
+    }
+    return {
+      jobId: art.id,
+      jobTitle: art.title || '',
+      subView,
+      file,
+      blockId,
+      blockTitle,
+      lineStart,
+      globalLine,
+      notesCount: (art.notes || []).length,
+    };
+  }
+
+  async function jumpToLocation(loc = {}) {
+    if (!art && selectedId) await loadJob(selectedId);
+    if (!art && jobs.length) await loadJob(jobs[0].id);
+    if (!art) return false;
+    const targetSub = loc.sub_view || loc.subView || 'code';
+    if (targetSub === 'see') {
+      subView = 'see';
+      renderWorkspace();
+      if (loc.block_id || loc.blockId) {
+        const bid = loc.block_id || loc.blockId;
+        setTimeout(() => { if (constellationInst && constellationInst.flyToNode) constellationInst.flyToNode(bid); }, 180);
+      }
+      return true;
+    }
+    if (['overview', 'relations', 'ideas'].includes(targetSub)) {
+      hideSee();
+      subView = targetSub;
+      renderWorkspace();
+      return true;
+    }
+    hideSee();
+    subView = 'code';
+    const bid = loc.block_id || loc.blockId || '';
+    let fp = loc.file || '';
+    let gline = loc.global_line || loc.globalLine || null;
+    if (!fp && bid) {
+      const b = (art.blocks || []).find((x) => x.id === bid);
+      if (b) {
+        fp = fileOfCell(cellOf(b.cell_index));
+        if (!gline) gline = b.start_line;
+      }
+    }
+    if (fp && isRepo()) openFile = fp;
+    if (bid) openBlk.add(bid);
+    if (!gline && loc.line && fp) {
+      const c = ((art.doc && art.doc.cells) || []).find((x) => fileOfCell(x) === fp);
+      if (c) gline = Number(loc.line) + (isRepo() ? c.start_line - 1 : 0);
+    }
+    renderWorkspace();
+    requestAnimationFrame(() => {
+      const target = (gline && document.getElementById('cx-loc-' + gline))
+        || (bid && document.getElementById('cx-blk-' + bid))
+        || workspace.querySelector('.cx-file-hd, .cx-cell');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('cx-flash');
+        setTimeout(() => target.classList.remove('cx-flash'), 2000);
+      }
+    });
+    return true;
+  }
+
+  async function refreshActiveJob() {
+    if (selectedId) await loadJob(selectedId);
+    await refreshList();
+  }
+
   function toTop() {
     mainCol.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  return { el, setActive, openJob, toTop };
+  return { el, setActive, openJob, toTop, getContext, jumpToLocation, refreshActiveJob };
 }

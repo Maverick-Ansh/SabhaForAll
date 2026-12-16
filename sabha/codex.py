@@ -2718,6 +2718,206 @@ class CodexManager:
         self.find_cache[key] = out
         return out
 
+    # ---------------------------------------------------------------- Agent Navigator & Floating Idea Assistant
+
+    async def navigate(self, cid: str, q: str, *, current_file: str = "") -> dict:
+        """Agent search & teleport: take the reader directly to the exact file, line, block, or sub-view."""
+        art = self.get_or_pull(cid)
+        q = " ".join((q or "").split())[:320]
+        if not q:
+            raise ApiError(400, "tell me where you want to go")
+        low = q.lower()
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        is_repo = doc.get("source_type") == "repo"
+        blocks = art.get("blocks") or []
+
+        # 1) Direct sub-view jump ("open see everything", "show relations", "go to overview", "open ideas")
+        want_see = bool(re.search(r"\b(see\s*everything|constellation|graph|map\s+view)\b", low))
+        if re.search(r"^\s*(?:go\s+to|open|show|take\s+me\s+to)?\s*(?:the\s+)?(overview|systems?)\s*$", low):
+            return {"reply": "Opening Overview (systems).", "action": {"type": "switch_view", "sub_view": "overview"}, "hits": []}
+        if re.search(r"^\s*(?:go\s+to|open|show|take\s+me\s+to)?\s*(?:the\s+)?(relations?|links?)\s*$", low):
+            return {"reply": "Opening Relations.", "action": {"type": "switch_view", "sub_view": "relations"}, "hits": []}
+        if re.search(r"^\s*(?:go\s+to|open|show|take\s+me\s+to)?\s*(?:the\s+)?(ideas?|notes?|marked\s+doc)\s*$", low):
+            return {"reply": "Opening Ideas & Frontier Marked Doc.", "action": {"type": "switch_view", "sub_view": "ideas"}, "hits": []}
+        if re.search(r"^\s*(?:go\s+to|open|show|take\s+me\s+to)?\s*(?:the\s+)?(see\s*everything|graph|map)\s*$", low):
+            return {"reply": "Opening SeeEverything map.", "action": {"type": "switch_view", "sub_view": "see"}, "hits": []}
+
+        # 2) Direct file + optional line match (e.g. "study.js line 140", "take me to sabha/codex.py:1140")
+        line_m = re.search(r"(?:line\s+|#l|:l?|\bl)(\d{1,6})\b", low)
+        wanted_line = int(line_m.group(1)) if line_m else None
+        file_tokens = [t.strip("`'\",()[]") for t in re.findall(r"[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,8}", q)]
+        if file_tokens or (wanted_line is not None and current_file):
+            matched_cell = None
+            if file_tokens:
+                cand_paths = [(c, (c.get("path") or c.get("label") or "")) for c in cells]
+                for tok in file_tokens:
+                    tl = tok.lower()
+                    matched_cell = next((c for c, p in cand_paths if p.lower() == tl), None)
+                    if matched_cell is None:
+                        matched_cell = next((c for c, p in cand_paths if p.lower().endswith("/" + tl) or p.lower().endswith(tl)), None)
+                    if matched_cell is None:
+                        matched_cell = next((c for c, p in cand_paths if tl in p.lower()), None)
+                    if matched_cell is not None:
+                        break
+            elif current_file:
+                matched_cell = next((c for c in cells if (c.get("path") or c.get("label")) == current_file), None)
+            if matched_cell is not None:
+                fp = matched_cell.get("path") or matched_cell.get("label") or ""
+                off = (matched_cell["start_line"] - 1) if is_repo else 0
+                local_line = wanted_line if wanted_line is not None else 1
+                max_local = max(1, len(matched_cell.get("lines") or []))
+                local_line = max(1, min(max_local, local_line))
+                gline = local_line + off
+                blk = next((b for b in blocks if b["start_line"] <= gline <= b["end_line"]), None)
+                sub = "see" if (want_see and blk) else "code"
+                return {
+                    "reply": f"Taking you to `{fp}`" + (f" · L{local_line}" if wanted_line else "") + (f" ({blk['id']} {blk['title']})" if blk else "") + ".",
+                    "action": {
+                        "type": "jump_line" if wanted_line else "jump_file",
+                        "sub_view": sub,
+                        "file": fp,
+                        "line": local_line,
+                        "global_line": gline,
+                        "block_id": blk["id"] if blk else "",
+                    },
+                    "hits": ([{
+                        "block_id": blk["id"], "title": blk["title"], "file": fp, "line": local_line,
+                        "global_line": gline, "why": blk.get("core_purpose") or "", "where": f"{fp} · L{local_line}",
+                    }] if blk else []),
+                }
+
+        # 3) Semantic AI Agent search across all blocks + pinpoint best matching line inside the top block
+        if not blocks:
+            return {"reply": "Blocks are still being mapped — try naming a file directly (e.g. `codex.py`).", "action": None, "hits": []}
+        res = await self.find(cid, q)
+        by_id = {b["id"]: b for b in blocks}
+        cells_by_idx = {c["index"]: c for c in cells}
+        q_words = [w for w in re.findall(r"[a-z0-9_]+", low) if len(w) >= 3 and w not in FIND_STOP]
+
+        def pinpoint(b: dict) -> tuple[str, int, int]:
+            c = cells_by_idx.get(b["cell_index"])
+            fp = (c.get("path") or c.get("label")) if c else b.get("cell_label", "").split(" · ")[0]
+            off = (c["start_line"] - 1) if (c and is_repo) else 0
+            best_g = b["start_line"]
+            if c and q_words:
+                best_sc = 0
+                c_lines = c.get("lines") or []
+                c_start = c.get("start_line") or 1
+                lo_i = max(0, b["start_line"] - c_start)
+                hi_i = min(len(c_lines), b["end_line"] - c_start + 1)
+                for ln in c_lines[lo_i:hi_i]:
+                    lt = ln["text"].lower()
+                    sc = sum(1 for w in q_words if w in lt)
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_g = ln["n"]
+            return fp, max(1, best_g - off), best_g
+
+        nav_hits = []
+        for h_item in (res.get("hits") or [])[:6]:
+            b = by_id.get(h_item.get("id"))
+            if not b:
+                continue
+            fp, loc_l, glob_l = pinpoint(b)
+            nav_hits.append({
+                "block_id": b["id"],
+                "title": b.get("title") or h_item.get("title") or b["id"],
+                "file": fp,
+                "line": loc_l,
+                "global_line": glob_l,
+                "why": h_item.get("why") or b.get("core_purpose") or "",
+                "where": f"{fp} · L{loc_l}",
+            })
+        if not nav_hits:
+            return {
+                "reply": res.get("answer") or "I couldn't find a matching spot in this codebase. Try naming a function, feature, or filename.",
+                "action": None,
+                "hits": [],
+            }
+        top = nav_hits[0]
+        sub = "see" if want_see else "code"
+        reply = res.get("answer") or f"Taking you to `{top['file']}` · L{top['line']} ({top['block_id']} {top['title']})."
+        return {
+            "reply": reply,
+            "action": {
+                "type": "jump_block",
+                "sub_view": sub,
+                "file": top["file"],
+                "line": top["line"],
+                "global_line": top["global_line"],
+                "block_id": top["block_id"],
+            },
+            "hits": nav_hits,
+        }
+
+    async def idea_assist(self, cid: str, body: dict) -> dict:
+        """Floating Idea Scribe: listens to spoken/typed thoughts, optionally cleans & classifies them with AI, and saves anchored to the codebase."""
+        art = self.jobs.get(cid)
+        if art is None:
+            art = self.get_or_pull(cid)
+            art = self.jobs[cid]
+        raw = str(body.get("raw") or body.get("text") or "").strip()
+        if not raw:
+            raise ApiError(400, "say or type an idea first")
+        polish = body.get("polish", True) is not False
+        forced_kind = str(body.get("kind") or "").strip().lower()
+        if forced_kind not in ("idea", "change", "bug", "question"):
+            forced_kind = ""
+        text_out = raw
+        kind_out = forced_kind or "idea"
+
+        if not forced_kind:
+            rl = raw.lower()
+            if any(k in rl for k in ("bug", "broken", "crash", "fix ", "doesn't work", "fails", "error")):
+                kind_out = "bug"
+            elif rl.endswith("?") or rl.startswith(("why ", "how ", "what ", "does ", "is ")):
+                kind_out = "question"
+            elif any(k in rl for k in ("change", "replace", "remove", "add ", "make it", "switch", "refactor", "move ", "update ")):
+                kind_out = "change"
+
+        demo = self.hub.cfg.demo or self._all_mock()
+        ai_reply = ""
+        if polish and not demo:
+            seats = self._seat_models()
+            model = seats.get("reader") or seats.get("deep")
+            if model and model.get("status") != "starting":
+                file_ctx = str(body.get("file") or "").strip()
+                blk_ctx = str(body.get("block_id") or "").strip()
+                sys_p = (
+                    "You are Sabha's Idea Scribe, a tiny note-taking assistant helping a developer record ideas "
+                    "while reading a codebase. Clean up spoken filler words and turn their note into a crisp, "
+                    "faithful, actionable engineering note WITHOUT inventing requirements they did not mention. "
+                    "Reply ONLY with JSON: {\"text\": \"...\", \"kind\": \"idea|change|bug|question\", \"reply\": \"short 8-14 word confirmation\"}."
+                )
+                usr_p = (
+                    f"Codebase: {art.get('title') or ''}\n"
+                    f"Location: {file_ctx or '(general)'} {blk_ctx}\n"
+                    f"Developer said/wrote:\n{raw[:2000]}"
+                )
+                parsed = await self._call(art, "line_explainer", sys_p, usr_p, 320, borrow=True, seat="reader")
+                if isinstance(parsed, dict) and str(parsed.get("text") or "").strip():
+                    text_out = str(parsed["text"]).strip()[:6000]
+                    if not forced_kind and str(parsed.get("kind") or "").lower() in ("idea", "change", "bug", "question"):
+                        kind_out = str(parsed["kind"]).lower()
+                    ai_reply = str(parsed.get("reply") or "").strip()[:160]
+
+        note = self.add_note(cid, {
+            "scope": body.get("scope") or ("line" if body.get("global_line") or body.get("line_start") else "block" if body.get("block_id") else "file" if body.get("file") else "codebase"),
+            "kind": kind_out,
+            "file": body.get("file") or "",
+            "line_start": body.get("line_start"),
+            "line_end": body.get("line_end"),
+            "global_line": body.get("global_line"),
+            "block_id": body.get("block_id") or "",
+            "text": text_out,
+        })
+        loc = note.get("file") or art.get("title") or "codebase"
+        if note.get("line_start") is not None:
+            loc += f" · L{note['line_start']}"
+        reply = ai_reply or f"Saved [{kind_out.upper()}] on {loc}."
+        return {"note": note, "assistant_reply": reply, "total_notes": len(art.get("notes") or [])}
+
     # ---------------------------------------------------------------- explain more files, line by line, on demand
 
     def _explain_total(self, art: dict) -> int:
@@ -2846,6 +3046,18 @@ def add_routes(router, hub_of, body_of) -> None:
         b = await body_of(request)
         return web.json_response(await cx(request).find(request.match_info["id"], str(b.get("q") or "")))
 
+    async def codex_navigate(request):
+        b = await body_of(request)
+        return web.json_response(await cx(request).navigate(
+            request.match_info["id"],
+            str(b.get("q") or ""),
+            current_file=str(b.get("current_file") or ""),
+        ))
+
+    async def codex_idea_assist(request):
+        b = await body_of(request)
+        return web.json_response(await cx(request).idea_assist(request.match_info["id"], b), status=201)
+
     async def codex_explain(request):
         b = await body_of(request)
         return web.json_response(cx(request).explain_cells(request.match_info["id"], b.get("cells") or []))
@@ -2948,6 +3160,8 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/codex/{id}/stop", codex_stop)
     router.add_post("/api/codex/{id}/resume", codex_resume)
     router.add_post("/api/codex/{id}/find", codex_find)
+    router.add_post("/api/codex/{id}/navigate", codex_navigate)
+    router.add_post("/api/codex/{id}/idea-assist", codex_idea_assist)
     router.add_post("/api/codex/{id}/remap", codex_remap)
     router.add_post("/api/codex/{id}/explain", codex_explain)
     router.add_post("/api/codex/{id}/explanations/clear", codex_clear_explanations)

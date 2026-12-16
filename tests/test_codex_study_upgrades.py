@@ -218,6 +218,24 @@ def live_hub_e2e() -> None:
         notes_now = req(base, "GET", f"/api/codex/{cid}/notes")["notes"]
         check("ideas: delete note removes only that note", len(notes_now) == 1 and notes_now[0]["id"] == n1["id"])
 
+        # 2b) Agent Navigator (direct view, direct line, semantic search) & Floating Idea Scribe
+        nav_see = req(base, "POST", f"/api/codex/{cid}/navigate", {"q": "open see everything"})
+        check("navigate: direct sub-view switch", nav_see.get("action", {}).get("sub_view") == "see")
+        nav_line = req(base, "POST", f"/api/codex/{cid}/navigate", {"q": "take me to line 4", "current_file": art["doc"]["cells"][0]["label"]})
+        check("navigate: direct line jump", nav_line.get("action", {}).get("line") == 4 and nav_line.get("action", {}).get("global_line") == 4)
+        nav_sem = req(base, "POST", f"/api/codex/{cid}/navigate", {"q": "where is attention scale computed?"})
+        check("navigate: semantic jump returns action + hits",
+              bool(nav_sem.get("action")) and len(nav_sem.get("hits") or []) >= 1 and nav_sem["action"].get("block_id") == first_blk["id"])
+        assist = req(base, "POST", f"/api/codex/{cid}/idea-assist", {
+            "raw": "We should fix the bug when q is empty so sqrt doesn't divide by zero",
+            "file": art["doc"]["cells"][0]["label"],
+            "line_start": 4,
+            "global_line": 4,
+            "block_id": first_blk["id"],
+        })
+        check("idea-assist: classifies bug and saves anchored note",
+              assist.get("note", {}).get("kind") == "bug" and assist.get("total_notes") == 2 and bool(assist.get("assistant_reply")))
+
         # 3) Remove code explanations
         clr = req(base, "POST", f"/api/codex/{cid}/explanations/clear", {})
         art_clr = req(base, "GET", f"/api/codex/{cid}")
