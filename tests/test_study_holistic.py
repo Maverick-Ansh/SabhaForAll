@@ -204,6 +204,49 @@ def unit_tests() -> None:
     check("pdf math spans: reconstructs o_{t+1} and \\mathbb{R}^{d_{\\mathrm{LLM}}}",
           "$o_{t+1}$" in ltxt and "\\mathbb{R}^{d_{\\mathrm{LLM}}}" in ltxt, repr(ltxt))
 
+    # 5) Stress-test regression cases: accents, braces, Unicode math, sqrt, adjacent digits, citations, currency, hyphens
+    ema_line = {
+        "spans": [
+            {"font": "Times", "size": 10.0, "origin": (50.0, 100.0), "text": "target encoders ("},
+            {"font": "CMR10", "size": 10.0, "origin": (120.0, 100.0), "text": "¯"},
+            {"font": "CMMI10", "size": 10.0, "origin": (121.0, 100.0), "text": "θ"},
+            {"font": "CMSY10", "size": 10.0, "origin": (128.0, 100.0), "text": "←"},
+            {"font": "CMMI10", "size": 10.0, "origin": (140.0, 100.0), "text": "τ"},
+            {"font": "CMR10", "size": 10.0, "origin": (146.0, 100.0), "text": "¯"},
+            {"font": "CMMI10", "size": 10.0, "origin": (147.0, 100.0), "text": "θ"},
+            {"font": "CMR10", "size": 10.0, "origin": (155.0, 100.0), "text": "+(1"},
+            {"font": "CMSY10", "size": 10.0, "origin": (170.0, 100.0), "text": "−"},
+            {"font": "CMMI10", "size": 10.0, "origin": (176.0, 100.0), "text": "τ"},
+            {"font": "CMR10", "size": 10.0, "origin": (182.0, 100.0), "text": ")"},
+            {"font": "CMMI10", "size": 10.0, "origin": (186.0, 100.0), "text": "θ"},
+            {"font": "Times", "size": 10.0, "origin": (194.0, 100.0), "text": ", as in I-JEPA)"},
+        ]
+    }
+    ema_txt = study_docs._sanitize_para_math(study_docs._reconstruct_line_math(ema_line)[0])
+    check("pdf math accents: folds ¯θ into \\bar{\\theta} cleanly",
+          r"\bar{\theta}" in ema_txt and "¯" not in ema_txt and ema_txt.count("$") == 2, repr(ema_txt))
+
+    san_cases = [
+        ("conv 3$\\times$3 filters", "$3 \\times 3$"),
+        ("map ($\\mathcal{E}_{\\theta}(o) \\equiv$0) cleanly", "$\\mathcal{E}_{\\theta}(o) \\equiv 0$"),
+        ("cite [RWC$^{+}$19] and [DGV$^{+}$17]", "[RWC+19]"),
+        ("noise x$_{0} \\sim \\mathcal{N}($0, I)", "$x_{0} \\sim \\mathcal{N}(0, I)$"),
+        ("inv ($\\Delta \\mathbf{A}$)$^{-}$1 done", "$(\\Delta \\mathbf{A})^{-1}$"),
+        ("root $√¯\\alpha_{t}$ and $√1 - ¯\\alpha_{t}$", "\\sqrt{\\bar{\\alpha}_{t}}"),
+        ("braces $\\{x_{1}, x_{2}$ and $W_{i}}$", r"\}"),
+    ]
+    for raw_s, expected_sub in san_cases:
+        got_s = study_docs._sanitize_para_math(raw_s)
+        check(f"sanitize math: {raw_s[:28]}", expected_sub in got_s, repr(got_s))
+
+    mamba_tex = study_docs._tex_escape_math("Δ𝑨𝑁", "Times")
+    check("unicode math alnum: converts 𝑨 to \\mathbf{A} and 𝑁 to N",
+          r"\mathbf{A}" in mamba_tex and "N" in mamba_tex and "𝑨" not in mamba_tex, repr(mamba_tex))
+
+    dehyph = study_docs._clean_text("second-order co- \nvariance and storage- \nand compute-bound")
+    check("clean text: de-hyphenates co-variance while preserving storage- and",
+          "covariance" in dehyph and "storage-\nand" in dehyph, repr(dehyph))
+
 
 def live_auth_hub_e2e() -> None:
     token = "tok_test_holistic_9911"

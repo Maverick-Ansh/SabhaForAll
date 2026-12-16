@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import statistics
+import unicodedata
 import urllib.parse
 import zipfile
 from collections import Counter
@@ -60,16 +61,42 @@ _UNICODE_TO_TEX = {
     "υ": r"\upsilon ", "φ": r"\varphi ", "ϕ": r"\phi ", "χ": r"\chi ", "ψ": r"\psi ", "ω": r"\omega ",
     "Γ": r"\Gamma ", "Δ": r"\Delta ", "Θ": r"\Theta ", "Λ": r"\Lambda ", "Ξ": r"\Xi ",
     "Π": r"\Pi ", "Σ": r"\Sigma ", "Φ": r"\Phi ", "Ψ": r"\Psi ", "Ω": r"\Omega ",
+    "ℝ": r"\mathbb{R}", "𝔼": r"\mathbb{E}", "ℤ": r"\mathbb{Z}", "ℕ": r"\mathbb{N}",
+    "ℂ": r"\mathbb{C}", "ℚ": r"\mathbb{Q}", "ℙ": r"\mathbb{P}",
     "≤": r"\le ", "≥": r"\ge ", "≠": r"\neq ", "≈": r"\approx ", "≡": r"\equiv ",
+    "≃": r"\simeq ", "≅": r"\cong ", "≪": r"\ll ", "≫": r"\gg ",
     "∈": r"\in ", "∉": r"\notin ", "⊂": r"\subset ", "⊆": r"\subseteq ", "∪": r"\cup ", "∩": r"\cap ",
-    "·": r"\cdot ", "×": r"\times ", "±": r"\pm ", "∓": r"\mp ", "÷": r"\div ",
-    "→": r"\to ", "←": r"\leftarrow ", "⇒": r"\Rightarrow ", "⇔": r"\Leftrightarrow ", "↦": r"\mapsto ",
+    "·": r"\cdot ", "∙": r"\cdot ", "×": r"\times ", "±": r"\pm ", "∓": r"\mp ", "÷": r"\div ",
+    "→": r"\to ", "←": r"\leftarrow ", "↔": r"\leftrightarrow ",
+    "⇒": r"\Rightarrow ", "⇐": r"\Leftarrow ", "⇔": r"\Leftrightarrow ", "↦": r"\mapsto ",
     "∞": r"\infty ", "∇": r"\nabla ", "∂": r"\partial ", "∀": r"\forall ", "∃": r"\exists ",
-    "∑": r"\sum ", "∏": r"\prod ", "∫": r"\int ", "∥": r"\| ", "⊥": r"\perp ", "∼": r"\sim ",
-    "∝": r"\propto ", "∘": r"\circ ", "⊗": r"\otimes ", "⊕": r"\oplus ", "−": "-",
-    "⟨": r"\langle ", "⟩": r"\rangle ", "ℓ": r"\ell ", "∅": r"\emptyset ",
+    "∑": r"\sum ", "∏": r"\prod ", "∫": r"\int ", "∥": r"\| ", "⊥": r"\perp ", "⊤": r"\top ",
+    "∼": r"\sim ", "∝": r"\propto ", "∘": r"\circ ", "⊗": r"\otimes ", "⊕": r"\oplus ",
+    "⊙": r"\odot ", "−": "-", "∗": "*", "′": "'", "″": "''",
+    "¬": r"\neg ", "∧": r"\wedge ", "∨": r"\vee ", "⋯": r"\cdots ",
+    "⟨": r"\langle ", "⟩": r"\rangle ", "⌊": r"\lfloor ", "⌋": r"\rfloor ",
+    "⌈": r"\lceil ", "⌉": r"\rceil ", "ℓ": r"\ell ", "∅": r"\emptyset ", "△": r"\triangle ",
 }
-_MATH_SYM_SET = frozenset(_UNICODE_TO_TEX.keys()) | frozenset("=<>|")
+_MATH_SYM_SET = frozenset(_UNICODE_TO_TEX.keys()) | frozenset("=<>|√")
+_ACCENT_PREFIX = {"¯": "bar", "ˆ": "hat", "˜": "tilde", "˙": "dot", "¨": "ddot", "ˇ": "check"}
+_ACCENT_COMB = {
+    "\u0304": "bar", "\u0302": "hat", "\u0303": "tilde",
+    "\u0307": "dot", "\u0308": "ddot", "\u030c": "check", "\u20d7": "vec",
+}
+_ACCENT_CHARS = frozenset(_ACCENT_PREFIX.keys()) | frozenset(_ACCENT_COMB.keys())
+_MATH_OP_WORDS = frozenset((
+    "log", "exp", "sin", "cos", "tan", "min", "max", "arg", "det", "dim",
+    "lim", "inf", "sup", "Pr", "gcd", "ker", "deg", "hom", "ln",
+))
+_NAKED_TEX_RE = re.compile(
+    r"\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|"
+    r"sigma|tau|upsilon|varphi|phi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Phi|Psi|Omega|"
+    r"mathcal|mathbb|mathrm|mathbf|boldsymbol|mathfrak|bar|hat|tilde|dot|ddot|check|vec|sqrt|frac|"
+    r"times|cdot|approx|equiv|simeq|cong|le|ge|neq|ll|gg|sim|in|notin|to|leftarrow|leftrightarrow|"
+    r"Rightarrow|Leftarrow|Leftrightarrow|mapsto|sum|prod|int|nabla|partial|infty|forall|exists|ell|"
+    r"top|perp|otimes|oplus|odot|circ|propto|langle|rangle|lfloor|rfloor|lceil|rceil|subset|subseteq|"
+    r"cup|cap|pm|mp|div|neg|wedge|vee|ldots|cdots|emptyset|triangle)\b(?:\{[^{}]*\})?"
+)
 
 _CAPTION_RE = re.compile(
     r"^\s*(?:Fig(?:ure|\.)?|Scheme|Chart|Diagram|Plate|Exhibit)\s*(\d+[A-Za-z]?)\s*(?:[:.\-–—]|\s|$)",
@@ -108,18 +135,46 @@ def _fix_ligatures(t: str) -> str:
 
 def _clean_text(t: str) -> str:
     t = _fix_ligatures(t)
-    # De-hyphenate soft line breaks common in two-column PDFs (e.g., "trans-\nformer" -> "transformer")
-    t = re.sub(r"([A-Za-z]{2,})-\n([a-z]{2,})", r"\1\2", t)
     t = re.sub(r"[ \t\f]+", " ", t)
     t = re.sub(r" ?\n ?", "\n", t)
+    # De-hyphenate soft line breaks common in two-column PDFs (e.g., "co-\nvariance" -> "covariance"),
+    # while keeping coordinated phrases like "storage-\nand compute-bound".
+    t = re.sub(
+        r"([A-Za-z]{2,})-\n(?!(?:and|or|nor|to|of|in|for|with|as|at|by|on|from)\b)([a-z]{2,})",
+        r"\1\2",
+        t,
+    )
     return t.strip()
+
+
+def _is_unicode_math_alnum(ch: str) -> bool:
+    o = ord(ch)
+    return 0x1D400 <= o <= 0x1D7FF
+
+
+def _unicode_math_alnum_to_tex(ch: str) -> str:
+    base = unicodedata.normalize("NFKC", ch)
+    name = unicodedata.name(ch, "")
+    if len(base) == 1 and base in _UNICODE_TO_TEX:
+        base_tex = _UNICODE_TO_TEX[base].strip()
+        return f"\\boldsymbol{{{base_tex}}}" if "BOLD" in name else (base_tex + " ")
+    if "DOUBLE-STRUCK" in name:
+        return f"\\mathbb{{{base}}}"
+    if "SCRIPT" in name:
+        return f"\\mathcal{{{base}}}"
+    if "FRAKTUR" in name:
+        return f"\\mathfrak{{{base}}}"
+    if "BOLD" in name:
+        return f"\\mathbf{{{base}}}"
+    return base
 
 
 def _span_is_math(font: str, text: str) -> bool:
     if _MATH_FONT_RE.search(font):
         return True
-    if any(ch in _UNICODE_TO_TEX for ch in text):
-        return True
+    for ch in text:
+        if ch in _UNICODE_TO_TEX or ch == "√" or ch in _ACCENT_CHARS or _is_unicode_math_alnum(ch):
+            return True
     return False
 
 
@@ -127,27 +182,260 @@ def _tex_escape_math(text: str, font: str) -> str:
     """Translate a single PDF math span into clean KaTeX LaTeX."""
     s = _fix_ligatures(text)
     f_up = font.upper()
-    if "MSBM" in f_up:
-        return re.sub(r"[A-Z]", lambda m: f"\\mathbb{{{m.group(0)}}}", s)
-    if "CMSY" in f_up:
-        s = re.sub(r"[A-Z]", lambda m: f"\\mathcal{{{m.group(0)}}}", s)
-    out = []
+    is_msbm = "MSBM" in f_up
+    is_cmsy = "CMSY" in f_up
+    # Multi-letter upright words in CMR (e.g. "serial", "step", "LLM", "float", "log")
+    if _CMR_FONT_RE.search(font) and not is_msbm and not is_cmsy and re.fullmatch(r"\s*[A-Za-z]{2,12}\s*", s):
+        w = s.strip()
+        return f"\\{w} " if w in _MATH_OP_WORDS else f"\\mathrm{{{w}}}"
+    out: list[str] = []
     for ch in s:
-        if ch in _UNICODE_TO_TEX:
+        if is_msbm and "A" <= ch <= "Z":
+            out.append(f"\\mathbb{{{ch}}}")
+        elif is_cmsy and "A" <= ch <= "Z":
+            out.append(f"\\mathcal{{{ch}}}")
+        elif _is_unicode_math_alnum(ch):
+            out.append(_unicode_math_alnum_to_tex(ch))
+        elif ch in _UNICODE_TO_TEX:
             out.append(_UNICODE_TO_TEX[ch])
+        elif ch == "{":
+            out.append(r"\{")
+        elif ch == "}":
+            out.append(r"\}")
         elif ch == "$":
             out.append(r"\$")
+        elif ch == "%":
+            out.append(r"\%")
+        elif ch == "#":
+            out.append(r"\#")
+        elif ch == "&":
+            out.append(r"\&")
+        elif ch == "\\":
+            out.append(r"\backslash ")
+        elif ch == "…":
+            out.append(r"\ldots ")
         else:
             out.append(ch)
-    res = "".join(out)
-    # Multi-letter upright words in CMR (e.g. "serial", "step", "LLM", "float", "log")
-    if _CMR_FONT_RE.search(font) and re.fullmatch(r"\s*[A-Za-z]{2,12}\s*", res):
-        w = res.strip()
-        if w in ("log", "exp", "sin", "cos", "min", "max", "arg", "det", "dim", "lim", "inf", "sup", "Pr"):
-            res = f"\\{w} "
+    return "".join(out)
+
+
+_TEX_ATOM = r"(?:\\(?:mathbf|mathcal|mathbb|mathrm|boldsymbol|mathfrak|bar|hat|tilde|dot|ddot|check|vec)\{[^{}]+\}|\\[A-Za-z]+|[A-Za-z0-9])"
+
+
+def _balance_tex_braces(tex: str) -> str:
+    """Guarantee every unescaped `{` and `}` inside a KaTeX expression is balanced."""
+    out: list[str] = []
+    depth = 0
+    i = 0
+    n = len(tex)
+    while i < n:
+        ch = tex[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(tex[i:i + 2])
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+            out.append(ch)
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                out.append(ch)
+            else:
+                out.append(r"\}")
         else:
-            res = f"\\mathrm{{{w}}}"
-    return res
+            out.append(ch)
+        i += 1
+    if depth > 0:
+        out.append("}" * depth)
+    return "".join(out)
+
+
+def _fold_math_tex(tex: str) -> str:
+    """Fold PDF spacing/combining accents, square roots, and brace imbalances inside a math run."""
+    if not tex:
+        return ""
+    # 1. Combining accent marks after a token (e.g. \theta\u0304 -> \bar{\theta})
+    for mark, cmd in _ACCENT_COMB.items():
+        if mark in tex:
+            tex = re.sub(
+                rf"({_TEX_ATOM})\s*{re.escape(mark)}",
+                lambda m, c=cmd: f"\\{c}{{{m.group(1).strip()}}}",
+                tex,
+            )
+            tex = tex.replace(mark, "")
+    # 2. Prefix spacing accents before a token (e.g. ¯\theta -> \bar{\theta}, ˆz -> \hat{z})
+    for glyph, cmd in _ACCENT_PREFIX.items():
+        if glyph in tex:
+            tex = re.sub(
+                rf"{re.escape(glyph)}\s*({_TEX_ATOM})",
+                lambda m, c=cmd: f"\\{c}{{{m.group(1).strip()}}}",
+                tex,
+            )
+            tex = tex.replace(glyph, "")
+    # 3. Square roots (e.g. √\bar{\alpha}_t -> \sqrt{\bar{\alpha}_t}, √1 - \bar{\alpha}_t -> \sqrt{1 - \bar{\alpha}_t})
+    if "√" in tex:
+        tex = re.sub(r"√\s*\(([^()]+)\)", lambda m: f"\\sqrt{{{m.group(1).strip()}}}", tex)
+        tex = re.sub(
+            rf"√\s*(\d+\s*[+-]\s*{_TEX_ATOM}(?:_\{{\S+?\}}|_[A-Za-z0-9]|\^\{{[^{{}}]+\}}|\^[A-Za-z0-9])*)",
+            lambda m: f"\\sqrt{{{m.group(1).strip()}}}",
+            tex,
+        )
+        tex = re.sub(
+            rf"√\s*({_TEX_ATOM}(?:_\{{[^{{}}]+\}}|_[A-Za-z0-9]|\^\{{[^{{}}]+\}}|\^[A-Za-z0-9])*)",
+            lambda m: f"\\sqrt{{{m.group(1).strip()}}}",
+            tex,
+        )
+        tex = tex.replace("√", r"\sqrt{}")
+    # 4. Clean whitespace, balance braces, strip trailing lone backslash
+    tex = re.sub(r"\s+", " ", tex).strip()
+    tex = _balance_tex_braces(tex)
+    while tex.endswith("\\") and not tex.endswith("\\\\"):
+        tex = tex[:-1].rstrip()
+    return tex
+
+
+def _sanitize_para_math(text: str) -> str:
+    """Enforce clean, KaTeX-safe inline math invariants on every extracted paragraph."""
+    if not text:
+        return text
+    t = text
+    # 1. Keep BibTeX alpha citations like [RWC$^{+}$19] as plain text [RWC+19]
+    t = re.sub(r"\[([A-Z]{2,6})\$\^\{\+\}\$(\d{2}[a-z]?)\]", r"[\1+\2]", t)
+    # 2. Merge detached negative/positive exponent digit like ($x$)$^{-}$1 -> ($x$)$^{-1}$
+    t = re.sub(r"\$\^\{([+-])\}\$\s*(\d+)", r"$^{\1\2}$", t)
+    # 3. Absorb touching left/right digits & single variables across `$` boundaries (2 passes)
+    for _ in range(2):
+        # Left absorb: 3$\times$ -> $3 \times$, x$_{0}$ -> $x_{0}$, 10$^{-4}$ -> $10^{-4}$
+        t = re.sub(
+            r"(?<![A-Za-z0-9\\$])(\d+(?:\.\d+)?|[A-Za-z])\$([_\^])",
+            r"$\1\2",
+            t,
+        )
+        t = re.sub(
+            r"(?<![A-Za-z0-9\\$])(\d+(?:\.\d+)?|[A-Za-z])\$(\\(?:times|cdot|pm|mp|div|le|ge|neq|approx|equiv|sim|in|notin|to|leftarrow|mapsto|subset|subseteq)\b|[=<>])",
+            r"$\1 \2",
+            t,
+        )
+        # Right absorb: \times$3 -> \times 3$, \equiv$0 -> \equiv 0$, \approx$10-100 -> \approx 10-100$
+        t = re.sub(
+            r"(\\(?:times|cdot|pm|mp|div|le|ge|neq|approx|equiv|sim|in|notin|to|leftarrow|mapsto|subset|subseteq)|[=<>+\-,])\$\s*(\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?)(?![A-Za-z])",
+            r"\1 \2$",
+            t,
+        )
+        # Right absorb short math tuple after open paren inside math: \mathcal{N}($0, I) -> \mathcal{N}(0, I)$
+        t = re.sub(
+            r"\(\$\s*([0-9A-Za-z](?:[\s,;0-9A-Za-z+\-*/|]{0,16}))\)",
+            lambda m: f"({m.group(1).strip()})$" if not re.search(r"[A-Za-z]{3,}", m.group(1)) else m.group(0),
+            t,
+        )
+        # Merge adjacent inline math spans separated only by short math connectors
+        t = re.sub(
+            r"\$([^$\n]+?)\$(\s*(?:[=<>+\-*/|,;:]|\(|\))\s*)\$([^$\n]+?)\$",
+            r"$\1\2\3$",
+            t,
+        )
+        t = re.sub(r"\$([^$\n]+?)\$\$([^$\n]+?)\$", r"$\1 \2$", t)
+        # Absorb opening `(` immediately before `$` when the math span contains an unmatched `)` (e.g. `($A)^{-1}$` -> `$(A)^{-1}$`)
+        t = re.sub(
+            r"\(\$([^$\n]+?)\$",
+            lambda m: f"$({m.group(1)}$" if m.group(1).count(")") > m.group(1).count("(") else m.group(0),
+            t,
+        )
+
+    # 4. Walk inline `$...$` spans vs prose chunks: sanitize inside math, catch leaked accents/TeX outside
+    # Tokenize only unescaped `$` that delimit valid non-prose inline math (skipping currency like $2 per hour)
+    pieces: list[tuple[bool, str]] = []
+    i = 0
+    n = len(t)
+    buf: list[str] = []
+    while i < n:
+        if t[i] == "$" and (i == 0 or t[i - 1] != "\\"):
+            # Skip display $$...$$ as-is
+            if i + 1 < n and t[i + 1] == "$":
+                j = t.find("$$", i + 2)
+                if j != -1:
+                    if buf:
+                        pieces.append((False, "".join(buf)))
+                        buf = []
+                    pieces.append((True, "$" + t[i + 2:j] + "$"))
+                    i = j + 2
+                    continue
+            j = i + 1
+            while j < n:
+                if t[j] == "$" and t[j - 1] != "\\":
+                    break
+                if t[j] == "\n":
+                    j = n
+                    break
+                j += 1
+            if j < n and t[j] == "$":
+                inner = t[i + 1:j]
+                # Reject currency spans or multi-word prose accidentally spanned by a lone currency `$`
+                plain_inner = re.sub(r"\\(?:text|mathrm|mathbf|mathcal|mathbb|operatorname)\{[^{}]*\}", " ", inner)
+                plain_inner = re.sub(r"\\[A-Za-z]+", " ", plain_inner)
+                looks_prose = bool(re.search(r"(?:^|[\s,;:(])[A-Za-z]{3,}(?:[\s,;:-]+[A-Za-z]{3,}){3,}", plain_inner))
+                looks_currency = bool(re.match(r"^\d[\d,.]*[KMBkmb]?\s+[A-Za-z]{2,}", inner) and not re.search(r"[\\_^=<>+\-*/|{}]", inner))
+                if inner.strip() and not looks_prose and not looks_currency:
+                    if buf:
+                        pieces.append((False, "".join(buf)))
+                        buf = []
+                    pieces.append((True, inner))
+                    i = j + 1
+                    continue
+        buf.append(t[i])
+        i += 1
+    if buf:
+        pieces.append((False, "".join(buf)))
+
+    out_parts: list[str] = []
+    for is_math, chunk in pieces:
+        if is_math:
+            if chunk.startswith("$") and chunk.endswith("$") and len(chunk) >= 2:
+                body = _fold_math_tex(chunk[1:-1])
+                if body:
+                    out_parts.append(f"$${body}$$")
+                continue
+            body = _fold_math_tex(chunk)
+            if not body:
+                continue
+            # Trim unmatched leading `)` or trailing `(` outside the `$...$` delimiters
+            lead_out, trail_out = "", ""
+            while body.startswith(")") and body.count(")") > body.count("("):
+                lead_out += ")"
+                body = body[1:].lstrip()
+            while body.endswith("(") and body.count("(") > body.count(")"):
+                trail_out = "(" + trail_out
+                body = body[:-1].rstrip()
+            if body:
+                out_parts.append(f"{lead_out}${body}${trail_out}")
+            else:
+                out_parts.append(lead_out + trail_out)
+        else:
+            p = chunk
+            # Fold any leaked accent + letter/macro outside math into crisp inline KaTeX
+            for glyph, cmd in _ACCENT_PREFIX.items():
+                if glyph in p:
+                    p = re.sub(
+                        rf"{re.escape(glyph)}\s*({_TEX_ATOM})",
+                        lambda m, c=cmd: f"$\\{c}{{{m.group(1).strip()}}}$",
+                        p,
+                    )
+                    p = p.replace(glyph, "")
+            for mark, cmd in _ACCENT_COMB.items():
+                if mark in p:
+                    p = re.sub(
+                        rf"({_TEX_ATOM})\s*{re.escape(mark)}",
+                        lambda m, c=cmd: f"$\\{c}{{{m.group(1).strip()}}}$",
+                        p,
+                    )
+                    p = p.replace(mark, "")
+            # Wrap any leaked naked TeX macro outside `$...$`
+            if "\\" in p:
+                p = _NAKED_TEX_RE.sub(lambda m: f"${m.group(0)}$", p)
+            out_parts.append(p)
+
+    return "".join(out_parts)
 
 
 def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
@@ -166,7 +454,7 @@ def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
                if (sp.get("text") or "").strip() and float(sp.get("size") or 0) >= base_size * 0.9]
     base_y = statistics.median(base_ys) if base_ys else float((spans[0].get("origin") or (0, 0))[1])
 
-    # Classify each span as math or prose (CMR spans next to math spans count as math too)
+    # Classify each span as math or prose
     flags = []
     math_chars = 0
     total_chars = 0
@@ -181,23 +469,68 @@ def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
         is_cmr = bool(_CMR_FONT_RE.search(font))
         sz = float(sp.get("size") or base_size)
         oy = float((sp.get("origin") or (0, base_y))[1])
-        is_script = bool(st and sz <= base_size * 0.85 and (oy > base_y + 0.7 or oy < base_y - 1.3))
+        is_sub = bool(st and sz <= base_size * 0.85 and oy > base_y + 0.7)
+        is_sup = bool(st and sz <= base_size * 0.85 and oy < base_y - 1.3)
+        is_script = is_sub or is_sup
         if is_script and (is_m or is_cmr):
             is_m = True
-        flags.append([txt, font, sz, oy, is_m, is_cmr, is_script])
+        flags.append([txt, font, sz, oy, is_m, is_cmr, is_script, is_sub, is_sup])
         if st:
             total_chars += len(st)
             if is_m or is_cmr:
                 math_chars += len(st)
 
-    # Promote CMR punctuation/digits/operators adjacent to math spans into the same math run
+    # Keep BibTeX alpha citation `+` superscripts (e.g. `[RWC+19]`) as plain text
     for idx in range(len(flags)):
-        txt, font, sz, oy, is_m, is_cmr, is_script = flags[idx]
-        if not is_m and is_cmr:
+        txt, _font, _sz, _oy, is_m, _ic, _is, _isub, isup = flags[idx]
+        if isup and txt.strip() == "+":
+            prev_t = flags[idx - 1][0] if idx > 0 else ""
+            next_t = flags[idx + 1][0] if idx + 1 < len(flags) else ""
+            if re.search(r"\[[A-Z]{2,6}$", prev_t) and re.match(r"^\d{2}[a-z]?\]", next_t):
+                flags[idx][4] = False
+                flags[idx][6] = False
+                flags[idx][8] = False
+
+    # Promote non-CMR scripts and short math-connector spans adjacent to math spans (up to 3 passes)
+    for _pass in range(3):
+        changed = False
+        for idx in range(len(flags)):
+            txt, _font, _sz, _oy, is_m, is_cmr, is_script, is_sub, is_sup = flags[idx]
+            if is_m:
+                continue
+            st = txt.strip()
+            if not st:
+                continue
             prev_m = idx > 0 and flags[idx - 1][4]
             next_m = idx + 1 < len(flags) and flags[idx + 1][4]
+            if is_script:
+                prev_t = flags[idx - 1][0] if idx > 0 else ""
+                # Promote script if adjacent to math OR preceded by math-like base (var/digit/paren),
+                # avoiding footnote numbers after normal English words or sentence periods.
+                if prev_m or next_m:
+                    flags[idx][4] = True
+                    changed = True
+                elif is_sub and re.search(r"(?:^|[\s(\[])[A-Za-z0-9]$", prev_t):
+                    flags[idx][4] = True
+                    changed = True
+                elif is_sup and re.search(r"(?:[)\]\d]|(?:^|[\s(\[])[A-Za-z])$", prev_t) and not re.search(r"[A-Za-z]{2,}$", prev_t):
+                    flags[idx][4] = True
+                    changed = True
+                continue
             if prev_m or next_m:
-                flags[idx][4] = True
+                if is_cmr:
+                    if not re.search(r"(?:[A-Za-z]{4,}\s+){2,}[A-Za-z]{4,}", st):
+                        flags[idx][4] = True
+                        changed = True
+                elif len(st) <= 14 and not re.search(r"[A-Za-z]{3,}", st):
+                    # Pure short numeric / operator / paren / single-var token touching a math span
+                    if re.fullmatch(r"[\d.,;:\s()\[\]=+\-*/|<>'′~]+|[A-Za-z][\d.,;:\s()\[\]=+\-*/|<>'′~]*", st):
+                        # Don't absorb lone trailing sentence punctuation at the end of a math run
+                        if not (re.fullmatch(r"[.,;:]+", st) and not next_m):
+                            flags[idx][4] = True
+                            changed = True
+        if not changed:
+            break
 
     # Emit prose + wrapped `$...$` math runs with subscript/superscript grouping
     out: list[str] = []
@@ -235,7 +568,7 @@ def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
         has_rich = False
         r_idx = 0
         while r_idx < len(run):
-            txt, font, sz, oy, _im, _ic, _is = run[r_idx]
+            txt, font, sz, oy, _im, _ic, _is, _isub, _isup = run[r_idx]
             if not txt.strip():
                 tex_parts.append(" ")
                 r_idx += 1
@@ -247,7 +580,7 @@ def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
                 while r_idx < len(run) and run[r_idx][0].strip() and run[r_idx][2] <= base_size * 0.85 and run[r_idx][3] > base_y + 0.7:
                     sub_parts.append(_tex_escape_math(run[r_idx][0].strip(), run[r_idx][1]))
                     r_idx += 1
-                sub_s = "".join(sub_parts).strip()
+                sub_s = _fold_math_tex("".join(sub_parts).strip())
                 if sub_s:
                     tex_parts.append(f"_{{{sub_s}}}")
                     has_rich = True
@@ -266,26 +599,26 @@ def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
                     else:
                         sup_parts.append(piece2)
                     r_idx += 1
-                sup_s = "".join(sup_parts).strip()
+                sup_s = _fold_math_tex("".join(sup_parts).strip())
                 if sup_s:
                     tex_parts.append(f"^{{{sup_s}}}")
                     has_rich = True
                 continue
             piece = _tex_escape_math(txt, font)
-            if "\\" in piece or any(ch in _MATH_SYM_SET for ch in txt):
+            if "\\" in piece or any(ch in _MATH_SYM_SET or ch in _ACCENT_CHARS or _is_unicode_math_alnum(ch) for ch in txt):
                 has_rich = True
             tex_parts.append(piece)
             r_idx += 1
 
-        tex = re.sub(r"\s+", " ", "".join(tex_parts)).strip()
-        # Separate trailing prose punctuation (like "." or "," or ")") outside $...$ when unbalanced
+        tex = _fold_math_tex("".join(tex_parts))
+        # Separate trailing prose punctuation (like "." or ",") outside $...$
         tail_punct = ""
         if tex and tex[-1] in ".,;:" and not tex.endswith(r"\."):
             tail_punct = tex[-1]
             tex = tex[:-1].rstrip()
-        if tex and (has_rich or (len(tex) <= 3 and re.fullmatch(r"[A-Za-z]", tex))):
-            # Avoid wrapping standalone punctuation or plain numbers without operators
-            if re.fullmatch(r"[0-9.,;:()\[\]\-\s]+", tex):
+        if tex and ("\\" in tex or has_rich or (len(tex) <= 3 and re.fullmatch(r"[A-Za-z]", tex))):
+            # Never emit naked LaTeX outside $...$; only leave pure plain punctuation/numbers unwrapped
+            if "\\" not in tex and re.fullmatch(r"[0-9.,;:()\[\]\-\s]+", tex):
                 out.append(lead_sp + tex + tail_punct + trail_sp)
             else:
                 out.append(f"{lead_sp}${tex}${tail_punct}{trail_sp}")
@@ -849,7 +1182,7 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                         total_chars += len(st)
                         if (sp.get("flags", 0) & 16) or "bold" in (sp.get("font") or "").lower():
                             bold_chars += len(st)
-                txt = _clean_text("\n".join(lines_txt))
+                txt = _sanitize_para_math(_clean_text("\n".join(lines_txt)))
                 if not txt:
                     continue
                 x0, y0, x1, y1 = [float(v) for v in blk["bbox"]]
@@ -1053,7 +1386,7 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                 def _is_eq_tag(b: dict) -> str:
                     s = re.sub(r"\s+", " ", b["text"]).strip()
                     m = re.search(r"(\(\d{1,3}(?:\.\d{1,2})?[a-z]?\))$", s)
-                    if m and len(s) <= 14 and b["x0"] > pw * 0.58:
+                    if m and len(s) <= 14 and b["x0"] > pw * 0.36:
                         return m.group(1)
                     return ""
 
@@ -1072,14 +1405,27 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                         or (b.get("math_ratio", 0.0) >= 0.30 and any(op in s for op in ("=", "\\le", "\\ge", "\\approx", "\\sum", "\\int", "\\mathbb", "\\mathcal")))
                     )
 
-                # Anchor 1: Right-aligned numbered equation tags `(1)`, `(8)`, etc.
+                def _same_col(a: dict, b: dict) -> bool:
+                    # For left-column tags (x0 < 0.54*pw), don't pull right-column blocks across the gutter
+                    if a["x0"] < pw * 0.54:
+                        return b["x0"] < pw * 0.52
+                    return True
+
+                # Anchor 1: Right-aligned numbered equation tags `(1)`, `(8)`, etc. (works in 1-col & 2-col!)
                 page_eq_idx = 0
                 for idx_b, b in enumerate(kept_tblocks):
                     if idx_b in consumed_eq_ids or eq_count >= MAX_EQUATIONS:
                         continue
                     tag = _is_eq_tag(b)
+                    single_blk_eq = False
                     if not tag:
-                        continue
+                        s_flat = re.sub(r"\s+", " ", b["text"]).strip()
+                        m_inline_tag = re.search(r"\s+(\(\d{1,3}(?:\.\d{1,2})?[a-z]?\))$", s_flat)
+                        if m_inline_tag and len(s_flat) >= 16 and b.get("n_lines", 1) <= 6 and _is_math_block(b):
+                            tag = m_inline_tag.group(1)
+                            single_blk_eq = True
+                        else:
+                            continue
                     # Gather all math blocks vertically overlapping or closely bracketing this equation tag
                     band_y0, band_y1 = b["y0"] - 18.0, b["y1"] + 16.0
                     members = [idx_b]
@@ -1089,7 +1435,7 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                         for j, ob in enumerate(kept_tblocks):
                             if j in members or j in consumed_eq_ids:
                                 continue
-                            if not _is_math_block(ob):
+                            if not _is_math_block(ob) or not _same_col(b, ob):
                                 continue
                             # Same vertical band (allow multi-line aligned equations up to 16pt gap)
                             if ob["y1"] >= band_y0 - 14.0 and ob["y0"] <= band_y1 + 14.0:
@@ -1097,7 +1443,7 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
                                 band_y0 = min(band_y0, ob["y0"])
                                 band_y1 = max(band_y1, ob["y1"])
                                 changed = True
-                    if len(members) < 2:
+                    if len(members) < 2 and not single_blk_eq:
                         continue
                     xs0 = [kept_tblocks[j]["x0"] for j in members]
                     ys0 = [kept_tblocks[j]["y0"] for j in members]
@@ -1326,6 +1672,9 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
         paras = paras[:MAX_PARAS]
         for i, p in enumerate(paras):
             p["i"] = i
+            if p.get("kind") in ("p", "h", "eq") and p.get("text"):
+                p["text"] = _sanitize_para_math(p["text"])
+        abstract = _sanitize_para_math(abstract) if abstract else abstract
         secs = [s for s in secs if s["first"] < len(paras)]
         # Deduplicate empty sections that point to the exact same paragraph index
         dedup_secs = []

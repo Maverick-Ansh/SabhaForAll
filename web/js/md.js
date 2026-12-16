@@ -32,23 +32,54 @@ function mathNode(tex, display) {
 
 // Paper text with only its math rendered (Study): pieces {s, e, tex, display} in order, tex null for plain text, so a caller
 // can rebuild the text and wrap any character range in a <mark> while every formula stays whole.
-const MATH_ONLY = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])/g;
+function looksLikeInlineMath(body) {
+  if (!body || /^\s|\s$|\\$/.test(body) || body.includes('\n')) return false;
+  // Reject currency spans like "$2 per GPU hour" when no math/TeX operators are present
+  if (/^\d[\d,.]*[KMBkmb]?\s+[A-Za-z]{2,}/.test(body) && !/[\\_^=<>+\-*/|{}\[\]]/.test(body)) return false;
+  // Strip explicit TeX text/font commands before checking for accidental English prose swallow
+  const plain = body
+    .replace(/\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|operatorname|textbf|textit)\{[^{}]*\}/g, ' ')
+    .replace(/\\[A-Za-z]+/g, ' ');
+  // Never swallow a sentence boundary (". The ...")
+  if (/[.!?]\s+[A-Z][a-z]{2,}/.test(plain)) return false;
+  // Never swallow 4+ consecutive plain English words (3+ letters each)
+  if (/(?:^|[\s,;:(])[A-Za-z]{3,}(?:[\s,;:-]+[A-Za-z]{3,}){3,}(?=$|[\s,;:).!?])/.test(plain)) return false;
+  return true;
+}
+
+const MATH_ONLY = /\\\$|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$/g;
 export function mathPieces(text) {
   const out = [];
   let last = 0, m;
-  MATH_ONLY.lastIndex = 0;
-  while ((m = MATH_ONLY.exec(text))) {
-    if (m.index > last) out.push({ s: last, e: m.index, tex: null, display: false });
+  const re = new RegExp(MATH_ONLY.source, 'g');
+  const pushPlain = (s, e) => {
+    if (e <= s) return;
+    if (out.length && out[out.length - 1].tex === null && out[out.length - 1].e === s) out[out.length - 1].e = e;
+    else out.push({ s, e, tex: null, display: false });
+  };
+  while ((m = re.exec(text))) {
+    if (m[0] === '\\$') {
+      pushPlain(last, m.index + 2);
+      last = m.index + 2;
+      continue;
+    }
+    if (m[4] !== undefined && !looksLikeInlineMath(m[4])) {
+      pushPlain(last, m.index + 1);
+      last = m.index + 1;
+      re.lastIndex = m.index + 1;
+      continue;
+    }
+    pushPlain(last, m.index);
     const display = m[1] !== undefined || m[2] !== undefined;
     out.push({ s: m.index, e: m.index + m[0].length, tex: m[1] ?? m[2] ?? m[3] ?? m[4], display });
     last = m.index + m[0].length;
   }
-  if (last < text.length) out.push({ s: last, e: text.length, tex: null, display: false });
+  pushPlain(last, text.length);
   return out;
 }
 export const texNode = (tex, display = false) => mathNode(tex, display);
 
-const INLINE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\d$])|(`+)([\s\S]*?[^`]|[^`])\5(?!`)|\*\*([^*][\s\S]*?)\*\*|__([^_][\s\S]*?)__|\*([^*\s][^*]*?)\*|(^|[^\w])_([^_\s][^_]*?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"*_])/g;
+const INLINE = /\\\$|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$|(`+)([\s\S]*?[^`]|[^`])\5(?!`)|\*\*([^*][\s\S]*?)\*\*|__([^_][\s\S]*?)__|\*([^*\s][^*]*?)\*|(^|[^\w])_([^_\s][^_]*?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"*_])/g;
 
 function safeHref(url) {
   const u = String(url || '').trim();
@@ -68,6 +99,19 @@ export function inline(text, depth = 0) {
   while ((m = re.exec(text))) {
     let start = m.index;
     if (m[10] !== undefined) start += m[10].length;
+    if (m[0] === '\\$') {
+      if (start > last) pushText(out, text.slice(last, start));
+      pushText(out, '$');
+      last = m.index + 2;
+      continue;
+    }
+    if (m[4] !== undefined && !looksLikeInlineMath(m[4])) {
+      if (start > last) pushText(out, text.slice(last, start));
+      pushText(out, '$');
+      last = start + 1;
+      re.lastIndex = start + 1;
+      continue;
+    }
     if (start > last) pushText(out, text.slice(last, start));
     if (m[1] !== undefined) out.push(mathNode(m[1], true));
     else if (m[2] !== undefined) out.push(mathNode(m[2], true));
