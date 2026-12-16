@@ -185,7 +185,11 @@ class _RichHTMLParser(HTMLParser):
 
     def _looks_tiny(self, attrs: dict, src: str) -> bool:
         low = src.lower()
-        if any(bad in low for bad in ("favicon", "sprite", "pixel", "tracking", "badge", "avatar", "emoji", "icon")):
+        alt = (attrs.get("alt") or "").lower()
+        cls = (attrs.get("class") or "").lower()
+        if any(bad in low for bad in ("favicon", "sprite", "pixel", "tracking", "badge", "avatar", "emoji", "icon", "logo", "/static/base/")):
+            return True
+        if "logo" in alt or "logo" in cls or "announcement" in cls:
             return True
         for k in ("width", "height"):
             v = str(attrs.get(k) or "").strip().rstrip("px")
@@ -200,6 +204,9 @@ class _RichHTMLParser(HTMLParser):
             return
         a = dict(attrs)
         cls = a.get("class") or ""
+        if tag == "base" and a.get("href"):
+            self.base_url = urllib.parse.urljoin(self.base_url, a["href"].strip())
+            return
         if tag == "math":
             if a.get("alttext"):
                 piece = f" ${html_lib.unescape(a['alttext'])}$ "
@@ -216,7 +223,8 @@ class _RichHTMLParser(HTMLParser):
             # Skip inline UI SVGs (arXiv diagrams are <img> or <figure><img>)
             self._skip_tag, self._depth = tag, 1
             return
-        if self._fig_depth == 0 and (tag == "figure" or "ltx_figure" in cls.split()):
+        cls_tokens = cls.split()
+        if self._fig_depth == 0 and "ltx_table" not in cls_tokens and (tag == "figure" or "ltx_figure" in cls_tokens):
             self._fig_tag = tag
             self._fig_depth = 1
             self._fig_imgs = []
@@ -1376,9 +1384,8 @@ def ingest_study_document(
             raw_h, _, final_h = webtools.fetch(html_url, timeout=30, max_bytes=16_000_000)
             html_str = raw_h.decode("utf-8", "replace")
             if len(html_str) > 3000 and "ltx_document" in html_str:
-                base_h = final_h if final_h.endswith("/") else final_h + "/"
                 out = extract_html(
-                    html_str, base_url=base_h, assets_dir=assets_dir,
+                    html_str, base_url=final_h, assets_dir=assets_dir,
                     title_hint=meta["title"], authors=meta["authors"], abstract=meta["abstract"],
                 )
                 out["url"] = abs_url
