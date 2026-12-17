@@ -2671,11 +2671,9 @@ class EngineTelemetry:
             self.discoveries_total += 1
             self._latencies.append(latency_ms)
 
-    def record_search(self, latency_ms: float, kept: int, rejected: int, pre_dropped: int, local_hits: int) -> None:
+    def record_search(self, latency_ms: float, pre_dropped: int, local_hits: int) -> None:
         with self._lock:
             self.searches_total += 1
-            self.pages_kept += kept
-            self.pages_rejected += rejected
             self.pre_dropped += pre_dropped
             self.local_index_hits += local_hits
             self._latencies.append(latency_ms)
@@ -2822,12 +2820,13 @@ class SabhaSearchEngine:
             return {"route": self.head.route("", mode_hint), "results": [], "offers": [], "engines": [], "queries": [], "cache_hit": False}
 
         # Zero-regex, zero-JSON, zero-hash fast-path L1 cache lookup (~1.5us!)
-        cache_key = (clean_qs, mode_hint, max_results, per_engine, max_per_domain, gl)
+        # Key on canonical (queries, mode_hint, gl) so discover() & search() share L1 entries cleanly
+        cache_key = (clean_qs, mode_hint, gl)
         if use_cache:
             cached = self.query_cache.get(cache_key)
-            if cached is not None:
+            if cached is not None and (len(cached["results"]) >= max_results or cached.get("_cap", 20) >= max_results):
                 self.telemetry.record_discovery((time.perf_counter() - t0) * 1000.0)
-                return {**cached, "cache_hit": True}
+                return {**cached, "results": cached["results"][:max_results], "cache_hit": True}
 
         route = self.head.route(clean_qs[0], mode_hint)
         freshness = route["freshness"]
@@ -2924,10 +2923,11 @@ class SabhaSearchEngine:
                 "engines": sorted(engines_ok),
                 "queries": list(clean_qs),
                 "cache_hit": False,
+                "_cap": max_results,
             }
             if use_cache and diverse:
                 self.query_cache.set(cache_key, out, _FRESHNESS_TTL.get(freshness, 1800.0))
-            return out
+            return {**out, "results": diverse[:max_results]}
 
         res = self.sf_discover.do(cache_key, _exec_discover)
         self.telemetry.record_discovery((time.perf_counter() - t0) * 1000.0)
@@ -3072,16 +3072,14 @@ class SabhaSearchEngine:
     ) -> dict:
         """Complete single-call end-to-end search pipeline (Discover -> Triage -> Fetch+Judge+Backfill)."""
         t0 = time.time()
-        disc = self.discover([query], mode_hint=mode_hint, max_results=18, per_engine=6, gl=gl, use_cache=use_cache)
+        disc = self.discover([query], mode_hint=mode_hint, max_results=20, per_engine=6, gl=gl, use_cache=use_cache)
         tri = self.head.triage_candidates(query, disc["route"], disc["results"])
         bf = self.fetch_and_judge_with_backfill(
             query, disc["route"], tri["to_fetch"], target_good=target_good, max_fetch_total=max_fetch_total
         )
         local_hits = sum(1 for p in bf["kept"] if p.get("via") == "local_index")
         elapsed_ms = (time.time() - t0) * 1000.0
-        self.telemetry.record_search(
-            elapsed_ms, len(bf["kept"]), len(bf["rejected"]), len(tri["dropped"]), local_hits
-        )
+        self.telemetry.record_search(elapsed_ms, len(tri["dropped"]), local_hits)
         return {
             "query": query,
             "route": disc["route"],
