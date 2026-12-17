@@ -139,7 +139,13 @@ class SearchAuditLogger:
         if offers:
             for i, o in enumerate(offers[:20], 1):
                 rat = f" ★{o['rating']}" if o.get("rating") else ""
-                rc = f" ({o['review_count']:,})" if o.get("review_count") else ""
+                rc_raw = o.get("review_count")
+                if isinstance(rc_raw, (int, float)):
+                    rc = f" ({int(rc_raw):,})"
+                elif rc_raw:
+                    rc = f" ({rc_raw})"
+                else:
+                    rc = ""
                 lines.append(
                     f"    P{i:02d} [{o.get('merchant','?'):16s}] {str(o.get('price_raw') or o.get('price')):12s}"
                     f" | via={o.get('verified_via','?'):17s}{rat}{rc} | {str(o.get('title',''))[:72]}"
