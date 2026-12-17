@@ -265,6 +265,9 @@ def unit_tests() -> None:
     check("lantern math cleaner: tightens padded $...$ and unwraps backtick TeX without touching currency",
           "$\\Sigma$" in cleaned and "$\\|\\tilde{\\mu} - \\tilde{\\mu}_{\\theta}\\|^{2}$" in cleaned
           and "$\\Sigma_z$" in cleaned and "$ 5 and $ 10" in cleaned, repr(cleaned))
+    adj = study_mod._clean_lantern_math("- $x$: shape $(B, L, D)$ - $\\bm{A}$: matrix $(D, N)$")
+    check("lantern math cleaner: never merges across adjacent inline $...$ spans",
+          "$(B, L, D)$ - $\\bm{A}$" in adj, repr(adj))
     cmex_line = {
         "spans": [
             {"font": "CMEX10", "size": 10.0, "origin": (50.0, 100.0), "text": "X"},

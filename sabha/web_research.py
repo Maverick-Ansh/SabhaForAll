@@ -26,6 +26,7 @@ from aiohttp import web
 
 from . import webtools
 from .codex import _parse_json_obj, _pick_model
+from .search_engine import NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
 from .talk import ChatError, stream_chat, strip_think
 from .util import ApiError, new_id, now, short
 
@@ -129,7 +130,7 @@ def _fallback_queries(query: str, mode: str, region: str) -> list[str]:
     return [query.strip()[:100], f"{base} 2025 2026", f"{base} comparison review"]
 
 
-_CONF_RANK = {"serper_shopping": 0, "json_ld": 1, "meta_og": 2, "page_text": 3}
+_CONF_RANK = {"serper_shopping": 0, "json_ld": 1, "hydration_json": 2, "meta_og": 3, "page_text": 4}
 
 
 def merge_offers(offers: list[dict]) -> list[dict]:
@@ -162,6 +163,7 @@ class WebResearchManager:
         self.hub = hub
         self.home = Path(hub.cfg.data_dir) / "web_research"
         self.home.mkdir(parents=True, exist_ok=True)
+        self.engine = default_engine(data_dir=hub.cfg.data_dir)
         self.runs: dict[str, dict] = {}
         self._remote: dict[str, dict] = {}
         self._remote_ts: float = 0.0
@@ -410,16 +412,28 @@ class WebResearchManager:
             ] if inferred_mode == "shopping" else []
             sources = [
                 {"n": 1, "title": f"Verified Listing 1 — {q}", "url": "https://amazon.in/dp/DEMO1", "domain": "amazon.in",
-                 "date": "Dec 2026", "engines": ["demo"], "snippet": f"Live verified source for {q}.", "via": "demo"},
+                 "date": "Dec 2026", "engines": ["demo"], "snippet": f"Live verified source for {q}.", "via": "demo",
+                 "utility": 0.91, "verdict": "high_value", "judge_reason": "dense_verified_evidence"},
                 {"n": 2, "title": f"Verified Listing 2 — {q}", "url": "https://flipkart.com/p/DEMO2", "domain": "flipkart.com",
-                 "date": "Dec 2026", "engines": ["demo"], "snippet": f"Secondary comparison source for {q}.", "via": "demo"},
+                 "date": "Dec 2026", "engines": ["demo"], "snippet": f"Secondary comparison source for {q}.", "via": "demo",
+                 "utility": 0.86, "verdict": "high_value", "judge_reason": "dense_verified_evidence"},
             ]
             report = self._deterministic_report(q, inferred_mode, offers, sources)
+            route_demo = self.engine.head.route(q, mode_in)
             rec = {
                 "id": new_id("wr"), "query": q, "mode": inferred_mode, "depth": depth, "region": region,
                 "created_ts": now(), "queries_run": [q], "gaps_checked": [], "offers": offers,
                 "sources": sources, "report": report,
-                "stats": {"rounds": 1, "queries_run": 1, "urls_scanned": 2, "pages_read": 2,
+                "decision_audit": {
+                    "engine": "sabha-inhouse-v1", "intent": route_demo["intent"], "freshness": route_demo["freshness"],
+                    "entities": route_demo["entities"], "neural_head_used": False, "candidates_triaged": 3,
+                    "pre_dropped": 1, "fetched_total": 2, "kept_high_value": 2, "kept_usable": 0,
+                    "rejected_useless": 0, "local_index_hits": 0,
+                    "rejected_samples": [{"url": "https://pinterest.com/pin/demo", "domain": "pinterest.com",
+                                          "title": "Demo Pin", "stage": "pre_fetch", "utility": 0.14,
+                                          "reason": "low_value_or_login_wall_domain"}],
+                },
+                "stats": {"rounds": 1, "queries_run": 1, "urls_scanned": 3, "pages_read": 2,
                           "offers_found": len(offers), "engines": ["demo"], "elapsed_s": round(time.time() - t0, 2)},
             }
             if save:
@@ -427,14 +441,15 @@ class WebResearchManager:
                 self.runs[rec["id"]] = rec
             return rec
 
-        # Round 0: Decompose into orthogonal queries
-        step(f"Planning multi-angle web search ({inferred_mode})…")
+        # Stage 0: Front-Head Intent & Source Routing + Orthogonal Query Decomposition
+        route = self.engine.head.route(q, mode_in)
+        step(f"Front-Head routing ({route['intent']} · {route['freshness']}) & planning search angles…")
         if seed_queries:
             queries = [str(x).strip()[:150] for x in seed_queries if str(x or "").strip()][:5]
         else:
             plan = await self._llm_json(
                 PLAN_SYSTEM,
-                f"USER GOAL: {q}\nHINT MODE: {inferred_mode}\nHINT REGION: {region or 'global'}\n"
+                f"USER GOAL: {q}\nHINT MODE: {inferred_mode}\nINTENT: {route['intent']}\nHINT REGION: {region or 'global'}\n"
                 + (f"OWNER CONTEXT: {owner_context[:400]}\n" if owner_context else ""),
                 seat="reader",
                 max_tokens=320,
@@ -448,46 +463,102 @@ class WebResearchManager:
                 queries = pqs[:5] if pqs else _fallback_queries(q, inferred_mode, region)
             else:
                 queries = _fallback_queries(q, inferred_mode, region)
+            route = self.engine.head.route(q, inferred_mode)
 
         all_queries: list[str] = []
         all_results: dict[str, dict] = {}
-        fetched_pages: dict[str, dict] = {}
+        kept_pages: dict[str, dict] = {}
+        snippet_pool: dict[str, dict] = {}
+        rejected_audit: list[dict] = []
         all_offers: list[dict] = []
         engines_used: set[str] = set()
         gaps_checked: list[str] = []
+        total_triaged = 0
+        total_pre_dropped = 0
+        total_fetched = 0
+        local_index_hits = 0
+        neural_head_used = False
 
-        # Iterative search -> parallel live fetch -> critic gap-fill
+        # Iterative In-House Discovery -> Stage-1 Front-Head Triage -> Stage-2 Utility Judge + Adaptive Backfill -> Critic
         cur_queries = queries
         rounds_done = 0
         for rd in range(1, max_rounds + 1):
             rounds_done = rd
             all_queries.extend(cur_queries)
-            step(f"Round {rd}/{max_rounds}: searching {len(cur_queries)} angles in parallel…")
-            sr = await asyncio.to_thread(
-                webtools.multi_search, cur_queries, mode=inferred_mode,
-                max_results=14 if rd == 1 else 8, per_engine=6, max_per_domain=2, gl=region,
+            step(f"Round {rd}/{max_rounds}: in-house multi-provider discovery ({len(cur_queries)} angles)…")
+            disc = await asyncio.to_thread(
+                self.engine.discover, cur_queries, mode_hint=inferred_mode,
+                max_results=18 if rd == 1 else 10, per_engine=6, max_per_domain=2, gl=region,
             )
-            engines_used.update(sr.get("engines") or [])
-            all_offers.extend(sr.get("offers") or [])
-            new_urls: list[str] = []
-            for r in sr.get("results") or []:
+            engines_used.update(disc.get("engines") or [])
+            all_offers.extend(disc.get("offers") or [])
+
+            fresh_cands: list[dict] = []
+            for r in disc.get("results") or []:
                 nu = webtools.normalize_url(r["url"])
                 if nu not in all_results:
                     all_results[nu] = r
-                    if nu not in fetched_pages:
-                        new_urls.append(r["url"])
+                    if "local_index" in (r.get("engines") or []):
+                        local_index_hits += 1
+                    if nu not in kept_pages:
+                        fresh_cands.append(r)
 
-            # Parallel live page reading (bypassing 6h cache, extracting JSON-LD prices + Jina JS fallback)
-            fetch_n = (6 if depth == "deep" else 4) if rd == 1 else 4
-            if new_urls:
-                step(f"Round {rd}/{max_rounds}: reading {min(fetch_n, len(new_urls))} live pages & extracting prices/facts…")
-                pages = await asyncio.to_thread(
-                    webtools.fetch_pages_parallel, new_urls, fresh=True, max_pages=fetch_n, max_chars=5200,
-                )
-                for pg in pages:
-                    nu = webtools.normalize_url(pg["url"])
-                    fetched_pages[nu] = pg
-                    all_offers.extend(pg.get("offers") or [])
+            if fresh_cands:
+                # Stage 1: Front-Head Pre-Fetch Triage (deterministic + optional local GPU neural head)
+                step(f"Round {rd}/{max_rounds}: Front-Head triaging {len(fresh_cands)} candidates (filtering spam/paywalls/off-topic)…")
+                pre = self.engine.head.triage_candidates(q, route, fresh_cands)
+                neural_map: dict[int, dict] | None = None
+                if depth == "deep" and len(pre["all"]) >= 4 and rd == 1:
+                    top_for_head = pre["all"][:14]
+                    cand_lines = "\n".join(
+                        f"[{i}] ({c['domain']}, pre={c['utility_pred']}) {short(c.get('title') or '', 85)} — {short(c.get('snippet') or '', 130)}"
+                        for i, c in enumerate(top_for_head, 1)
+                    )
+                    head_json = await self._llm_json(
+                        NEURAL_HEAD_SYSTEM,
+                        f"QUERY: {q}\nINTENT: {route['intent']} | FRESHNESS: {route['freshness']}\n\nCANDIDATES:\n{cand_lines}",
+                        seat="reader",
+                        max_tokens=480,
+                    )
+                    if isinstance(head_json, dict) and isinstance(head_json.get("decisions"), list):
+                        neural_map = {}
+                        for d in head_json["decisions"]:
+                            if isinstance(d, dict) and d.get("id") is not None:
+                                try:
+                                    neural_map[int(d["id"])] = d
+                                except (TypeError, ValueError):
+                                    pass
+                        if neural_map:
+                            neural_head_used = True
+                            pre = self.engine.head.triage_candidates(q, route, fresh_cands, neural_decisions=neural_map)
+
+                total_triaged += len(pre["all"])
+                total_pre_dropped += len(pre["dropped"])
+                for d in pre["dropped"]:
+                    rejected_audit.append({
+                        "url": d["url"], "domain": d["domain"], "title": short(d.get("title") or d["domain"], 90),
+                        "stage": "pre_fetch", "utility": d.get("utility_pred", 0.0),
+                        "reason": (d.get("pre_reasons") or ["low_predicted_utility"])[0],
+                    })
+                for s in pre["snippet_only"]:
+                    snippet_pool[webtools.normalize_url(s["url"])] = s
+
+                # Stage 2: Parallel In-House Fetch + Post-Fetch Utility Judge + Automatic Backfill!
+                target_good = (6 if depth == "deep" else 4) if rd == 1 else 3
+                max_fetch = (11 if depth == "deep" else 6) if rd == 1 else 6
+                if pre["to_fetch"]:
+                    step(f"Round {rd}/{max_rounds}: fetching & judging top {min(len(pre['to_fetch']), max_fetch)} sources (auto-backfill on useless pages)…")
+                    fj = await asyncio.to_thread(
+                        self.engine.fetch_and_judge_with_backfill,
+                        q, route, pre["to_fetch"],
+                        target_good=target_good, max_fetch_total=max_fetch, max_chars=10000,
+                    )
+                    total_fetched += fj["fetched_total"]
+                    for pg in fj["kept"]:
+                        nu = webtools.normalize_url(pg["url"])
+                        kept_pages[nu] = pg
+                        all_offers.extend(pg.get("offers") or [])
+                    rejected_audit.extend(fj["rejected"])
 
             if rd >= max_rounds:
                 break
@@ -495,8 +566,8 @@ class WebResearchManager:
             # Critic pass: check gaps before deciding whether to run Round 2
             merged_now = merge_offers(all_offers)
             ev_summary = "\n".join(
-                f"- {r['title']} ({r['domain']}, {r.get('date') or 'undated'}): {short(r.get('snippet') or '', 160)}"
-                for r in list(all_results.values())[:10]
+                f"- [{pg.get('verdict')}, {int(round((pg.get('utility') or 0)*100))}%] {pg.get('title')} ({pg.get('domain')}, {pg.get('date') or 'undated'}): {short(pg.get('best_excerpt') or pg.get('snippet') or '', 160)}"
+                for pg in list(kept_pages.values())[:8]
             )
             of_summary = "\n".join(
                 f"- {o['merchant']}: {o['price_raw']} ({'in stock' if o.get('in_stock') is not False else 'out of stock'}) — {o.get('title','')[:60]}"
@@ -504,13 +575,13 @@ class WebResearchManager:
             )
             crit = await self._llm_json(
                 CRITIC_SYSTEM,
-                f"GOAL: {q}\nMODE: {inferred_mode}\nQUERIES ALREADY RUN: {all_queries}\n\n"
-                f"VERIFIED OFFERS FOUND ({len(merged_now)}):\n{of_summary or '(none yet)'}\n\n"
-                f"TOP SOURCES ({len(all_results)}):\n{ev_summary or '(none)'}",
+                f"GOAL: {q}\nMODE: {inferred_mode}\nINTENT: {route['intent']}\nQUERIES ALREADY RUN: {all_queries}\n\n"
+                f"VERIFIED HIGH-VALUE PAGES ({len(kept_pages)}) | REJECTED USELESS ({len(rejected_audit)}):\n{ev_summary or '(none yet)'}\n\n"
+                f"VERIFIED OFFERS FOUND ({len(merged_now)}):\n{of_summary or '(none yet)'}",
                 seat="reader",
                 max_tokens=300,
             )
-            if not isinstance(crit, dict) or crit.get("sufficient"):
+            if not isinstance(crit, dict) or (crit.get("sufficient") and len(kept_pages) >= 3):
                 break
             gap = str(crit.get("gap_reason") or "").strip()
             if gap:
@@ -521,31 +592,38 @@ class WebResearchManager:
             cur_queries = fqs
 
         merged_offers = merge_offers(all_offers)
-        # Build numbered source list (prioritizing pages we actually read & verified)
-        ranked_sources = sorted(
-            all_results.values(),
-            key=lambda r: (
-                0 if (webtools.normalize_url(r["url"]) in fetched_pages and fetched_pages[webtools.normalize_url(r["url"])].get("ok")) else 1,
-                -(r.get("score") or 0),
-            ),
-        )[:12]
+
+        # Rank verified high-value/usable pages first (by utility score), then top snippet_only if needed
+        verified_list = sorted(kept_pages.values(), key=lambda x: -float(x.get("utility") or 0.0))
+        extra_snips = [
+            s for nu, s in sorted(snippet_pool.items(), key=lambda kv: -float(kv[1].get("utility_pred") or 0.0))
+            if nu not in kept_pages
+        ]
+        combined_sources = verified_list[:10] + extra_snips[:max(0, 10 - len(verified_list))]
+
         sources = []
         evidence_blocks = []
-        for idx, r in enumerate(ranked_sources, 1):
-            nu = webtools.normalize_url(r["url"])
-            pg = fetched_pages.get(nu) or {}
-            title = pg.get("title") or r.get("title") or r["domain"]
-            date_s = pg.get("date") or r.get("date") or ""
+        for idx, item in enumerate(combined_sources, 1):
+            is_verified = "best_excerpt" in item
+            title = item.get("title") or item.get("domain") or ""
+            date_s = item.get("date") or ""
+            util = float(item.get("utility") if is_verified else item.get("utility_pred") or 0.45)
+            verdict = item.get("verdict") if is_verified else "snippet_only"
+            j_reason = item.get("judge_reason") if is_verified else ((item.get("pre_reasons") or ["snippet_only"])[0])
             sources.append({
-                "n": idx, "title": title[:160], "url": r["url"], "domain": r["domain"],
-                "date": date_s, "engines": r.get("engines") or [],
-                "snippet": short(r.get("snippet") or "", 240), "via": pg.get("via") or "snippet",
+                "n": idx, "title": title[:160], "url": item["url"], "domain": item.get("domain") or webtools.domain_of(item["url"]),
+                "date": date_s, "engines": item.get("engines") or [],
+                "snippet": short(item.get("snippet") or item.get("best_excerpt") or "", 240),
+                "via": item.get("via") or "snippet",
+                "utility": round(util, 2),
+                "verdict": verdict,
+                "judge_reason": j_reason,
             })
-            excerpt = short(pg.get("text") or r.get("snippet") or "", 1300)
+            excerpt = item.get("best_excerpt") or short(item.get("text") or item.get("snippet") or "", 1500)
             evidence_blocks.append(
-                f"[{idx}] {title} ({r['domain']}{', ' + date_s if date_s else ''})\n"
-                f"URL: {r['url']}\n"
-                f"EXCERPT:\n{excerpt}"
+                f"[{idx}] {title} ({item.get('domain')}{', ' + date_s if date_s else ''} | utility={int(round(util * 100))}% {verdict})\n"
+                f"URL: {item['url']}\n"
+                f"TOP PASSAGES:\n{excerpt}"
             )
 
         offers_block = "\n".join(
@@ -555,13 +633,33 @@ class WebResearchManager:
             for o in merged_offers[:12]
         )
 
-        step(f"Synthesizing verified report from {len(sources)} sources & {len(merged_offers)} offers…")
+        kept_hv = sum(1 for p in kept_pages.values() if p.get("verdict") == "high_value")
+        kept_us = sum(1 for p in kept_pages.values() if p.get("verdict") == "usable")
+        post_rej = sum(1 for r in rejected_audit if r.get("stage") == "post_fetch")
+        decision_audit = {
+            "engine": "sabha-inhouse-v1",
+            "intent": route["intent"],
+            "freshness": route["freshness"],
+            "entities": route["entities"],
+            "neural_head_used": neural_head_used,
+            "candidates_triaged": total_triaged,
+            "pre_dropped": total_pre_dropped,
+            "fetched_total": total_fetched,
+            "kept_high_value": kept_hv,
+            "kept_usable": kept_us,
+            "rejected_useless": post_rej,
+            "local_index_hits": local_index_hits,
+            "rejected_samples": rejected_audit[:16],
+        }
+
+        step(f"Synthesizing verified report from {len(kept_pages)} high-signal pages ({len(rejected_audit)} useless filtered)…")
         sys_p = SYNTH_SHOPPING if inferred_mode == "shopping" else SYNTH_GENERAL
         usr_p = (
             f"USER GOAL: {q}\n"
             + (f"OWNER CONTEXT: {owner_context[:500]}\n" if owner_context else "")
             + f"VERIFIED STRUCTURED OFFERS ({len(merged_offers)}):\n{offers_block or '(none extracted)'}\n\n"
-            + f"FETCHED SOURCES ({len(sources)}):\n\n" + "\n\n---\n\n".join(evidence_blocks[:10])
+            + f"VERIFIED HIGH-UTILITY SOURCES ({len(sources)} — {len(rejected_audit)} useless/spam/paywall pages already filtered out):\n\n"
+            + "\n\n---\n\n".join(evidence_blocks[:10])
         )
         report = await self._llm_text(sys_p, usr_p, seat="deep", max_tokens=1600, timeout_s=210)
         if not report:
@@ -579,11 +677,13 @@ class WebResearchManager:
             "offers": merged_offers,
             "sources": sources,
             "report": report,
+            "decision_audit": decision_audit,
             "stats": {
                 "rounds": rounds_done,
                 "queries_run": len(all_queries),
                 "urls_scanned": len(all_results),
-                "pages_read": sum(1 for p in fetched_pages.values() if p.get("ok")),
+                "pages_read": len(kept_pages),
+                "pages_rejected": len(rejected_audit),
                 "offers_found": len(merged_offers),
                 "engines": sorted(engines_used),
                 "elapsed_s": round(time.time() - t0, 2),
@@ -614,7 +714,7 @@ class WebResearchManager:
                 dt = f" ({s['date']})" if s.get("date") else ""
                 lines.append(f"- [{s['n']}] **[{s['title']}]({s['url']})**{dt} — {s['snippet']}")
         elif not offers:
-            lines.append("No live sources responded for this query. Adding a free `SERPER_API_KEY` or `TAVILY_API_KEY` in Profile unlocks Google Web + Google Shopping.")
+            lines.append("No high-utility live sources responded for this query. Try broadening the keywords or re-running Deep Scout.")
         return "\n".join(lines)
 
 
@@ -658,7 +758,30 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         mgr(request).delete(request.match_info["id"])
         return web.json_response({"ok": True})
 
+    async def engine_status(request):
+        return web.json_response(await asyncio.to_thread(mgr(request).engine.status))
+
+    async def triage_dryrun(request):
+        b = await body_of(request)
+        q = str(b.get("query") or "").strip()
+        if not q:
+            raise ApiError(400, "query must be non-empty")
+        mode_h = str(b.get("mode") or "")
+        eng = mgr(request).engine
+        disc = await asyncio.to_thread(eng.discover, [q], mode_hint=mode_h, max_results=16, per_engine=6)
+        tri = eng.head.triage_candidates(q, disc["route"], disc["results"])
+        return web.json_response({
+            "query": q,
+            "route": disc["route"],
+            "engines": disc["engines"],
+            "to_fetch": tri["to_fetch"],
+            "snippet_only": tri["snippet_only"],
+            "dropped": tri["dropped"],
+        })
+
     router.add_get("/api/web-research", list_)
+    router.add_get("/api/web-research/engine", engine_status)
+    router.add_post("/api/web-research/triage", triage_dryrun)
     router.add_post("/api/web-research/sync", sync_)
     router.add_post("/api/web-research", create)
     router.add_get("/api/web-research/{id}", get_)

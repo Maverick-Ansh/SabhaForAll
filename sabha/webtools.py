@@ -573,6 +573,21 @@ def search(query: str, n: int = 6, strict: bool = False, wiki: bool = True) -> t
             errors.append(f"{name}: nothing relevant")
         except (WebError, ValueError, KeyError) as e:
             errors.append(f"{name}: {e}")
+    # Fallback to Sabha's full zero-key in-house multi-provider engine (DDG Lite, Yahoo, News RSS, OpenAlex, GitHub, HF, SO, HN, Reddit, Local FTS5)
+    try:
+        from .search_engine import default_engine
+        eng = default_engine()
+        disc = eng.discover([query], max_results=n + 4, per_engine=max(6, n))
+        hits = disc.get("results") or []
+        if strict and words:
+            hits = relevant(hits, words) or hits
+        tri = eng.head.triage_candidates(query, disc["route"], hits)
+        ranked = [c for c in tri["all"] if c.get("pre_action") != "drop"][:n] or hits[:n]
+        if ranked:
+            ename = "sabha:" + "+".join((disc.get("engines") or ["inhouse"])[:3])
+            return dated_hits(ranked), ename
+    except Exception as e:
+        errors.append(f"sabha-inhouse: {e}")
     raise WebError("search failed. " + "; ".join(errors))
 
 
@@ -992,52 +1007,20 @@ def extract_prices_from_text(text: str, url: str = "", title: str = "") -> list[
 
 
 def fetch_live_page(url: str, *, fresh: bool = True, timeout: float = 16, max_chars: int = 8000) -> dict:
-    """Fetch a live webpage, extract verified JSON-LD prices + clean text, and fallback to Jina Markdown for JS SPAs."""
-    if not re.match(r"^https?://", url):
-        url = "https://" + url
-    title, text, structured, via = "", "", {"merchant": domain_of(url), "offers": [], "date": ""}, "direct"
-    try:
-        raw, ctype, final = fetch(url, timeout=timeout, max_bytes=4_000_000)
-        if raw[:5] == b"%PDF-" or "pdf" in ctype.lower():
-            text = tidy(pdf_to_text(raw))
-            title = os.path.basename(urllib.parse.urlparse(final).path)
-            via = "pdf"
-        elif "html" in ctype.lower() or raw.lstrip()[:1] == b"<":
-            page = raw.decode("utf-8", "replace")
-            structured = extract_structured(page, final)
-            title, text = html_to_text(page)
-        else:
-            text = tidy(raw.decode("utf-8", "replace"))
-    except WebError:
-        text = ""
-
-    # JS SPA or anti-bot 403/empty fallback: use Jina free JS-rendered Markdown reader
-    if len(text) < 350 and not structured.get("offers"):
-        try:
-            raw2, _, _ = fetch("https://r.jina.ai/" + url, timeout=22, max_bytes=2_000_000)
-            md = tidy(raw2.decode("utf-8", "replace"))
-            if len(md) > len(text):
-                text = md
-                via = "jina_js"
-                if not title:
-                    tm = re.search(r"^Title:\s*(.+)$", md, re.M)
-                    if tm:
-                        title = tm.group(1).strip()[:180]
-        except WebError:
-            pass
-
-    if not structured.get("offers") and text:
-        structured["offers"] = extract_prices_from_text(text, url, title)
-
+    """Fetch a live webpage with Sabha's in-house Readability + JSON-LD + SPA Hydration extractor (no external proxies)."""
+    from .search_engine import fetch_and_extract
+    pg = fetch_and_extract(url, timeout=timeout, max_chars=max_chars)
     return {
-        "url": url,
-        "domain": domain_of(url),
-        "title": title,
-        "date": structured.get("date") or "",
-        "text": text[:max_chars],
-        "offers": structured.get("offers") or [],
-        "via": via,
-        "ok": bool(text or structured.get("offers")),
+        "url": pg.get("url") or url,
+        "domain": pg.get("domain") or domain_of(url),
+        "title": pg.get("title") or "",
+        "date": pg.get("date") or "",
+        "text": (pg.get("text") or "")[:max_chars],
+        "offers": pg.get("offers") or [],
+        "link_ratio": pg.get("link_ratio", 0.0),
+        "via": pg.get("via") or "inhouse_dom",
+        "latency_ms": pg.get("latency_ms", 0),
+        "ok": bool(pg.get("ok")),
     }
 
 
@@ -1067,99 +1050,23 @@ def fetch_pages_parallel(urls: list[str], *, fresh: bool = True, max_pages: int 
 
 def multi_search(queries: list[str], *, mode: str = "general", max_results: int = 16,
                  per_engine: int = 6, max_per_domain: int = 2, gl: str = "") -> dict:
-    """SOTA parallel multi-engine search with Reciprocal Rank Fusion (RRF), Shopping/Community verticals & diversity cap."""
-    clean_qs = [q.strip()[:160] for q in queries if str(q or "").strip()][:6]
-    if not clean_qs:
-        return {"results": [], "offers": [], "engines": [], "queries": []}
-
-    keyed = active_keyed_engines()
-    tasks: list[tuple[str, str, float, object]] = []  # (engine_name, query, weight, callable)
-
-    serper_key = os.environ.get("SERPER_API_KEY", "").strip()
-    tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
-
-    for qi, q in enumerate(clean_qs):
-        if serper_key and mode == "shopping" and qi < 3:
-            tasks.append(("serper_shopping", q, 1.45, lambda _q=q: _serper_shopping(_q, per_engine, serper_key, gl=gl)))
-        for name, key, fn in keyed[:2]:
-            w = 1.25 if name in ("serper", "tavily", "exa") else 1.15
-            if name == "tavily":
-                tasks.append((name, q, w, lambda _q=q, _k=key: _tavily(_q, per_engine, _k, depth="advanced")))
-            else:
-                tasks.append((name, q, w, lambda _q=q, _k=key, _fn=fn: _fn(_q, per_engine, _k)))
-        if not keyed:
-            tasks.append(("duckduckgo", q, 1.0, lambda _q=q: _ddg(_q, per_engine)))
-            if qi < 3:
-                tasks.append(("bing", q, 0.95, lambda _q=q: _bing(_q, per_engine)))
-        # High-signal community & tech verticals (zero-key!)
-        if qi == 0 and mode in ("shopping", "tech", "general"):
-            tasks.append(("reddit", q, 0.85, lambda _q=q: _reddit(_q, 5)))
-        if qi == 0 and mode == "tech":
-            tasks.append(("hn", q, 0.90, lambda _q=q: _hn(_q, 5)))
-
-    fused: dict[str, dict] = {}
-    engines_ok: set[str] = set()
-    direct_offers: list[dict] = []
-
-    with ThreadPoolExecutor(max_workers=min(10, max(1, len(tasks)))) as ex:
-        futs = {ex.submit(fn): (ename, q, weight) for ename, q, weight, fn in tasks}
-        for fut in as_completed(futs):
-            ename, _q, weight = futs[fut]
-            try:
-                hits = fut.result() or []
-            except Exception:
-                continue
-            if hits:
-                engines_ok.add(ename)
-            for rank, h in enumerate(hits, start=1):
-                url = str(h.get("url") or "").strip()
-                if not url:
-                    continue
-                if h.get("offer"):
-                    direct_offers.append(h["offer"])
-                key = normalize_url(url)
-                rrf = weight / (20.0 + rank)
-                if h.get("date") and any(y in str(h["date"]) for y in ("2025", "2026")):
-                    rrf *= 1.15
-                if h.get("offer"):
-                    rrf *= 1.25
-                rec = fused.get(key)
-                if rec is None:
-                    fused[key] = {
-                        "title": h.get("title") or "",
-                        "url": url,
-                        "domain": domain_of(url),
-                        "snippet": h.get("snippet") or "",
-                        "date": h.get("date") or "",
-                        "offer": h.get("offer"),
-                        "engines": [ename],
-                        "score": rrf,
-                    }
-                else:
-                    rec["score"] += rrf
-                    if ename not in rec["engines"]:
-                        rec["engines"].append(ename)
-                    if len(h.get("snippet") or "") > len(rec["snippet"]):
-                        rec["snippet"] = h["snippet"]
-                    if not rec["date"] and h.get("date"):
-                        rec["date"] = h["date"]
-                    if not rec.get("offer") and h.get("offer"):
-                        rec["offer"] = h["offer"]
-
-    ranked = sorted(fused.values(), key=lambda x: -x["score"])
-    # Domain diversity cap so one store/aggregator never hogs all slots
-    diverse, dom_cnt = [], {}
-    for r in ranked:
-        dom = r["domain"] or r["url"]
-        if dom_cnt.get(dom, 0) >= max_per_domain:
-            continue
-        dom_cnt[dom] = dom_cnt.get(dom, 0) + 1
-        diverse.append(r)
-        if len(diverse) >= max_results:
-            break
-
-    direct_offers.sort(key=lambda o: (o.get("price") is None, o.get("price") or 1e18))
-    return {"results": diverse, "offers": direct_offers[:12], "engines": sorted(engines_ok), "queries": clean_qs}
+    """In-house zero-key multi-provider search with Front-Head intent routing, RRF fusion & utility triage."""
+    from .search_engine import default_engine
+    eng = default_engine()
+    disc = eng.discover(queries, mode_hint=mode, max_results=max_results, per_engine=per_engine,
+                        max_per_domain=max_per_domain, gl=gl)
+    q0 = (disc.get("queries") or [""])[0]
+    tri = eng.head.triage_candidates(q0, disc["route"], disc["results"])
+    return {
+        "results": tri["all"],
+        "to_fetch": tri["to_fetch"],
+        "snippet_only": tri["snippet_only"],
+        "dropped": tri["dropped"],
+        "route": disc["route"],
+        "offers": disc["offers"],
+        "engines": disc["engines"],
+        "queries": disc["queries"],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

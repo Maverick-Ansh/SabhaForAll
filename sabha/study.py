@@ -133,7 +133,9 @@ _SUBSTANTIVE_MATH_RE = re.compile(
 _INLINE_MATH_SPAN_RE = re.compile(r"\$([^$\n]{1,200})\$")
 _SCORE_ONLY_MATH_RE = re.compile(r"^\s*(?:\\(?:le|ge|pm|approx|times)\s*)?[\d.,]+(?:\s*(?:\\pm|\\times)\s*[\d.,]+)?\s*(?:\\%|%|x|×)?\s*(?:\([^)]*\))?\s*$")
 _BENCH_CITE_RE = re.compile(r"\[\d+\]")
-_PADDED_INLINE_DOLLAR_RE = re.compile(r"(?<!\$)(?<!\\)\$([ \t]+([^\s$](?:[^$\n]*?[^\s$\\])?)[ \t]*|[ \t]*([^\s$](?:[^$\n]*?[^\s$\\])?)[ \t]+)\$(?!\$)")
+_PADDED_INLINE_DOLLAR_RE = re.compile(
+    r"(?:^|(?<=[\s(\[:\"']))(?<!\$)\$([ \t]+([^\s$](?:[^$\n]*?[^\s$\\])?)[ \t]*|[ \t]*([^\s$](?:[^$\n]*?[^\s$\\])?)[ \t]+)\$(?!\$)(?=$|[\s)\],.;:!?'\"])"
+)
 _BACKTICK_TEX_RE = re.compile(r"`(\s*(?:\$\$?[\s\S]+?\$\$?|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|[^`\n]*\\(?:frac|sum|prod|int|sqrt|mathbb|mathcal|theta|alpha|beta|gamma|sigma|Sigma|lambda|tau|nabla|partial|exp|log|cdot|times|le|ge|leq|geq|approx|equiv|sim|bar|hat|tilde|vec|bm|mathbf|mathrm|text|overline|leftarrow|rightarrow|varepsilon|epsilon|mu|delta|Delta|pi|phi|varphi|omega|Omega|ell)[^`\n]*)\s*)`")
 
 

@@ -472,15 +472,19 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       'ws-btn sm ws-del-head',
     );
 
+    const audit = rec.decision_audit || null;
+    const rejTotal = (audit ? ((audit.pre_dropped || 0) + (audit.rejected_useless || 0)) : (st.pages_rejected || 0));
     const head = h('div.ws-head', null,
       h('div.ws-head-main', null,
         h('div.ws-head-title-row', null,
           h('h2.ws-title', null, rec.query || rec.id),
           h('span.ws-pill', null, MODE_LABELS[rec.mode] || rec.mode || 'Research'),
+          audit?.intent ? h('span.ws-pill.head', null, `Head · ${audit.intent.replace(/_/g, ' ')}`) : null,
+          audit?.neural_head_used ? h('span.ws-pill.head', null, 'Neural Gate') : null,
           rec.in_cloud ? h('span.ws-pill.cloud', null, 'HF Cloud') : null,
         ),
         h('div.ws-stats', null,
-          `${st.rounds || 1} round${(st.rounds || 1) === 1 ? '' : 's'} · ${st.urls_scanned || sources.length} URLs · ${st.pages_read || 0} live pages · ${offers.length} verified price${offers.length === 1 ? '' : 's'}${st.elapsed_s ? ` · ${st.elapsed_s}s` : ''}${st.engines?.length ? ` · ${st.engines.join(', ')}` : ''}`,
+          `${st.rounds || 1} round${(st.rounds || 1) === 1 ? '' : 's'} · ${st.urls_scanned || sources.length} URLs · ${st.pages_read || 0} high-signal pages${rejTotal ? ` · ${rejTotal} useless filtered` : ''}${audit?.local_index_hits ? ` · ${audit.local_index_hits} local-index` : ''} · ${offers.length} verified price${offers.length === 1 ? '' : 's'}${st.elapsed_s ? ` · ${st.elapsed_s}s` : ''}${st.engines?.length ? ` · ${st.engines.join(', ')}` : ''}`,
         ),
       ),
       h('div.ws-head-acts', null, watchRecBtn, copyBtn, dlBtn, headDelBtn),
@@ -591,12 +595,14 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
         );
       }
     } else if (stop.id === 'lantern') {
-      card.append(h('div.ws-guide-subhead', null, `Verified Sources (${sources.length})`));
+      card.append(h('div.ws-guide-subhead', null, `Verified High-Signal Sources (${sources.length})`));
       if (!sources.length) {
-        card.append(h('p.ws-muted', null, 'No live sources captured. Adding a free SERPER_API_KEY or TAVILY_API_KEY in Profile unlocks Google Web & Shopping.'));
+        card.append(h('p.ws-muted', null, 'No high-utility live sources captured for this query. Try broadening the keywords or running Fresh Deep Scout.'));
       } else {
         card.append(buildSourceCards(sources));
       }
+      const rej = buildDecisionHeadAudit(rec.decision_audit);
+      if (rej) card.append(rej);
     } else if (stop.id === 'horizon') {
       card.append(h('div.ws-guide-subhead', null, 'Critic Gap-Fill & Verification'));
       if (gaps.length) {
@@ -687,32 +693,60 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
 
   function buildSourceCards(sources) {
     return h('div.ws-sources-grid', null,
-      ...sources.map((s) =>
-        h('a.ws-src-card', { href: s.url || '#', target: '_blank', rel: 'noopener' },
+      ...sources.map((s) => {
+        const pct = s.utility != null ? Math.round(Number(s.utility) * 100) : null;
+        const vcls = s.verdict === 'high_value' ? 'hv' : s.verdict === 'usable' ? 'us' : '';
+        return h('a.ws-src-card', { href: s.url || '#', target: '_blank', rel: 'noopener' },
           h('div.ws-src-top', null,
             h('span.ws-src-num', null, `[${s.n || '•'}]`),
             h('span.ws-src-dom', null, s.domain || ''),
             s.date ? h('span.ws-src-date', null, s.date) : null,
+            pct != null ? h('span', { class: `ws-pill ws-util ${vcls}` }, `${pct}% ${s.verdict === 'high_value' ? 'high-value' : s.verdict || ''}`.trim()) : null,
             s.via ? h('span.ws-pill', null, s.via) : null,
           ),
           h('div.ws-src-title', null, s.title || s.url),
           s.snippet ? h('div.ws-src-snip', null, s.snippet) : null,
-        ),
+        );
+      }),
+    );
+  }
+
+  function buildDecisionHeadAudit(audit) {
+    if (!audit) return null;
+    const samples = audit.rejected_samples || [];
+    const preN = audit.pre_dropped || 0;
+    const postN = audit.rejected_useless || 0;
+    if (!preN && !postN && !samples.length) return null;
+    return h('details.ws-audit-box', null,
+      h('summary.ws-audit-sum', null,
+        h('span.ws-audit-dot', null),
+        `Front-Head Decision Model filtered ${preN + postN} useless/low-value candidate${preN + postN === 1 ? '' : 's'} `,
+        h('span.ws-muted', null, `(${preN} pre-fetch · ${postN} post-fetch · ${audit.kept_high_value || 0} high-value kept)`),
       ),
+      samples.length ? h('div.ws-audit-list', null,
+        ...samples.map((r) => h('div.ws-audit-row', null,
+          h('span', { class: `ws-pill ws-stage ${r.stage === 'post_fetch' ? 'post' : 'pre'}` }, r.stage === 'post_fetch' ? 'post-fetch' : 'pre-fetch'),
+          h('strong.ws-audit-dom', null, r.domain || ''),
+          h('span.ws-audit-rsn', null, String(r.reason || 'useless').replace(/_/g, ' ')),
+          r.utility != null ? h('span.ws-audit-sc', null, `${Math.round(Number(r.utility) * 100)}%`) : null,
+        )),
+      ) : null,
     );
   }
 
   function buildPricesSourcesView(rec) {
     const offers = rec.offers || [];
     const sources = rec.sources || [];
+    const auditBox = buildDecisionHeadAudit(rec.decision_audit);
     return h('div.ws-ps-wrap', null,
       offers.length
         ? h('div.ws-section', null, h('h3.ws-sec-title', null, `Verified Prices (${offers.length})`), buildPriceBars(offers))
         : null,
       h('div.ws-section', null,
-        h('h3.ws-sec-title', null, `Verified Sources (${sources.length})`),
+        h('h3.ws-sec-title', null, `Verified High-Signal Sources (${sources.length})`),
         sources.length ? buildSourceCards(sources) : h('p.ws-muted', null, 'No sources recorded for this search.'),
       ),
+      auditBox ? h('div.ws-section', null, auditBox) : null,
     );
   }
 

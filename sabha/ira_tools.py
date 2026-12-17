@@ -389,16 +389,18 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
                 save=True,
             )
             st = rec.get("stats") or {}
+            audit = rec.get("decision_audit") or {}
+            rej_n = (audit.get("pre_dropped") or 0) + (audit.get("rejected_useless") or 0)
             offers = rec.get("offers") or []
             top = offers[0] if offers else None
             trace["ref"] = {"tab": "ira", "web_scout_id": rec["id"]}
             trace["summary"] = (
-                f"Best: {top.get('price_raw') or top.get('price')} @ {top.get('merchant')} ({len(offers)} offers, saved {rec['id']})"
-                if top else f"{st.get('pages_read', 0)} live pages · {st.get('urls_scanned', 0)} URLs (saved {rec['id']})"
+                f"Best: {top.get('price_raw') or top.get('price')} @ {top.get('merchant')} ({len(offers)} offers, {rej_n} useless filtered, saved {rec['id']})"
+                if top else f"{st.get('pages_read', 0)} high-signal pages · {rej_n} useless filtered (saved {rec['id']})"
             )
             out = (
                 f"Saved Web Scout run `{rec['id']}` ({st.get('rounds', 1)} round, {st.get('urls_scanned', 0)} URLs, "
-                f"{st.get('pages_read', 0)} live pages, {len(offers)} verified offers).\n\n"
+                f"{st.get('pages_read', 0)} high-signal pages, {rej_n} useless filtered by Decision Head, {len(offers)} verified offers).\n\n"
                 + str(rec.get("report") or "")
             )
             return out[:4800], trace
