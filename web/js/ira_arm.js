@@ -432,7 +432,8 @@ export function handOutline(rig, pose) {
   return (rig.hull || []).map(([x, y]) => {
     const rx = x - rig.wrist[0],
       ry = y - rig.wrist[1];
-    const a = (rx * ux + ry * uy) * pose.handScale,
+    const along = rx * ux + ry * uy,
+      a = along > 0 ? along * pose.handScale : along, // foreshortened in front of the wrist only, as drawn
       b = rx * vx + ry * vy;
     const px = a * ux + b * vx,
       py = a * uy + b * vy;

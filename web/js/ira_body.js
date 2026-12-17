@@ -93,12 +93,17 @@ export function handsState({ known, busy, uncross, open, armDown }) {
 //              them. It is asked again before every stroke and when the hand changes: hands taken back
 //              mid-line (another companion, whose arms are still crossed) take the pen away and the line
 //              waits. A wait is at most READY_WAIT ms (by the clock, timers.now or performance.now); past
-//              that the line is completed without the pen, never with it drawn over arms that are not free
+//              that the line is completed without the pen, never with it drawn over arms that are not free.
+//              Hands back cut a wait short and a later loss waits its full time again, so a line that has
+//              not moved on for STALL_WAIT ms is completed at once, however her readiness comes and goes
 //   penless    () => boolean, nothing on screen can free her hands (painted crossed or holding something,
 //              with no rig that moves them): the line is completed at once, without the pen
 //   recheck()  call it the moment readiness, penless or reduced motion changes: the pen leaves (or the
 //              line completes) on that frame, not at the next stroke
 export const READY_WAIT = 1400;
+// A line that has not moved on for this long is completed at once, however her readiness comes and goes
+// (Astra: readiness flapping every 100 ms left a line at "o" after 6 s, each wait cut short by a recovery).
+export const STALL_WAIT = 2 * READY_WAIT;
 export function createNotePad(host, { reduced = () => false, onWriting, hand = () => null, ready = () => true, penless = () => false, timers = globalThis } = {}) {
   const clock = typeof timers.now === 'function' ? () => timers.now() : () => performance.now();
   // the pen may be shown: her hands are free, and they can be
@@ -127,6 +132,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
     return pen;
   };
   const later = (fn, ms) => {
+    if (closed) return 0; // nothing is scheduled once the pad is closed (destroy may run inside a callback)
     const id = timers.setTimeout(() => {
       live.delete(id);
       fn();
@@ -190,8 +196,9 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const ink = document.createElement('span');
       ink.className = 'ira-pad-ink';
       line.append(ink);
-      // deadline: when a wait for her hands gives up, set when they were lost (recheck) or first waited for
-      const me = (current = { line, pen: null, atOnce: null, deadline: null });
+      // deadline: when a wait for her hands gives up, set when they were lost (recheck) or first waited for,
+      // cleared when they are back; moved: when the line last moved on (STALL_WAIT)
+      const me = (current = { line, pen: null, atOnce: null, deadline: null, moved: clock() });
       list.append(line);
       while (list.children.length > 3) list.firstElementChild.remove(); // the pad holds the last three
 
@@ -202,12 +209,14 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const finish = () => {
         if (over) return;
         over = true;
+        if (closed) return resolve(); // destroy has already told the avatar writing is over
         if (current?.line === line) {
           current.pen?.remove();
           current = null;
         }
         line.classList.add('is-done'); // draws the tick
         tell({ writing: false, stroke: 0 });
+        if (closed) return resolve(); // destroyed from inside onWriting
         later(resolve, 260);
       };
       // reduced motion or hands that cannot be freed, from the start or part way: the rest at once, no pen
@@ -225,6 +234,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const { at, total } = planStrokes(shown, { seed: shown.length * 31 + list.children.length });
       const chars = [...shown];
       tell({ writing: true, stroke: 0 });
+      if (closed) return quit(); // destroyed from inside onWriting
       let i = 0;
       const step = () => {
         if (over) return;
@@ -242,7 +252,10 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         let out = '';
         while (i < chars.length && at[i] <= t0 + 12) out += chars[i++];
         ink.append(document.createTextNode(out));
+        me.moved = clock();
         if (/\S/.test(out)) tell({ writing: true, stroke: i / chars.length });
+        if (over) return;
+        if (closed) return quit(); // destroyed from inside onWriting
         if (i >= chars.length) later(finish, 140);
         else later(step, at[i] - t0);
       };
@@ -260,6 +273,8 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         if (closed) return quit();
         if (reduced() || penless()) return atOnce();
         me.deadline ??= clock() + READY_WAIT;
+        // a line that has stopped moving is finished at once, however briefly her hands came back meanwhile
+        if (clock() - me.moved >= STALL_WAIT) return atOnce();
         if (free()) {
           me.deadline = null;
           return begin();
@@ -278,11 +293,15 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
   function recheck() {
     if (!current) return;
     if (reduced() || penless()) return current.atOnce?.();
-    if (current.pen && !free()) {
-      current.pen.remove();
-      current.pen = null;
-      current.deadline ??= clock() + READY_WAIT; // the wait for her hands counts from now
+    if (free()) {
+      // back: a later loss waits its full time again (Astra: lost at 230, back at 260 and lost at 590 ended
+      // the wait at 1,640, from the first loss). A line that keeps stalling is bounded by STALL_WAIT.
+      current.deadline = null;
+      return;
     }
+    current.pen?.remove();
+    current.pen = null;
+    current.deadline ??= clock() + READY_WAIT; // the wait for her hands counts from now
   }
 
   return {

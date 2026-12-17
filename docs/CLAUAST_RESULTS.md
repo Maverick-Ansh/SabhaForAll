@@ -229,12 +229,63 @@ GPT Astra reviewed the code and the art, not just the plan.
     opacity, which is what a notch in the outline leaves as it closes while the hand foreshortens:
     1 px at 60–75 % at a few points. The old cut's seam (5–31 px at 42–53 %) fails it on both counts.
 
+- **Sixth review:** Astra confirmed the fifth review's fixes: 83 tests pass, Elena is penless on both
+  renderers, holds and the paused switch work, the speeds reproduce, and 270 GPU samples read 0 %.
+  Astra held the release on:
+  - **The seam check posed the wrong arm:** it posed the arm along the nominal lift, but the page also
+    adds the hand's lag, the elbow's give and each gesture's variation. On live poses, Aria's cuff
+    showed 8 px down to 40 % opacity (s .616) and 7 px down to 48.9 % (s .82). The real canvas showed
+    6 adjacent pixels at 52.9 %.
+  - **A tolerance blind to place:** up to 3 px above 50 % were excused anywhere, so a 3 px scratch
+    Astra planted at (111,388)–(113,386), at 68–70 %, passed.
+  - **Destroy from inside a writing callback** told the avatar twice that writing was over.
+  - **A brief recovery kept a stale deadline.** With hands lost at 230 ms, back at 260 and lost again
+    at 590, the line completed at 1,640 ms. Hands flapping every 100 ms left a line unfinished after
+    6.2 s.
+  - **A raw frame override,** `hold({ frame: { cross } })`, bypassed readiness.
+  - **The speed test's regression frame was one early:** frame 351 gives 517.83°/s, but the worst is
+    frame 352 at 517.88°/s. Its `fastest > 515` was already met by the sweep alone.
+
+  All fixed:
+  - **Live poses:** `scripts/arm_poses.mjs` runs the page's own planner (`ira_arm.js`) through 26
+    scripts and records every pose it draws: 2,253 for Aria, 2,167 for Ira. The scripts cover each
+    draw at either end, six speech seeds and Astra's fast re-raise. The rig script checks the seam on
+    every one of these poses.
+  - **A sharper test:** a seam is a pixel inside the arm's outline that lets more than 25 % of the
+    stage through while, within 3 px on both sides (along a row, a column or a diagonal), the arm is
+    90 % or more opaque. That is a valley, not an edge. On the fifth review's layers it finds 168 bad
+    poses, the worst 8 px at 39.6 %, which reproduces Astra's numbers.
+  - **Excused only where declared:** the one pixel excused is on a crease in Aria's outline at
+    (87,383), declared in the rig with its radius and a floor of 70 %. Nothing else is excused.
+  - **The check tests itself:** it must catch scratches planted in the hand, wherever the hand has a
+    spot for them. Astra's own scratch, at her exact pixels on Aria, is caught in 30 of 2,253
+    live poses. One in front of the wrist is caught in 775 of 2,253 for Aria and 200 of 2,167
+    for Ira. If the check misses one, the cut is refused.
+  - **Aria's cut:** her hand now runs 12 px under the cuff (it was 4) but stops 1 px inside the
+    sleeve's outline, so no skin shows outside the sleeve, where Astra found the notch at (87,382).
+  - **Found along the way:** the hand foreshortened behind the wrist too, which pulled the part under
+    the cuff out from beneath it as she lifted. It now foreshortens only in front of the wrist, in the
+    shader, in `ira_arm.js`'s hand outline and in the rig script alike.
+  - **Result:** 0 seams in all 2,253 live poses for Aria (1 px excused on the declared crease) and in
+    all 2,167 for Ira. Re-cut from the same art, both companions' layers and rigs come out
+    byte-identical to the committed ones.
+  - **Destroy:** the pad checks for closure after every callback it makes, schedules nothing once
+    closed, and tells the avatar exactly once.
+  - **The deadline** is cleared when her hands come back and set whenever they are not free, pen in or
+    not. A line that makes no stroke progress for 2.8 s (twice the wait) completes at once.
+  - **Readiness comes from the final frame,** after `hold()`'s frame overrides.
+  - **Found along the way:** the arm and cross planners wrote each pose into the frame's previous
+    object, which after a `hold({ frame: { arm } })` was the caller's own held object. The planner's
+    pose (arm down) replaced the held one on every tick, and readiness took the override for the
+    planner's arm. Each planner now has its own object.
+  - **The speed test** includes frame 352 and asserts its measured 517.88°/s.
+
 ## Art status
 
 | Companion | Body art | State |
 |---|---|---|
 | Ira | rest torso, presenting hand (76°), crossed forearms, pen hand | jointed arm and uncross live |
-| Aria | rest torso, presenting hand, pen hand | jointed arm live. Her v5 explain (seed 7) keeps the camel sleeve continuous. The hand is cut with its own outline (the jacket is close to her skin), tucked 4 px under the cuff, and fills whatever the forearm's soft edge leaves there, so the joint shows no pale ring, gap or see-through seam |
+| Aria | rest torso, presenting hand, pen hand | jointed arm live. Her v5 explain (seed 7) keeps the camel sleeve continuous. The hand is cut with its own outline (the jacket is close to her skin), runs 12 px under the cuff but never into the sleeve's outer pixel, and fills whatever the forearm's soft edge leaves there. Over all 2,253 poses her planner draws, the joint shows no pale ring, gap or see-through seam |
 | Meera | pen hand | |
 | Zara | four rest torsos | sleeves come out stiff and boxy; not picked. Painted with crossed arms and no rig to open them: her notes are completed without the pen |
 | Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless. Tara (crossed arms), Elena (partly crossed), Chloe, Sora and Maya are painted with busy hands, so their notes are completed without the pen |
@@ -274,7 +325,7 @@ The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 29 test
 - **Fades:** every rig's baked fade passes the page's check; one that brightens slowly lower down
   does not.
 
-The note pad (`tests/ira_body.test.mjs`, 25 tests) checks every 10 ms that a pen is on the pad only
+The note pad (`tests/ira_body.test.mjs`, 28 tests) checks every 10 ms that a pen is on the pad only
 while her hands are free. It covers:
 - a slow load
 - a companion switch mid-note
@@ -282,6 +333,10 @@ while her hands are free. It covers:
 - penless companions
 - a wait under timers that fire three times late
 - destroy while waiting, writing or in the closing pause
+- destroy from inside the writing callback, on the first stroke or the last (told exactly once, no
+  timer left)
+- hands back for a moment inside the first stroke's gap (the wait counts from the last loss)
+- hands flapping every 100 ms (the line completes within 2.8 s)
 
 The stage's readiness (`handsState`) is checked against a table covering Zara, Tara, Elena, a failed
 rig and the 2D fallback. The speech engine
@@ -345,6 +400,20 @@ WebGL on SwiftShader (the CPU); the NVIDIA GPU stayed at 0 % and 0 MiB throughou
     Ira, and the line completes at the deadline.
   - **Earlier checks:** reduced motion, the 2D fallback, a 503 rig, the slow load, the switch mid-note
     and the failed clause all still pass.
+- **After the sixth review:**
+  - **Aria's cuff in the real shader:** 48 live poses were held, Astra's two frames among them. The
+    plate was blanked and the arm's opacity read back from the canvas. There are 0 seams. With the
+    fifth review's hand layer, 20 of the 48 show one (worst 5 px at 63.5 %). Inside the arm the canvas
+    matches the rig script's model to a median of 0.04 in opacity. Just outside the outline it draws
+    up to 0.14 more, because the GPU picks a softer mip for the foreshortened hand. That blur can hide
+    a seam but never make one, so the script's sharp model is the stricter of the two.
+  - **Held frames:** Ira is writing with her arms open when a snapshot of her crossed arms is held.
+    The pen is off for all 4 s, the held pose is drawn unchanged, and the line completes without the
+    pen at 1.4 s. The same holds for Aria with a raised arm held. With the planner writing into the
+    held object, as before, the held cross was overwritten in 53 of 54 frames and the pen showed in 41.
+  - **Earlier checks:** the busy companions (Elena included), a 503 rig, the 2D fallback, `hold()` of
+    the arm, the paused switch, reduced motion, the slow load, the switch mid-note, the failed clause
+    and Aria's lift all still pass. All of it ran on SwiftShader, with the laptop's GPU at 0 %.
 
 ## Not done yet (honest list)
 

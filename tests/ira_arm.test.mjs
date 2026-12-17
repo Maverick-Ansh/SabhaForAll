@@ -131,8 +131,8 @@ test("every companion's arm rig keeps the speed limits and the fingertips clear 
     // Asked again while a short gesture lowers (or still rises): turned round, within the same limits. A
     // re-raise uses some 20 draws by then (the held frames draw accent timing too; up to 356 by the end), so
     // every draw is set: all at one end, or all at one end but one at the other (Astra: only draw 4 at its
-    // top, asked at 1,462.5 ms, turns Aria's forearm at 517.9 deg/s). A full sweep of every frame takes 40 s
-    // a rig; this one asks every 17th frame, plus Astra's case itself.
+    // top, asked at 1,466.67 ms, frame 352, turns Aria's forearm at 517.88 deg/s). A full sweep of every
+    // frame takes 40 s a rig; this one asks every 17th frame, plus Astra's case and the frame before it.
     const N = 40,
       step = 1000 / 240,
       patterns = [];
@@ -152,12 +152,17 @@ test("every companion's arm rig keeps the speed limits and the fingertips clear 
     };
     let fastest = 0;
     for (const pat of patterns)
-      for (const fi of [...Array(37)].map((_, j) => 72 + 17 * j).concat(pat.base === 0 && pat.k === 3 ? [351] : [])) {
+      for (const fi of [...Array(37)].map((_, j) => 72 + 17 * j).concat(pat.base === 0 && pat.k === 3 ? [351, 352] : [])) {
         const sp = reraise(pat, fi);
         fastest = Math.max(fastest, sp.w);
         assert.ok(sp.w < 520 && sp.v < 800, `${id}, draws ${pat.base}/${pat.k}, asked again at ${(fi * step).toFixed(1)}: ${sp.w.toFixed(1)} deg/s, ${sp.v.toFixed(0)} px/s`);
       }
-    if (id === 'aria') assert.ok(fastest > 515, `Astra's case is in the sweep (${fastest.toFixed(1)} deg/s)`);
+    if (id === 'aria') {
+      // her case itself, measured: the fastest turn of the whole search (the sweep alone reaches 515.7)
+      const astra = reraise({ base: 0, k: 3 }, 352);
+      assert.ok(Math.abs(astra.w - 517.88) < 0.05, `Astra's case, asked again at ${(352 * step).toFixed(2)} ms: ${astra.w.toFixed(3)} deg/s`);
+      assert.ok(fastest >= astra.w, `the sweep includes it (${fastest.toFixed(3)} deg/s)`);
+    }
     for (let seed = 1; seed <= 20; seed++) {
       const arm = createArm({ rand: prng(seed) });
       const stress = (t) => [0, 1, 2].map((k) => 700 * k + 700 - (t % 700) + 30);

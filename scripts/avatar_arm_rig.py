@@ -25,6 +25,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -68,9 +69,18 @@ ARM["aria"] = {
     # motion's variation (ceiling 520), the wrist at 380-420 px/s
     "ctrl": ((-68, 15), (-21, 88)),
     "clean_matte": True,
+    # px the wrist reaches under the cuff (inside its outline, OUTLINE_KEEP px clear of its edge): the cuff's
+    # right wall is 7 px thick, and mid-lift the hand moves that far against the forearm there
+    "cuff_reach": 12,
+    # where her left outline passes from the hand to the cuff, the two soft edges meet on the outline itself:
+    # over the live poses one pixel there, 3 px in, dips to 73 % in one pose of 2253 (s .81). Excused only
+    # there (hand-sprite centre and radius), only within 3 px of the outline and never under the floor:
+    # (centre, radius, floor). A see-through pixel anywhere else counts, however faint
+    "outline_creases": [((87, 383), 2, 0.70)],
 }
 HANG = 1.15        # hanging forearm length over the held one: the held forearm leans toward the camera
 FINGER_GAP = 12    # px the fingertips keep from the left edge whenever they are above the fade
+OUTLINE_KEEP = 1   # px inside the arm's outer outline the hand never fills under the forearm
 FADE_TOP = 425     # the stage fades the body out from here to the bottom of the frame
 
 
@@ -178,9 +188,16 @@ def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
     hand = lab == best
     inner_h = ndimage.binary_erosion(hand, iterations=2)
     if spec.get("clean_matte"):
-        # the generated frame's matte is dotted round the hand: its edge from the mask, not from that alpha
-        # and the wrist carries on a few px under the cuff, so no gap opens at the cuff when the hand turns
-        under_cuff = ndimage.binary_dilation(hand, iterations=4) & (_poly(spec["fore"]) > 0.5)
+        # the generated frame's matte is dotted round the hand: its edge from the mask, not from that alpha.
+        # The wrist carries on under the cuff, so no gap opens at the cuff as the hand turns and foreshortens
+        # against the forearm (Astra: 8 px at 40 % mid-lift where it reached only 4 px under the cuff's thin
+        # wall), but never within OUTLINE_KEEP px of the sleeve's outline: there the hand showed through the
+        # sleeve's soft edge, and filling the cuff's narrow tip gave the hand a copy of it, a horn that parted
+        # from the real tip as the two turned and pinched a see-through pinhole between them. And only where
+        # the painting is: the cuff's outline runs past her silhouette on the left, and the hand carried a
+        # sliver of skin out there with a gap between it and the hand (Astra's notch at (87, 382))
+        sleeve = ndimage.binary_erosion(_poly(spec["fore"]) > 0.5, iterations=OUTLINE_KEEP)
+        under_cuff = ndimage.binary_dilation(hand, iterations=spec.get("cuff_reach", 4)) & sleeve & (a > 0.5)
         hand_a = g._soft((ndimage.binary_erosion(hand & (a > 0.5), iterations=1) | under_cuff).astype(np.float32), 0.8)
     else:
         hand_a = a * g._soft(ndimage.binary_erosion(hand, iterations=1).astype(np.float32), 0.7)
@@ -199,6 +216,12 @@ def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
         # so together they are as opaque as the painting. Only at the cuff, so the hand carries no fringe of
         # jacket anywhere else.
         junction = ndimage.binary_dilation(hand, iterations=3) & (g._grow(_poly(spec["fore"]), 3) > 0.5)
+        if spec.get("hand_poly"):
+            # nor along the arm's outer outline: beside the cuff's thin tip the fill took the jacket behind it
+            # and wrapped the hand round the outside of the cuff (the same pinhole). The arm's outline is the
+            # hand's and the forearm's together, closed over the thin rim between them, which stays filled
+            arm = ndimage.binary_closing((_poly(spec["fore"]) > 0.5) | (_poly(spec["hand_poly"]) > 0.5), iterations=3)
+            junction &= ~ndimage.binary_dilation(~arm, iterations=OUTLINE_KEEP)
         need = np.clip((a - fore_a) / np.maximum(1 - fore_a, 1e-3), 0, 1)
         hand_a = np.where(junction, np.maximum(hand_a, need), hand_a)
 
@@ -257,37 +280,55 @@ def _rot(t: float) -> np.ndarray:
     return np.array([[c, -s_], [s_, c]])
 
 
-def render(av: str, layers: dict, s: float, parts: bool = False):
-    """Plate, then hand, then forearm, sampled through the inverse joint transforms (as the shader does).
-    parts: the posed hand and forearm alone (premultiplied RGBA), before the plate and the fades."""
+def _sample(img, src):
+    """Bilinear, premultiplied, as the shader samples a layer; src: source (x, y) per output pixel."""
     from scipy import ndimage
 
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    pm = arr.copy()
+    pm[..., :3] *= pm[..., 3:4]
+    coords = [src[..., 1], src[..., 0]]
+    return np.stack([ndimage.map_coordinates(pm[..., i], coords, order=1, cval=0) for i in range(4)], -1)
+
+
+def _posed(av: str, layers: dict, q: dict, box=(0, 0, 512, 512)):
+    """The hand and the forearm posed by joint transforms q (premultiplied RGBA) over the pixels of box
+    (x0, y0, x1, y1), and where each pixel samples the hand sprite."""
     spec = ARM[av]
-    q = pose(av, s)
     E0, W0 = np.asarray(spec["elbow"], float), np.asarray(spec["wrist"], float)
     f0 = (W0 - E0) / np.linalg.norm(W0 - E0)
     n0 = np.array([-f0[1], f0[0]])
     tilt = math.radians(spec["tilt"])
     u0 = np.array([-math.sin(tilt), -math.cos(tilt)])
     v0 = np.array([-u0[1], u0[0]])
-    yy, xx = np.mgrid[0:512, 0:512].astype(np.float64)
+    x0, y0, x1, y1 = box
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float64)
     P = np.stack([xx, yy], -1)
-
-    def sample(img, src):
-        arr = np.asarray(img, dtype=np.float32) / 255.0
-        pm = arr.copy()
-        pm[..., :3] *= pm[..., 3:4]
-        coords = [src[..., 1], src[..., 0]]
-        return np.stack([ndimage.map_coordinates(pm[..., i], coords, order=1, cval=0) for i in range(4)], -1)
-
     # forearm: rotate back, then undo the stretch along the forearm (not behind the elbow: the cap stays round)
     d = (P - q["elbow"]) @ _rot(-q["da"]).T
     t, n = d @ f0, d @ n0
     t = np.where(t > 0, t * q["k"], t)
-    fore = sample(layers["fore"], E0 + t[..., None] * f0 + n[..., None] * n0)
+    fore = _sample(layers["fore"], E0 + t[..., None] * f0 + n[..., None] * n0)
     d = (P - q["wrist"]) @ _rot(-q["psi"]).T
     a_, b_ = d @ u0, d @ v0
-    hand = sample(layers["hand"], W0 + (a_ / q["sh"])[..., None] * u0 + b_[..., None] * v0)
+    # foreshortened only in front of the wrist: the part inside the sleeve is the forearm's, and shrinking it
+    # toward the wrist pulled it out from under the cuff's wall (as the forearm keeps its round end)
+    src = W0 + np.where(a_ > 0, a_ / q["sh"], a_)[..., None] * u0 + b_[..., None] * v0
+    return _sample(layers["hand"], src), fore, src
+
+
+def render(av: str, layers: dict, s: float, parts: bool = False, q: dict | None = None):
+    """Plate, then hand, then forearm, sampled through the inverse joint transforms (as the shader does).
+    parts: the posed hand and forearm alone (premultiplied RGBA), before the plate and the fades.
+    q: joint transforms to use instead of the nominal pose at s (a live pose, see live_poses)."""
+    spec = ARM[av]
+    q = q or pose(av, s)
+    E0 = np.asarray(spec["elbow"], float)
+    f0 = (np.asarray(spec["wrist"], float) - E0) / np.linalg.norm(np.asarray(spec["wrist"], float) - E0)
+    n0 = np.array([-f0[1], f0[0]])
+    yy = np.mgrid[0:512, 0:512][0].astype(np.float64)
+    hand, fore, _ = _posed(av, layers, q)
+    sample = _sample
     if parts:
         return hand, fore
     plate = np.asarray(layers["plate"], dtype=np.float32) / 255.0
@@ -358,7 +399,8 @@ def clearance(av: str, layers: dict, steps: int = 101, offsets=((0.0, 0.0, 0.0, 
             vw = _vary_w(s)
             q = pose(av, s, P, ox * vw - LEAN, oy * vw, dpsi * vw, float(np.clip(s - lag, 0, 1)))
             rel = pts - W0
-            a_, b_ = rel @ u0 * q["sh"], rel @ v0
+            a_, b_ = rel @ u0, rel @ v0
+            a_ = np.where(a_ > 0, a_ * q["sh"], a_)  # foreshortened in front of the wrist only (as _posed)
             moved = q["wrist"] + (np.outer(a_, u0) + np.outer(b_, v0)) @ _rot(q["psi"]).T
             vis = moved[moved[:, 1] < FADE_TOP + 30]
             if len(vis):
@@ -630,32 +672,108 @@ def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
     return out * (fade_at(L["fade"], yy) * stage_fade(yy))[..., None]
 
 
-SEAM_STEPS = tuple(i / 40 for i in range(41))  # every 2.5 % of the lift (7 points missed seams in between)
-# A notch in the outline (Aria's cuff flares away from her wrist) closes up as the hand foreshortens, and its
-# anti-aliased edge is then enclosed: 1-3 px at 60-75 % at about one point in seven (201 checked). Tolerated;
-# a seam where two soft edges meet and neither covers is not (Aria's cuff before the junction fill: 5-31 px
-# at 42-53 % from s 0.4 to 1, refused on both counts).
-SEAM_PX, SEAM_FLOOR = 3, 0.5
+def live_poses(av: str) -> list:
+    """Every distinct pose the live arm takes, as joint transforms for _posed: arm_poses.mjs runs the motion
+    planner in web/js/ira_arm.js (lifts and holds with each random draw at either end, speech with accents,
+    the fastest re-raise) and writes out armPose() for each frame. The nominal pose(s) leaves out what the
+    live arm adds (the elbow's coupling and dip, the wrist's offsets, the hand's lag and turn), and the cuff's
+    seams opened only there (Astra: 8 px at 40 % on a frame the nominal check passed)."""
+    spec = ARM[av]
+    rig = {"elbow": list(spec["elbow"]), "wrist": list(spec["wrist"]), "tilt": spec["tilt"],
+           "path": [[float(x), float(y)] for x, y in path(av)]}
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(["node", os.path.join(here, "arm_poses.mjs")], input=json.dumps(rig), capture_output=True,
+                         text=True, check=True).stdout
+    return [{"elbow": np.array(r[0:2]), "wrist": np.array(r[2:4]), "da": r[4], "k": r[5], "psi": r[6], "sh": r[7], "s": r[8]}
+            for r in json.loads(out)]
 
 
-def arm_seams(av: str, layers: dict, steps=SEAM_STEPS) -> dict:
-    """Pixels inside the moving arm's own outline (hand and forearm together, before the plate and the fades)
-    that are less than 75 % opaque, at points along the lift: where two soft edges meet and neither sprite
-    covers, whatever is behind shows as a thin line. {s: (count, lowest opacity among them)}."""
-    from scipy import ndimage
+SEAM_WIN = 48     # px round the wrist: where the hand and the forearm meet
+SEAM_SHOWS = 0.25  # a seam: more than this of what is behind shows through (after the fades)
+SEAM_SIDE = 0.9    # ... between arm at least this opaque on both sides
+SEAM_REACH = 3     # ... within this many px
 
-    out = {}
-    for s in steps:
-        hand, fore = render(av, layers, s, parts=True)
-        u = fore[..., 3] + hand[..., 3] * (1 - fore[..., 3])
-        inside = ndimage.binary_erosion(ndimage.binary_fill_holes(u > 0.5), iterations=2)
-        weak = inside & (u < 0.75)
-        out[round(s, 4)] = (int(weak.sum()), round(float(u[weak].min()), 3) if weak.any() else 1.0)
+
+def _valley(u: np.ndarray, lo: float = SEAM_SIDE, reach: int = SEAM_REACH) -> np.ndarray:
+    """Pixels with opaque arm (>= lo) on both sides along a row, a column or a diagonal, within reach px:
+    a line between two parts, not the arm's soft outline (which only falls away on one side)."""
+    H, W = u.shape
+    p = np.pad(u, reach)
+    out = np.zeros(u.shape, bool)
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        fwd, back = np.zeros_like(u), np.zeros_like(u)
+        for t in range(1, reach + 1):
+            fwd = np.maximum(fwd, p[reach + dy * t:reach + dy * t + H, reach + dx * t:reach + dx * t + W])
+            back = np.maximum(back, p[reach - dy * t:reach - dy * t + H, reach - dx * t:reach - dx * t + W])
+        out |= (fwd >= lo) & (back >= lo)
     return out
 
 
-def seams_ok(seams: dict) -> bool:
-    return all(n <= SEAM_PX and lo >= SEAM_FLOOR for n, lo in seams.values())
+def arm_seams(av: str, layers: dict, poses=None) -> dict:
+    """See-through seams in the moving arm over every live pose: pixels inside the arm's own outline (hand and
+    forearm together, at least 3 px in) where more than SEAM_SHOWS of what is behind shows through once the
+    fades are applied, with arm at least SEAM_SIDE opaque on both sides of them within SEAM_REACH px: where
+    two soft edges meet and neither sprite covers, a thin line of whatever is behind. (Low in the frame the
+    fades hide what is behind and the arm alike, so a seam there shows only as much as the fade leaves.)
+    The only pixels excused are a declared crease on the outline (ARM[av] "outline_creases": hand-sprite
+    centre, radius and floor), only within 3 px of the outline and never under its floor.
+    {"poses", "bad": poses with a counted pixel, "worst": (px, lowest opacity, s, where), "excused": px}."""
+    from scipy import ndimage
+
+    poses = live_poses(av) if poses is None else poses
+    creases = ARM[av].get("outline_creases", [])
+    worst, bad, excused = (0, 1.0, None, None), 0, 0
+    for q in poses:
+        wx, wy = (int(v) for v in q["wrist"])
+        box = (max(0, wx - SEAM_WIN), max(0, wy - SEAM_WIN), min(512, wx + SEAM_WIN), min(512, wy + SEAM_WIN))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue  # the wrist is out of the frame
+        hand, fore, src = _posed(av, layers, q, box)
+        u = fore[..., 3] + hand[..., 3] * (1 - fore[..., 3])
+        yy = np.arange(box[1], box[3], dtype=np.float64)[:, None]
+        shows = (1 - u) * fade_at(layers["fade"], yy) * stage_fade(yy)
+        filled = ndimage.binary_fill_holes(u > 0.5)
+        weak = ndimage.binary_erosion(filled, iterations=2) & (shows > SEAM_SHOWS) & _valley(u)
+        if creases and weak.any():
+            edge = ~ndimage.binary_erosion(filled, iterations=3)
+            for (cx, cy), rad, floor in creases:
+                ok = weak & edge & (np.hypot(src[..., 0] - cx, src[..., 1] - cy) <= rad) & (u >= floor)
+                excused += int(ok.sum())
+                weak &= ~ok
+        n = int(weak.sum())
+        if n:
+            bad += 1
+            lo = float(u[weak].min())
+            if (n, -lo) > (worst[0], -worst[1]):
+                ys, xs = np.nonzero(weak)
+                worst = (n, round(lo, 3), q.get("s"), (int(xs[0]) + box[0], int(ys[0]) + box[1]))
+    return {"poses": len(poses), "bad": bad, "worst": worst, "excused": excused}
+
+
+# The seam check's own tests: faint scratches planted in the hand, each 3 px at 68-70 % opacity, placed in the
+# wrist's own frame (px along the hand's axis u0, across it v0) so the same spot is planted on every companion's
+# hand. "behind the wrist" is Astra's (sixth review): (111,388), (112,387), (113,386) on Aria's hand, about 10.5 px
+# behind the wrist joint where the hand runs under the cuff; the old location-blind tolerance passed it.
+SCRATCHES = {
+    "behind the wrist (Astra's)": (((-10.28, -2.72), 0.68), ((-10.55, -1.33), 0.69), ((-10.82, 0.06), 0.70)),
+    "in front of the wrist": (((7.0, -1.0), 0.68), ((7.0, 0.0), 0.69), ((7.0, 1.0), 0.70)),
+}
+
+
+def scratched(av: str, hand: Image.Image, pts) -> Image.Image | None:
+    """The hand with one of SCRATCHES planted in it, or None where that spot is not on this hand (every pixel of
+    a scratch must land where the hand is opaque, or there is nothing to scratch)."""
+    spec = ARM[av]
+    tilt = math.radians(spec["tilt"])
+    u0 = np.array([-math.sin(tilt), -math.cos(tilt)])
+    v0 = np.array([-u0[1], u0[0]])
+    out = np.asarray(hand).copy()
+    for (along, across), alpha in pts:
+        x, y = np.round(np.asarray(spec["wrist"], float) + along * u0 + across * v0).astype(int)
+        if out[y, x, 3] < 0.9 * 255:
+            return None
+        out[y, x, 3] = round(alpha * 255)
+    return Image.fromarray(out)
 
 
 def fade_ok(fade) -> bool:
@@ -697,13 +815,18 @@ def main() -> None:
     elif not fade_ok(layers["fade"]):
         refused = f"{av}: the baked fade {layers['fade']} brightens lower down or leaves [0, 1]; the page would refuse it"
     else:
-        seams = arm_seams(av, layers)
-        worst = max(seams.items(), key=lambda kv: (kv[1][0], -kv[1][1]))
-        print(f"{av}: px inside the moving arm under 75 % opacity over {len(seams)} points of the lift: at most "
-              f"{worst[1][0]} (s={worst[0]}), lowest {min(lo for _, lo in seams.values()):.2f}")
-        if not seams_ok(seams):
-            refused = (f"{av}: the hand and forearm leave a see-through seam (more than {SEAM_PX} px, or under "
-                       f"{SEAM_FLOOR:.0%}): {worst}; check the cuff's matte")
+        poses = live_poses(av)
+        seams = arm_seams(av, layers, poses)
+        # the check's own tests: every scratch that lands on this hand must count
+        planted = {name: arm_seams(av, dict(layers, hand=h), poses)["bad"]
+                   for name, pts in SCRATCHES.items() if (h := scratched(av, layers["hand"], pts)) is not None}
+        print(f"{av}: see-through seams over {seams['poses']} live poses: {seams['bad']} with any "
+              f"(worst {seams['worst']}); {seams['excused']} px excused on declared outline creases; planted "
+              f"scratches count in " + ", ".join(f"{n} of {seams['poses']} ({k})" for k, n in planted.items()))
+        if seams["bad"]:
+            refused = f"{av}: the hand and forearm leave a see-through seam: {seams['worst']}; check the cuff's matte"
+        elif not planted or not all(planted.values()):
+            refused = f"{av}: the seam check missed a scratch planted in the hand ({planted}); it cannot be trusted"
     C = None
     if refused is None and a.idle and av in CROSS:
         C = cross_cut(av, Image.open(a.idle), Image.open(a.base))

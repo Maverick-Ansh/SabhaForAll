@@ -1,6 +1,6 @@
 // Writing receipt tests (no browser): node tests/ira_body.test.mjs
 import assert from 'node:assert/strict';
-import { GESTURE_MOODS, READY_WAIT, BUSY_HANDS, handsState, createGestures, createNotePad, padText, planStrokes } from '../web/js/ira_body.js';
+import { GESTURE_MOODS, READY_WAIT, STALL_WAIT, BUSY_HANDS, handsState, createGestures, createNotePad, padText, planStrokes } from '../web/js/ira_body.js';
 
 let failed = 0;
 const queue = [];
@@ -104,6 +104,9 @@ function fakeTimers() {
     },
     clearTimeout(id) {
       q.delete(id);
+    },
+    get queued() {
+      return q.size;
     },
     async advance(ms, step = 10) {
       for (let t = 0; t < ms; t += step) {
@@ -649,6 +652,91 @@ test('destroyed mid-wait, mid-line or in the closing pause: every queued note se
     pad.destroy(); // twice: nothing more
     assert.equal(beats.at(-1), false);
   }
+});
+
+test('destroyed from inside onWriting: writing is told over exactly once, and nothing is left scheduled (Astra: twice, at 640 and 780 ms)', async () => {
+  for (const at of ['first stroke', 'last stroke']) {
+    const host = new Node_('div');
+    const timers = fakeTimers();
+    const beats = [];
+    let pad = null,
+      killed = false;
+    pad = createNotePad(host, {
+      timers,
+      onWriting: (s) => {
+        beats.push(s.writing);
+        const hit = at === 'last stroke' ? s.stroke === 1 : s.stroke > 0;
+        if (s.writing && hit && !killed) {
+          killed = true;
+          pad.destroy();
+        }
+      },
+    });
+    let settled = 0;
+    const a = pad.write('ok').then(() => settled++);
+    const b = pad.write('and then some').then(() => settled++);
+    await timers.advance(5000);
+    await Promise.all([a, b]);
+    assert.equal(killed, true, `${at}: destroyed from the callback`);
+    assert.equal(settled, 2, `${at}: both notes settled`);
+    assert.equal(beats.filter((w) => !w).length, 1, `${at}: told writing is over once (${beats})`);
+    assert.equal(beats.at(-1), false, `${at}: last told writing is over`);
+    assert.equal(timers.queued, 0, `${at}: no timer left behind`);
+  }
+});
+
+test('her hands back only briefly, with no stroke due in between: the next loss waits its full time again (Astra: lost at 230, back at 260, lost at 590, done at 1,640)', async () => {
+  // the pen's first stroke is 220 ms after it comes in: lost, back and lost again inside that gap
+  const host = new Node_('div');
+  const timers = fakeTimers();
+  let free = true;
+  const pad = createNotePad(host, { timers, ready: () => free });
+  const text = 'prefers early morning meetings';
+  const done = pad.write(text);
+  await settle();
+  const el = host.children[0];
+  const ink = () => el.querySelectorAll('.ira-pad-ink')[0].textContent;
+  let doneAt = null;
+  for (let t = 10; t <= 4000 && doneAt === null; t += 10) {
+    await timers.advance(10);
+    const now = timers.now();
+    const want = now < 10 || (now >= 40 && now < 200);
+    if (want !== free) {
+      free = want;
+      pad.recheck(); // the stage calls it on the frame the change is seen
+    }
+    if (ink() === text) doneAt = now;
+  }
+  assert.ok(doneAt >= 200 + READY_WAIT && doneAt <= 200 + READY_WAIT + 50, `completed at ${doneAt} ms; taken for good at 200`);
+  assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0);
+  await timers.advance(400);
+  await done;
+});
+
+test('readiness flapping every 100 ms: the line still completes once writing stalls (Astra: stuck at "o" after 6,230 ms)', async () => {
+  const host = new Node_('div');
+  const timers = fakeTimers();
+  let free = true;
+  const pad = createNotePad(host, { timers, ready: () => free });
+  const text = 'prefers early morning meetings';
+  const done = pad.write(text);
+  await settle();
+  const el = host.children[0];
+  const ink = () => el.querySelectorAll('.ira-pad-ink')[0].textContent;
+  let doneAt = null;
+  for (let t = 10; t <= 8000 && doneAt === null; t += 10) {
+    await timers.advance(10);
+    const want = Math.floor(timers.now() / 100) % 2 === 0;
+    if (want !== free) {
+      free = want;
+      pad.recheck();
+    }
+    if (ink() === text) doneAt = timers.now();
+  }
+  assert.ok(doneAt !== null && doneAt <= STALL_WAIT + 400, `completed at ${doneAt} ms (no progress for ${STALL_WAIT} ms ends the wait)`);
+  assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0);
+  await timers.advance(400);
+  await done;
 });
 
 test('empty notes are ignored', async () => {

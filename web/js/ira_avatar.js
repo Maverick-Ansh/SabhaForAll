@@ -383,7 +383,8 @@ float seamAt(float dx) { return seam.y + seam.z * dx + seam.w * dx * dx; }
 vec4 layer(vec2 uv, float i) { return texture(frames, vec3(uv, i)); }
 // The jointed arm. Each layer is a 512 frame; a point on the stage samples the forearm turned back about
 // the elbow and un-stretched along itself (never behind the elbow, so its round end turns into itself),
-// and the hand turned back about the wrist and un-foreshortened along its length.
+// and the hand turned back about the wrist and un-foreshortened along its length (only in front of the
+// wrist: the part inside the sleeve keeps its length, or it drew out from under the cuff's wall).
 mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
 vec2 foreAt(vec2 P) {
   vec2 d = rot2(-armB.z) * (P - armA.xy);
@@ -394,7 +395,8 @@ vec2 foreAt(vec2 P) {
 vec2 handAt(vec2 P) {
   vec2 d = rot2(-armD.z) * (P - armC.xy);
   vec2 u = armD.xy, v = vec2(-u.y, u.x);
-  return armC.zw + dot(d, u) * armD.w * u + dot(d, v) * v;
+  float a = dot(d, u);
+  return armC.zw + (a > 0. ? a * armD.w : a) * u + dot(d, v) * v;
 }
 // The rig's layers are opaque; the frame's own bottom fade (rig.json "fade") is applied once to what they
 // make together, so no layer shows through another where it fades.
@@ -1505,6 +1507,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   const cross = createCross();
   const ARM_OFF = { on: 0 },
     CROSS_OFF = { on: 0 };
+  // The planner's own pose objects, rewritten in place each tick. Never the frame's current f.arm / f.cross:
+  // hold({ frame: { arm } }) puts the caller's object there, and the planner would write its pose into it.
+  const armOut = {},
+    crossOut = {};
   let pendingArm = 0; // a previewed gesture waiting for her arms to uncross (its hold, ms)
   // ms until each stressed syllable the voice has scheduled in the next 1.5 s, across all queued clips and
   // soonest first (so the arm can pick one a lift away and land on it), or null when there is nothing to
@@ -1712,22 +1718,6 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stresses: stressesAhead(), beat })
       : null;
     if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
-    // from the pose this frame draws (a hold() included: a held presenting arm is not down)
-    const hs = handsState({
-      known: bodyFor === shown,
-      busy: BUSY_HANDS.has(shown),
-      uncross: Boolean(crossSt) && renderer.kind === 'gpu',
-      open: Boolean(crossSt?.open),
-      armDown: !armSt || (typeof hold?.arm === 'number' ? hold.arm <= 1e-3 : arm.phase === 'down'),
-    });
-    if (hs.free !== handsFree || hs.penless !== penless || still !== wasStill) {
-      // on this frame, not at the next stroke: hands taken back (reduced motion recrosses them at once, say)
-      // take the pen with them before this frame is drawn
-      handsFree = hs.free;
-      penless = hs.penless;
-      wasStill = still;
-      notes.recheck();
-    }
     if (g.started && !still) S.nod.v += 10;
     // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,
     // must not linger long enough to read as a second pair of arms
@@ -1793,8 +1783,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     const f = frameOut;
     f.poseW[0] = g.kind === 'explain' && body?.has.explain && !body.arm ? bodyW : 0;
     f.poseW[1] = g.kind === 'write' && body?.has.write && !body.arm ? bodyW : 0;
-    f.arm = armSt ? armPose(body.arm, armSt, f.arm === ARM_OFF ? {} : f.arm) : ARM_OFF;
-    f.cross = crossSt ? crossPose(body.cross, crossSt, f.cross === CROSS_OFF ? {} : f.cross) : CROSS_OFF;
+    f.arm = armSt ? armPose(body.arm, armSt, armOut) : ARM_OFF;
+    f.cross = crossSt ? crossPose(body.cross, crossSt, crossOut) : CROSS_OFF;
     f.pose[0] = 0;
     f.pose[1] = still ? 0 : -0.20 * breath;
     f.pose[2] = still ? 0 : S.roll.x * 0.022;
@@ -1827,11 +1817,33 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     f.eyeFx[3] = S.gazeY.x;
     f.blush = clamp(S.blush.x, 0, 1);
     // Copy held values in: assigning a held array would alias it, and the next tick would overwrite it.
+    const planned = f.arm;
     if (hold?.frame)
       for (const [k, v] of Object.entries(hold.frame)) {
         if (Array.isArray(v) && Array.isArray(f[k])) f[k].splice(0, v.length, ...v);
         else f[k] = v;
       }
+    // Her hands, from the arms this frame draws: hold() included, a raw frame override too (Astra: holding
+    // { frame: { cross } } drew crossed arms while the pen, judged from the planner, stayed in). A held or
+    // overridden presenting arm is down only at the bottom of its lift; the planner's, only once settled.
+    const drawnArm = f.arm?.on ? f.arm : null,
+      drawnCross = f.cross?.on ? f.cross : null;
+    const heldArm = typeof hold?.arm === 'number' || f.arm !== planned;
+    const hs = handsState({
+      known: bodyFor === shown,
+      busy: BUSY_HANDS.has(shown),
+      uncross: Boolean(drawnCross) && renderer.kind === 'gpu',
+      open: Boolean(drawnCross) && drawnCross.uf >= 0.999 && drawnCross.ur >= 0.999,
+      armDown: !drawnArm || (heldArm ? drawnArm.s <= 1e-3 : arm.phase === 'down'),
+    });
+    if (hs.free !== handsFree || hs.penless !== penless || still !== wasStill) {
+      // on this frame, not at the next stroke: hands taken back (reduced motion recrosses them at once, say)
+      // take the pen with them before this frame is drawn
+      handsFree = hs.free;
+      penless = hs.penless;
+      wasStill = still;
+      notes.recheck();
+    }
     renderer.draw(f, rig, shown);
     lastFrame = f;
 
