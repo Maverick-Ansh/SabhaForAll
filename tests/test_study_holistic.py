@@ -256,6 +256,25 @@ def unit_tests() -> None:
           study_mod._para_has_math("We minimize $\\mathcal{L}(\\theta)$ over batches.")
           and not study_mod._para_has_math("This paper studies world models for robotics."),
           "math detection mismatch")
+    bench_row = "Diffusion [53] $\\le 5.40$ PixelCNN [59] 4.60 Sparse [7] 2.80 EBM [11] 6.78 NCSN [55] $8.87\\pm 0.12$ StyleGAN2 [29] $9.74\\pm 0.05$"
+    check("lantern math detection: skips benchmark results tables",
+          not study_mod._para_has_math(bench_row), "benchmark row wrongly triggered derivation prompt")
+    cleaned = study_mod._clean_lantern_math(
+        "- $ \\Sigma $: cov, based on $ \\|\\tilde{\\mu} - \\tilde{\\mu}_{\\theta}\\|^{2} $ and `\\Sigma_z`, costs $ 5 and $ 10"
+    )
+    check("lantern math cleaner: tightens padded $...$ and unwraps backtick TeX without touching currency",
+          "$\\Sigma$" in cleaned and "$\\|\\tilde{\\mu} - \\tilde{\\mu}_{\\theta}\\|^{2}$" in cleaned
+          and "$\\Sigma_z$" in cleaned and "$ 5 and $ 10" in cleaned, repr(cleaned))
+    cmex_line = {
+        "spans": [
+            {"font": "CMEX10", "size": 10.0, "origin": (50.0, 100.0), "text": "X"},
+            {"font": "CMMI10", "size": 7.0, "origin": (58.0, 104.0), "text": "t>1"},
+            {"font": "CMEX10", "size": 10.0, "origin": (70.0, 100.0), "text": "{z"},
+        ]
+    }
+    cmex_txt = study_docs._reconstruct_line_math(cmex_line)[0]
+    check("pdf CMEX10: maps X to \\sum and drops underbrace noise",
+          "\\sum" in cmex_txt and "{z" not in cmex_txt, repr(cmex_txt))
     check("lantern prompts: include researcher derivation path section",
           "How a researcher arrived here" in study_mod.LANTERN_EQUATION_TASK
           and "How a researcher arrived here" in study_mod.LANTERN_MATH_PARA_TASK)

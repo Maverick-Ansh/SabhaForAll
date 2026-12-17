@@ -1190,7 +1190,16 @@ export function createStudy() {
     } else {
       first.remove();
     }
-    for (let j = idx + 1; j < kids.length; j++) card.append(kids[j]);
+    for (let j = idx + 1; j < kids.length; j++) {
+      const node = kids[j];
+      // Merge consecutive <ol> blocks (when LLM leaves blank lines between numbered steps) into one continuous timeline
+      if (node.tagName === 'OL' && card.lastElementChild && card.lastElementChild.tagName === 'OL') {
+        while (node.firstChild) card.lastElementChild.appendChild(node.firstChild);
+        node.remove();
+      } else {
+        card.append(node);
+      }
+    }
     root.append(card);
     return root;
   }

@@ -81,30 +81,30 @@ LANTERN_TASK = """Explain the paragraph above to a smart learner who is new to t
 **In plain words** 2 to 4 sentences.
 **Why it is here** one sentence on what this paragraph does for the paper.
 **Terms** up to 3 bullets **term**: meaning, only for jargon a newcomer would not know. Leave out if none.
-Under 200 words. Always wrap any math symbols in $...$ without backticks so KaTeX renders them cleanly. Do not repeat the paragraph."""
+Under 200 words. Refer to "the authors" or "the paper" (never "your method"). Write any inline math tightly like $x_t$ (NO spaces right inside $...$, NEVER inside backticks). Do not repeat the paragraph."""
 
 LANTERN_MATH_PARA_TASK = """Explain the paragraph above to a smart learner who is new to this field. Use this exact markdown shape:
-**In plain words** 2 to 3 crisp sentences.
+**In plain words** 2 to 3 crisp sentences explaining the core idea in plain language.
 **Why it is here** one sentence on what this paragraph does for the paper.
-**Math & symbols** break down EACH key symbol/term in bullets like - $x_t$: meaning (write $...$ directly, NEVER inside backticks).
+**Math & symbols** bullet list breaking down EACH key symbol/term that ACTUALLY appears in this paragraph (no duplicates, never invent symbols not in the paragraph), formatted like - $x_t$: meaning.
 **Terms** up to 2 bullets **term**: meaning, only for jargon a newcomer would not know. Leave out if none.
 #### How a researcher arrived here
-A numbered list (2 to 4 crisp steps) tracing how an AI researcher came up with this idea or formula:
-1. **The bottleneck / starting point** — what failed before, or what principle/setup they started from.
-2. **The key move** — the mathematical step, bound, or design trick that bridged the gap (use $...$ where helpful).
-3. **Hitting this result** — how that step leads directly to the exact claim or formula in this paragraph.
-Under 340 words. Always wrap math symbols in $...$ without backticks so KaTeX renders them cleanly. Do not repeat the paragraph."""
+A numbered list (3 to 4 crisp steps, no blank lines between items) tracing the real intellectual path the authors took to arrive at this idea or formula. Give each step a SPECIFIC, concrete bold title (NOT generic labels like "The bottleneck"):
+1. **<Specific prior failure or starting identity>** — the exact bottleneck in earlier work or the classical equation/property the authors started from.
+2. **<Specific mathematical or design move>** — the concrete trick, conditioning step, normalization, or parameterization that bridged the gap (show brief intermediate math in $...$ where helpful).
+3. **<Landing on this exact form>** — how that move produces the exact formula or mechanism here and why it beats the obvious alternative.
+Under 360 words. Refer to "the authors" or "the paper" (never "your method"). Write math tightly like $x_t$ or $$...$$ with NO spaces immediately inside $...$ and NEVER inside backticks. Check every sign, exponent, and symbol against the paper context; never invent claims."""
 
 LANTERN_EQUATION_TASK = """Walk a smart learner carefully through this equation from the paper. Use this exact markdown shape:
-**In plain words** 2 to 3 crisp sentences on what this equation expresses intuitively.
-**Symbol by symbol** bullet list explaining every key variable, subscript, superscript, and operator like - $\\Sigma_z$: what it stands for in this paper (write $...$ directly, NEVER inside backticks).
-**Intuition** 1 to 2 sentences on what each term pushes the model to do (or what breaks if a term is removed).
+**In plain words** 2 to 3 crisp sentences on what this equation computes and expresses intuitively.
+**Symbol by symbol** bullet list explaining EACH distinct variable, subscript, superscript, and operator that ACTUALLY appears in this equation (list each symbol ONCE; never invent symbols absent from the equation; if the extracted PDF text has minor OCR noise like stray `X` for $\\sum$ or brace pieces for $\\underbrace$, use the clean math from the paper context instead of explaining OCR noise), formatted like - $\\Sigma_z$: what it stands for in this paper.
+**Intuition** 1 to 2 sentences on what each term pushes the model to do (or what breaks if a key factor/term is removed).
 #### How a researcher arrived here
-A numbered list (3 to 5 crisp steps) tracing the exact intellectual and mathematical path an AI researcher took to invent or derive this equation:
-1. **The bottleneck / starting point** — what failed in the naive approach, or what classical law/identity/prior equation they started from.
-2. **The key mathematical move** — the exact substitution, decomposition, bound, or design trick (show intermediate math in $...$ where helpful).
-3. **Landing on this formula** — how those steps simplify into this exact equation on screen and why this form was chosen over alternatives.
-Under 380 words. Always wrap math in $...$ or $$...$$ without backticks so KaTeX renders cleanly. Never invent equations or claims not grounded in the paper or standard mathematics."""
+A numbered list (3 to 4 crisp steps, no blank lines between items) tracing the exact intellectual and mathematical path an AI researcher took to invent or derive this equation. Give each step a SPECIFIC, concrete bold title tailored to this equation (NOT generic labels):
+1. **<Specific bottleneck or classical starting equation>** — what failed in the naive approach, or what known law/identity/prior equation the authors started from.
+2. **<Key algebraic or modeling insight>** — the exact variance analysis, substitution, conditioning, bound, or decomposition that unlocks the problem (include intermediate math in $...$ where helpful).
+3. **<Why this exact formula>** — how those steps simplify into this exact equation on screen and why this form was chosen over alternatives.
+Under 400 words. Refer to "the authors" or "the paper" (never "your method"). Write math tightly like $x_t$ or $$...$$ with NO spaces immediately inside $...$ and NEVER inside backticks. Verify every exponent, sign, and formula against the paper context and standard mathematics."""
 
 HORIZON_QUERIES = """Give 3 arXiv search queries for newer work related to this paper: follow-ups, rivals, and the
 same problem solved another way. Each query is 2 to 4 keywords, not a sentence. Answer with ONE JSON object only:
@@ -125,10 +125,63 @@ _HAS_MATH_RE = re.compile(
     r"\$[^$\n]{1,300}\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|"
     r"\\(?:frac|sum|prod|int|mathbb|mathcal|theta|alpha|beta|gamma|sigma|Sigma|lambda|tau|nabla|partial|le|ge|approx|equiv|sim)\b"
 )
+_SUBSTANTIVE_MATH_RE = re.compile(
+    r"\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|"
+    r"\\(?:frac|sum|prod|int|sqrt|mathbb|mathcal|nabla|partial|leftarrow|rightarrow|sim|approx|equiv|propto|arg|min|max|exp|log|softmax|mathrm\{KL\}|text\{KL\}|tilde|hat|bar|overline)\b|"
+    r"\$[^$\n]{0,120}(?:=|\\leftarrow|\\sim|\\approx|\\propto|\\frac|\\sum|\\prod|\\int|\\nabla|\\partial|\\mathbb|\\mathcal)[^$\n]{0,120}\$"
+)
+_INLINE_MATH_SPAN_RE = re.compile(r"\$([^$\n]{1,200})\$")
+_SCORE_ONLY_MATH_RE = re.compile(r"^\s*(?:\\(?:le|ge|pm|approx|times)\s*)?[\d.,]+(?:\s*(?:\\pm|\\times)\s*[\d.,]+)?\s*(?:\\%|%|x|×)?\s*(?:\([^)]*\))?\s*$")
+_BENCH_CITE_RE = re.compile(r"\[\d+\]")
+_PADDED_INLINE_DOLLAR_RE = re.compile(r"(?<!\$)(?<!\\)\$([ \t]+([^\s$](?:[^$\n]*?[^\s$\\])?)[ \t]*|[ \t]*([^\s$](?:[^$\n]*?[^\s$\\])?)[ \t]+)\$(?!\$)")
+_BACKTICK_TEX_RE = re.compile(r"`(\s*(?:\$\$?[\s\S]+?\$\$?|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|[^`\n]*\\(?:frac|sum|prod|int|sqrt|mathbb|mathcal|theta|alpha|beta|gamma|sigma|Sigma|lambda|tau|nabla|partial|exp|log|cdot|times|le|ge|leq|geq|approx|equiv|sim|bar|hat|tilde|vec|bm|mathbf|mathrm|text|overline|leftarrow|rightarrow|varepsilon|epsilon|mu|delta|Delta|pi|phi|varphi|omega|Omega|ell)[^`\n]*)\s*)`")
 
 
 def _para_has_math(text: str) -> bool:
-    return bool(text and _HAS_MATH_RE.search(text))
+    """Return True when a paragraph has substantive math/formulas (not just a benchmark score table)."""
+    if not text or not _HAS_MATH_RE.search(text):
+        return False
+    # Raw benchmark comparison tables (many [12] citations + numeric ±/≤ cells) should not trigger equation derivations
+    if len(_BENCH_CITE_RE.findall(text)) >= 4 and not re.search(r"\\(?:frac|sum|prod|int|nabla|partial|leftarrow)\b|\$\$", text):
+        return False
+    if _SUBSTANTIVE_MATH_RE.search(text):
+        return True
+    # Otherwise require >= 2 non-trivial math spans (ignore pure numeric score cells like `$\le 5.40$` or `$9.46\pm 0.11$`)
+    real_spans = [m.group(1).strip() for m in _INLINE_MATH_SPAN_RE.finditer(text)
+                  if not _SCORE_ONLY_MATH_RE.match(m.group(1))]
+    return len(real_spans) >= 2
+
+
+def _clean_lantern_math(text: str) -> str:
+    """Normalize LLM math formatting quirks so KaTeX always renders cleanly (tight $...$, no backticked TeX)."""
+    if not text:
+        return text
+    # 1. Unwrap backticked LaTeX like `$\Sigma_z$` or `\Sigma_z`
+    def _unwrap_bt(m: re.Match) -> str:
+        inner = m.group(1).strip()
+        if (inner.startswith("$") and inner.endswith("$")) or (inner.startswith("\\(") and inner.endswith("\\)")) or (inner.startswith("\\[") and inner.endswith("\\]")):
+            return inner
+        return f"${inner}$"
+    text = _BACKTICK_TEX_RE.sub(_unwrap_bt, text)
+
+    # 2. Tighten space-padded inline math like `$ \Sigma $` -> `$\Sigma$` while keeping currency like `$ 5 and $ 10` safe
+    def _tighten_dollar(m: re.Match) -> str:
+        body = (m.group(2) or m.group(3) or "").strip()
+        if not body:
+            return m.group(0)
+        # Skip currency or plain English spans
+        if re.match(r"^\d[\d,.]*[KMBkmb]?(?:\s+[A-Za-z]{2,})?$", body):
+            return m.group(0)
+        plain = re.sub(r"\\(?:text|mathrm|mathbf|mathcal|mathbb|operatorname)\{[^{}]*\}", " ", body)
+        plain = re.sub(r"\\[A-Za-z]+", " ", plain)
+        if re.search(r"(?:^|[\s,;:(])[A-Za-z]{3,}(?:[\s,;:-]+[A-Za-z]{3,}){3,}", plain):
+            return m.group(0)
+        # Tighten if it has TeX commands, math operators, or is a short math symbol (<= 10 chars, e.g. `L`, `Q`, `x_t`)
+        if "\\" in body or re.search(r"[_^=<>+\-*/|{}()\[\]]", body) or re.match(r"^[A-Za-z](?:[A-Za-z0-9]{0,2})?$", body):
+            return f"${body}$"
+        return m.group(0)
+    text = _PADDED_INLINE_DOLLAR_RE.sub(_tighten_dollar, text)
+    return text
 
 
 # ---------------------------------------------------------------- the paper as paragraphs
@@ -1120,7 +1173,7 @@ class StudyManager:
         sec = paper["sections"][p["sec"]]["title"] if p["sec"] < len(paper["sections"]) else ""
         if p["kind"] == "h":
             return f"**{p['text']}** is a heading: the paragraphs after it are about this."
-        prev_items = [q["text"] for q in reversed(paper["paras"][:i]) if q["kind"] in ("p", "eq")][:2]
+        prev_items = [q["text"] for q in reversed(paper["paras"][:i]) if q["kind"] in ("p", "eq")][:3]
         prev_ctx = "\n\n".join(reversed(prev_items))
         prev = prev_items[0] if prev_items else ""
         nxt = next((q["text"] for q in paper["paras"][i + 1:] if q["kind"] in ("p", "eq")), "")
@@ -1137,27 +1190,27 @@ class StudyManager:
                     + "Explain what this figure shows and why it matters to a smart learner. Use:\n"
                     + "**What this figure shows** 2 to 3 plain sentences.\n"
                     + "**Why it matters** 1 to 2 sentences linking it to the paper's main claim.\nUnder 160 words.")
-            return await self._ask(st, "lantern", user, 450, f"figure {i}", on_delta=stream_cb)
+            return _clean_lantern_math(await self._ask(st, "lantern", user, 450, f"figure {i}", on_delta=stream_cb))
         if p["kind"] == "eq":
             eq_lbl = p.get("eq_num") or f"on page {p.get('page', '?')}"
             user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
-                    + (f"CONTEXT LEADING UP TO THE EQUATION:\n{_clip(prev_ctx, 1400)}\n" if prev_ctx else "")
-                    + (f"CONTEXT RIGHT AFTER THE EQUATION:\n{_clip(nxt, 700)}\n" if nxt else "")
+                    + (f"CONTEXT LEADING UP TO THE EQUATION:\n{_clip(prev_ctx, 2000)}\n" if prev_ctx else "")
+                    + (f"CONTEXT RIGHT AFTER THE EQUATION:\n{_clip(nxt, 800)}\n" if nxt else "")
                     + f"\nTHE EQUATION ({eq_lbl}):\n{p['text']}\n\n{LANTERN_EQUATION_TASK}")
-            return await self._ask(st, "lantern", user, 920, f"equation {i}", on_delta=stream_cb)
+            return _clean_lantern_math(await self._ask(st, "lantern", user, 1050, f"equation {i}", on_delta=stream_cb))
         n = sum(1 for q in paper["paras"] if q["kind"] in ("p", "eq"))
         k = sum(1 for q in paper["paras"][:i + 1] if q["kind"] in ("p", "eq"))
         has_math = _para_has_math(p.get("text") or "")
         if has_math:
             user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
-                    + (f"CONTEXT BEFORE THIS PARAGRAPH:\n{_clip(prev_ctx, 1200)}\n" if prev_ctx else "")
-                    + (f"CONTEXT AFTER THIS PARAGRAPH:\n{_clip(nxt, 500)}\n" if nxt else "")
+                    + (f"CONTEXT BEFORE THIS PARAGRAPH:\n{_clip(prev_ctx, 1600)}\n" if prev_ctx else "")
+                    + (f"CONTEXT AFTER THIS PARAGRAPH:\n{_clip(nxt, 600)}\n" if nxt else "")
                     + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_MATH_PARA_TASK}")
-            return await self._ask(st, "lantern", user, 820, f"paragraph {i}", on_delta=stream_cb)
+            return _clean_lantern_math(await self._ask(st, "lantern", user, 900, f"paragraph {i}", on_delta=stream_cb))
         user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
                 + (f"THE PARAGRAPH BEFORE: {_clip(prev, 700)}\n" if prev else "")
                 + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_TASK}")
-        return await self._ask(st, "lantern", user, 520, f"paragraph {i}", on_delta=stream_cb)
+        return _clean_lantern_math(await self._ask(st, "lantern", user, 520, f"paragraph {i}", on_delta=stream_cb))
 
     # ------------------------------------------------------------ ask a guide anything
 
@@ -1187,7 +1240,7 @@ class StudyManager:
                 + "\nTHE PAPER (shortened):\n\n" + self._body(st, 16000) + "\n\n=== END OF THE PAPER ===\n" + here
                 + f"\nTHE LEARNER ASKS: {q.strip()[:1200]}\n\n{ASK_TASK}")
         on_delta = (lambda piece: self._emit_ephemeral("study.ask_delta", {"id": sid, "req_id": req_id, "guide": guide, "delta": piece})) if req_id else None
-        return {"guide": guide, "answer": await self._ask(st, guide, user, 720, "ask", on_delta=on_delta)}
+        return {"guide": guide, "answer": _clean_lantern_math(await self._ask(st, guide, user, 720, "ask", on_delta=on_delta))}
 
     # ------------------------------------------------------------ offline export (Markdown + standalone HTML)
 

@@ -504,6 +504,19 @@ def _reconstruct_line_math(ln: dict) -> tuple[str, int, int, bool]:
         st = txt.strip()
         if "CMEX" in font.upper():
             has_cmex = True
+            # Map Computer Modern CMEX10 big-operator glyphs (`X`/`P` -> ∑, `Y`/`Q` -> ∏, `Z`/`R` -> ∫)
+            # and strip raw CMEX underbrace glyph fragments (`|`, `{z`, `}`) so equations don't leak `$X$`
+            if st in ("X", "P"):
+                txt = "∑"
+                st = "∑"
+            elif st in ("Y", "Q"):
+                txt = "∏"
+                st = "∏"
+            elif st in ("Z", "R"):
+                txt = "∫"
+                st = "∫"
+            elif st in ("|", "{z", "z", "{", "}", "|{z}"):
+                continue
         is_m = _span_is_math(font, txt)
         is_cmr = bool(_CMR_FONT_RE.search(font))
         sz = float(sp.get("size") or base_size)
@@ -1563,9 +1576,16 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
 
         # Pass 3: detect title, abstract, sections & paragraphs while preserving page + bbox + figures
         inferred_title = pdf_title
+        if inferred_title and re.match(r"^arXiv:\s*\d{4}\.\d+", inferred_title, re.I):
+            inferred_title = ""
         if not inferred_title:
-            # Largest-font text block on page 1 in top 45%
-            p1_texts = [x for x in all_items if x["kind"] == "text" and x["page"] == 1 and x["bbox"][1] < 0.45]
+            # Largest-font horizontal text block on page 1 in top 45% (skip vertical arXiv margin stamps)
+            p1_texts = [
+                x for x in all_items
+                if x["kind"] == "text" and x["page"] == 1 and x["bbox"][1] < 0.45
+                and not re.match(r"^arXiv:\s*\d{4}\.\d+", x["text"].strip(), re.I)
+                and not ((x["bbox"][2] - x["bbox"][0]) < 0.08 and (x["bbox"][3] - x["bbox"][1]) > 0.18)
+            ]
             if p1_texts:
                 top_blk = max(p1_texts, key=lambda b: (b["size"], -b["y0"]))
                 if top_blk["size"] >= body_size * 1.15 and len(top_blk["text"]) <= 220:
@@ -1638,8 +1658,11 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path | None, title_hint: str =
             flat = re.sub(r"\s+", " ", txt).strip()
             if not flat:
                 continue
-            # Skip title echo on page 1
-            if item["page"] == 1 and item["bbox"][1] < 0.35 and flat.lower() == title.lower():
+            # Skip title echo and vertical arXiv margin watermarks on page 1
+            if item["page"] == 1 and (
+                (item["bbox"][1] < 0.35 and flat.lower() == title.lower())
+                or re.match(r"^arXiv:\s*\d{4}\.\d+", flat, re.I)
+            ):
                 continue
 
             # Detect abstract heading or inline "Abstract—..." / "Abstract. ..."

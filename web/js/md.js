@@ -33,11 +33,18 @@ function mathNode(tex, display) {
 // Paper text with only its math rendered (Study): pieces {s, e, tex, display} in order, tex null for plain text, so a caller
 // can rebuild the text and wrap any character range in a <mark> while every formula stays whole.
 function looksLikeInlineMath(body) {
-  if (!body || /^\s|\s$|\\$/.test(body) || body.includes('\n')) return false;
-  // Reject currency spans like "$2 per GPU hour" when no math/TeX operators are present
-  if (/^\d[\d,.]*[KMBkmb]?\s+[A-Za-z]{2,}/.test(body) && !/[\\_^=<>+\-*/|{}\[\]]/.test(body)) return false;
+  if (!body || body.includes('\n')) return false;
+  const trimmed = body.trim();
+  if (!trimmed || /\\$/.test(trimmed)) return false;
+  const padded = trimmed !== body;
+  // Reject currency spans like "$2 per GPU hour" or "$ 5" when no math/TeX operators are present
+  if (/^\d[\d,.]*[KMBkmb]?(?:\s+[A-Za-z]{2,})?$/.test(trimmed) && !/[\\_^=<>+\-*/|{}\[\]]/.test(trimmed)) {
+    if (padded || /\s/.test(trimmed)) return false;
+  }
+  // If space-padded like `$ \Sigma $` or `$ x_t $`, require clear math/TeX signal (never match "$ 5 and $ 10")
+  if (padded && !(/[\\_^=<>+\-*/|{}()\[\]]/.test(trimmed) || /^[A-Za-z][A-Za-z0-9]{0,2}$/.test(trimmed))) return false;
   // Strip explicit TeX text/font commands before checking for accidental English prose swallow
-  const plain = body
+  const plain = trimmed
     .replace(/\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|operatorname|textbf|textit)\{[^{}]*\}/g, ' ')
     .replace(/\\[A-Za-z]+/g, ' ');
   // Never swallow a sentence boundary (". The ...")
@@ -47,7 +54,7 @@ function looksLikeInlineMath(body) {
   return true;
 }
 
-const MATH_ONLY = /\\\$|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$/g;
+const MATH_ONLY = /\\\$|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$/g;
 export function mathPieces(text) {
   const out = [];
   let last = 0, m;
@@ -79,7 +86,7 @@ export function mathPieces(text) {
 }
 export const texNode = (tex, display = false) => mathNode(tex, display);
 
-const INLINE = /\\\$|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$|(`+)([\s\S]*?[^`]|[^`])\5(?!`)|\*\*([^*][\s\S]*?)\*\*|__([^_][\s\S]*?)__|\*([^*\s][^*]*?)\*|(^|[^\w])_([^_\s][^_]*?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"*_])/g;
+const INLINE = /\\\$|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$|(`+)([\s\S]*?[^`]|[^`])\5(?!`)|\*\*([^*][\s\S]*?)\*\*|__([^_][\s\S]*?)__|\*([^*\s][^*]*?)\*|(^|[^\w])_([^_\s][^_]*?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"*_])/g;
 
 function safeHref(url) {
   const u = String(url || '').trim();
@@ -118,12 +125,14 @@ export function inline(text, depth = 0) {
     else if (m[3] !== undefined) out.push(mathNode(m[3], false));
     else if (m[4] !== undefined) out.push(mathNode(m[4], false));
     else if (m[5] !== undefined) {
-      // If an LLM wrapped LaTeX inside backticks like `$\Sigma_z$` or `$$...$$`, render it as crisp KaTeX math!
+      // If an LLM wrapped LaTeX inside backticks like `$\Sigma_z$`, `$$...$$`, or `\Sigma_z`, render it as crisp KaTeX math!
       const rawCode = m[6].trim();
       const bm = rawCode.match(/^\$\$([\s\S]+)\$\$$/) || rawCode.match(/^\\\[([\s\S]+)\\\]$/);
-      const im = !bm && (rawCode.match(/^\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$$/) || rawCode.match(/^\\\(([\s\S]+)\\\)$/));
+      const im = !bm && (rawCode.match(/^\$([^$\n]+)\$$/) || rawCode.match(/^\\\(([\s\S]+)\\\)$/));
+      const rawTex = !bm && !im && !rawCode.includes('\n') && /\\(?:frac|sum|prod|int|sqrt|mathbb|mathcal|theta|alpha|beta|gamma|sigma|Sigma|lambda|tau|nabla|partial|exp|log|cdot|times|le|ge|leq|geq|approx|equiv|sim|bar|hat|tilde|vec|bm|mathbf|mathrm|text|overline|leftarrow|rightarrow|varepsilon|epsilon|mu|delta|Delta|pi|phi|varphi)\b/.test(rawCode);
       if (bm) out.push(mathNode(bm[1], true));
-      else if (im) out.push(mathNode(im[1], false));
+      else if (im && looksLikeInlineMath(im[1])) out.push(mathNode(im[1], false));
+      else if (rawTex) out.push(mathNode(rawCode, false));
       else out.push(h('code', null, m[6]));
     }
     else if (m[7] !== undefined) out.push(h('strong', null, inline(m[7], depth + 1)));
