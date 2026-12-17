@@ -339,8 +339,8 @@ class GitHubAtlas:
             args.append(language)
 
         if terms:
-            # 2-stage FTS5 top-K subquery: stops at top 400 BM25 hits in <5ms even at 1,000,000+ repos!
-            cap_k = max(400, limit * 25)
+            # 2-stage FTS5 top-K subquery: widens candidate window when min_stars/domain filters are active
+            cap_k = max(3000 if (min_stars > 0 or domain or star_tier) else 400, limit * 25)
             sql = f"""
                 SELECT r.*, f.rank_score
                 FROM (
