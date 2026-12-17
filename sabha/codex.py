@@ -907,7 +907,16 @@ class CodexManager:
     def list(self) -> dict:
         merged: dict[str, dict] = {}
         for cid, r in self._remote.items():
-            merged[cid] = {**r, "in_cloud": True, "on_box": False}
+            rem = {**r, "in_cloud": True, "on_box": False}
+            if rem.get("status") in ("running", "queued"):
+                rem["status"] = "paused"
+                ag = rem.get("agents")
+                if isinstance(ag, dict):
+                    rem["agents"] = {
+                        k: ({**v, "status": "paused"} if isinstance(v, dict) and v.get("status") == "running" else v)
+                        for k, v in ag.items()
+                    }
+            merged[cid] = rem
         for cid, a in self.jobs.items():
             merged[cid] = {**merged.get(cid, {}), **self._summary(a), "on_box": True, "in_cloud": cid in self._remote}
         items = sorted(merged.values(), key=lambda x: -(x.get("created") or 0))

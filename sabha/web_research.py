@@ -26,6 +26,7 @@ from aiohttp import web
 
 from . import webtools
 from .codex import _parse_json_obj, _pick_model
+from .agent_search import AgentSearch, GitHubAtlas, write_github_atlas_walkthrough
 from .search_agent import AutonomousSearchAgent, RetailPriceIntelligence, SearchAuditLogger
 from .search_engine import ENGINE_VERSION, NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
 from .talk import ChatError, stream_chat, strip_think
@@ -168,8 +169,9 @@ class WebResearchManager:
         self.hub = hub
         self.home = Path(hub.cfg.data_dir) / "web_research"
         self.home.mkdir(parents=True, exist_ok=True)
-        self.engine = default_engine(data_dir=hub.cfg.data_dir)
+        self._engine: SabhaSearchEngine | None = None
         self.audit_log = SearchAuditLogger(Path(hub.cfg.data_dir) / "search_agent.log")
+        self._atlas: GitHubAtlas | None = None
         self.runs: dict[str, dict] = {}
         self._remote: dict[str, dict] = {}
         self._remote_ts: float = 0.0
@@ -181,6 +183,22 @@ class WebResearchManager:
                     self.runs[d["id"]] = d
             except (OSError, ValueError):
                 continue
+
+    @property
+    def engine(self) -> SabhaSearchEngine:
+        if self._engine is None:
+            self._engine = default_engine(data_dir=self.hub.cfg.data_dir)
+        return self._engine
+
+    @engine.setter
+    def engine(self, val: SabhaSearchEngine) -> None:
+        self._engine = val
+
+    @property
+    def atlas(self) -> GitHubAtlas:
+        if self._atlas is None:
+            self._atlas = GitHubAtlas(Path(self.hub.cfg.data_dir) / "github_atlas.sqlite")
+        return self._atlas
 
     def _save(self, rec: dict) -> None:
         from .util import atomic_write_json
@@ -832,12 +850,57 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         txt = await asyncio.to_thread(m.audit_log.tail, tail_n)
         return web.json_response({"log_file": str(m.audit_log.path), "lines": len(txt.splitlines()), "text": txt})
 
+    async def agent_search_ep(request):
+        b = await body_of(request)
+        q = str(b.get("query") or "").strip()
+        if not q:
+            raise ApiError(400, "query must be non-empty")
+        m = mgr(request)
+        runner = AgentSearch(m.hub.cfg.data_dir, atlas_path=m.atlas.path)
+        runner.engine = m.engine
+        runner.atlas = m.atlas
+        out = await asyncio.to_thread(
+            runner.search,
+            q,
+            include_web=bool(b.get("include_web", True)),
+            include_github_atlas=bool(b.get("include_github_atlas", True)),
+            github_domain=str(b.get("domain") or ""),
+            min_stars=int(b.get("min_stars") or 0),
+            limit=max(1, min(40, int(b.get("limit") or 12))),
+        )
+        return web.json_response(out)
+
+    async def github_atlas_stats(request):
+        return web.json_response(await asyncio.to_thread(mgr(request).atlas.summary))
+
+    async def github_atlas_search(request):
+        q = request.query.get("q", "").strip()
+        tier = request.query.get("tier", "").strip()
+        dom = request.query.get("domain", "").strip()
+        lang = request.query.get("language", "").strip()
+        min_s = int(request.query.get("min_stars") or 0)
+        lim = max(1, min(100, int(request.query.get("limit") or 25)))
+        t0 = time.perf_counter()
+        hits = await asyncio.to_thread(mgr(request).atlas.search, q, star_tier=tier, domain=dom, language=lang, min_stars=min_s, limit=lim)
+        return web.json_response({"query": q, "count": len(hits), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2), "repos": hits})
+
+    async def github_atlas_walkthrough(request):
+        m = mgr(request)
+        wf = Path(m.hub.cfg.data_dir) / "github_atlas_walkthrough.md"
+        if not wf.exists() or request.query.get("refresh") == "1":
+            await asyncio.to_thread(write_github_atlas_walkthrough, m.atlas, wf)
+        return web.Response(text=wf.read_text("utf-8", errors="replace"), content_type="text/markdown", charset="utf-8")
+
     router.add_get("/api/web-research", list_)
     router.add_get("/api/web-research/engine", engine_status)
     router.add_get("/api/web-research/agent/log", agent_log)
     router.add_post("/api/web-research/triage", triage_dryrun)
     router.add_post("/api/web-research/batch", batch_search)
     router.add_post("/api/web-research/agent", agent_research)
+    router.add_post("/api/agent-search", agent_search_ep)
+    router.add_get("/api/github-atlas/stats", github_atlas_stats)
+    router.add_get("/api/github-atlas/search", github_atlas_search)
+    router.add_get("/api/github-atlas/walkthrough", github_atlas_walkthrough)
     router.add_post("/api/web-research/sync", sync_)
     router.add_post("/api/web-research", create)
     router.add_get("/api/web-research/{id}", get_)
