@@ -809,7 +809,7 @@ _TRACK_PARAMS = frozenset({
 _CUR_SYMBOL = {"₹": "INR", "rs": "INR", "rs.": "INR", "inr": "INR", "$": "USD", "us$": "USD", "usd": "USD",
                "€": "EUR", "eur": "EUR", "£": "GBP", "gbp": "GBP", "¥": "JPY", "jpy": "JPY", "aed": "AED"}
 _PRICE_RX = re.compile(
-    r"(?P<cur>₹|Rs\.?|INR|US\$|\$|USD|€|EUR|£|GBP)\s*(?P<num>\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
+    r"(?<![A-Za-z])(?P<cur>₹|Rs\.?|INR|US\$|\$|USD|€|EUR|£|GBP)[ \t]*(?P<num>\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
     re.I,
 )
 _JSONLD_BLOCK = re.compile(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', re.I | re.S)

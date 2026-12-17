@@ -568,9 +568,25 @@ def extract_main_content(raw_html: str, url: str = "") -> dict:
         clean_lines.append(ln)
     text = webtools.tidy("\n".join(clean_lines))
 
+    # arXiv /abs/ pages: ensure abstract & title are never clipped by layout quirks
+    if "arxiv.org" in url and len(text) < 400:
+        ab_m = re.search(r'<blockquote[^>]+class=["\'][^"\']*abstract[^"\']*["\'][^>]*>(.*?)</blockquote>', raw_html, re.S | re.I)
+        ti_m = re.search(r'<h1[^>]+class=["\'][^"\']*title[^"\']*["\'][^>]*>(.*?)</h1>', raw_html, re.S | re.I)
+        parts = []
+        if ti_m:
+            parts.append(re.sub(r"^Title:\s*", "", webtools._strip(ti_m.group(1)), flags=re.I))
+        if ab_m:
+            parts.append(re.sub(r"^Abstract:\s*", "", webtools._strip(ab_m.group(1)), flags=re.I))
+        if parts:
+            text = "\n\n".join(parts)
+            via = "inhouse_arxiv_abs"
+
     link_ratio = (p.link_chars / max(1, p.total_chars)) if p.total_chars else 0.0
     title = webtools.tidy(p.title)
-    if not structured.get("offers") and text:
+    if not structured.get("offers") and text and webtools.domain_of(url) not in (
+        "github.com", "huggingface.co", "arxiv.org", "openalex.org", "zenodo.org",
+        "stackoverflow.com", "en.wikipedia.org", "wikipedia.org", "geeksforgeeks.org",
+    ):
         structured["offers"] = webtools.extract_prices_from_text(text, url, title)
 
     return {
@@ -819,6 +835,7 @@ class LocalSearchIndex:
 
     def search_fts(self, query: str, *, limit: int = 6, max_age_s: float = 7 * 86400) -> list[dict]:
         terms = _content_terms(query)[:8]
+        entities = _extract_entities(query)
         if not terms:
             return []
         fts_q = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in terms)
@@ -833,11 +850,16 @@ class LocalSearchIndex:
                     WHERE pages_fts MATCH ? AND p.fetched_ts >= ? AND p.utility >= 0.45
                     ORDER BY rank_score ASC
                     LIMIT ?
-                """, (fts_q, cutoff, limit)).fetchall()
+                """, (fts_q, cutoff, limit * 3)).fetchall()
         except sqlite3.OperationalError:
             return []
         out = []
+        need_ents = max(1, math.ceil(len(entities) * 0.45)) if entities else 1
         for r in rows:
+            blob = f"{r['title']} {r['content'][:4000]}".lower()
+            ent_hits = sum(1 for e in entities if e in blob)
+            if entities and ent_hits < need_ents:
+                continue  # prevent cross-topic leakage from OR-matched generic words
             offers = []
             try:
                 offers = json.loads(r["offers_json"] or "[]")
@@ -854,6 +876,8 @@ class LocalSearchIndex:
                 "local_utility": r["utility"],
                 "fetched_ts": r["fetched_ts"],
             })
+            if len(out) >= limit:
+                break
         return out
 
     def stats(self) -> dict:
@@ -1501,7 +1525,9 @@ class SabhaSearchEngine:
         t0 = time.time()
         try:
             if name == "local_index":
-                ttl = 3600.0 if freshness == "live" else (7 * 86400.0 if freshness == "recent" else 30 * 86400.0)
+                if freshness == "live":
+                    return []  # never serve stale cached pages for live shopping/breaking-news queries
+                ttl = 7 * 86400.0 if freshness == "recent" else 30 * 86400.0
                 return self.index.search_fts(query, limit=per_engine, max_age_s=ttl)
             if name == "ddg_lite":
                 hits = _prov_ddg_lite(query, per_engine)
