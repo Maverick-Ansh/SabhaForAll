@@ -504,9 +504,14 @@ def hair_mask(src: Image.Image, av: str) -> np.ndarray:
 
 
 def kept_hair(src: Image.Image, av: str, pose: str = "") -> np.ndarray:
-    """Her hair that stays the original's: all of it, less the presenting hand's place."""
+    """Her hair that stays the original's: all of it, less where the presenting arm goes. The forearm passes in
+    front of her hair too (Aria's falls across its path: kept, it left a gap between the hand and the elbow,
+    and the model painted a floating hand)."""
     h = hair_mask(src, av)
-    return h * (1 - hand_zone(av)) if pose == "explain" else h
+    if pose != "explain":
+        return h
+    _, cov, _ = arm_layer(av, "explain", src)
+    return h * (1 - np.maximum(hand_zone(av), _soft(_grow(cov, 6), 2.0)))
 
 
 # ---------------------------------------------------------------- colour
