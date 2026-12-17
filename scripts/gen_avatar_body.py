@@ -67,6 +67,11 @@ OUTFIT = {"ira": ((40, 62, 111), (235, 226, 223)), "aria": ((180, 140, 110), (23
           "sora": ((34, 34, 40), (190, 210, 234)), "maya": ((186, 138, 92), (30, 30, 32)),
           "zara": ((235, 221, 205), (235, 221, 205)), "meera": ((82, 56, 44), (190, 92, 42)),
           "elena": ((70, 70, 76), (240, 240, 240)), "tara": ((236, 236, 236), (186, 208, 232))}
+# Jackets close to her skin tone (Aria's camel) are painted darker in the guide, with a band of the top
+# showing at the cuff: in the jacket's own mid-tone the model read the forearm as bare skin (three of four
+# v5 frames came back with a bare forearm or a bracelet).
+GUIDE_SLEEVE = {"aria": (128, 90, 60), "maya": (140, 96, 58)}
+CUFF_BAND = {"aria", "maya"}
 # Crossed arms: the y where they begin (512 frame). Below it the band is repainted; above it the
 # original clothing stays. Companions not listed have their arms down. A crossed-arm companion first gets a
 # "rest" frame (both arms hanging, shoulders untouched); the explain frame is then made from that rest frame
@@ -104,7 +109,7 @@ PROMPT = {
 NEG = {
     "explain": ("waving, high five, stop gesture, palm facing camera, upright fingers, splayed fingers, pointing index, "
                 "extra fingers, missing fingers, fused fingers, crossed arms, extra arms, extra hands, bare forearm, "
-                "short sleeves, objects, cup, tray, chest pockets, epaulets, brass buttons, text"),
+                "bare arm, short sleeves, bracelet, objects, cup, tray, chest pockets, epaulets, brass buttons, text"),
     "rest": ("crossed arms, folded arms, raised hand, visible hands, extra arms, chest pockets, pocket flaps, "
              "epaulets, brass buttons, gold buttons, belt bag, objects, haze, blur, text, watermark"),
     "write": ("crossed arms, extra arms, visible hands, raised hand, pen, paper, book, desk, gloves, sweater, chunky "
@@ -355,16 +360,21 @@ def arm_layer(av: str, pose: str, src: Image.Image) -> tuple[Image.Image, np.nda
         fa = fa / (np.linalg.norm(fa) or 1)
         across = np.array([-fa[1], fa[0]])
         cuff = tuple(np.asarray(wrist) - 0.16 * e * fa)  # the sleeve follows the forearm, not the hand
+        sleeve = GUIDE_SLEEVE.get(av, jacket)
         if crossed(av):
             sh = (cx - w + 0.45 * arm, y_sh + 0.5 * arm)
             top = ARMS_TOP[av] - 0.3 * e  # the other forearm now hangs down from where it crossed
             _limb(d, [(cx + w - 0.2 * arm, top), (cx + w + 0.05 * arm, 540)], arm * 0.95, jacket)
-            _limb(d, [sh, elbow], arm, jacket)
-            _limb(d, [elbow, cuff], arm * 0.86, jacket)
+            _limb(d, [sh, elbow], arm, sleeve)
+            _limb(d, [elbow, cuff], arm * 0.86, sleeve)
         else:  # her upper arm already hangs where it should: the forearm rises from the elbow
-            _limb(d, [(elbow[0] + 0.1 * arm, elbow[1] + 0.25 * arm), elbow, cuff], arm * 0.86, jacket)
+            _limb(d, [(elbow[0] + 0.1 * arm, elbow[1] + 0.25 * arm), elbow, cuff], arm * 0.86, sleeve)
         d.line([tuple(np.asarray(cuff) - across * 0.3 * e), tuple(np.asarray(cuff) + across * 0.3 * e)],
-               fill=tuple(int(x * 0.8) for x in jacket), width=max(2, int(0.1 * e)))  # the cuff's edge
+               fill=tuple(int(x * 0.8) for x in sleeve), width=max(2, int(0.1 * e)))  # the cuff's edge
+        if av in CUFF_BAND:  # a band of her top at the cuff, between the sleeve and the hand
+            band = tuple(np.asarray(cuff) - 0.24 * e * fa)  # where the hand's heel ends over the sleeve
+            d.line([tuple(np.asarray(band) - across * 0.27 * e), tuple(np.asarray(band) + across * 0.27 * e)],
+                   fill=tuple(OUTFIT[av][1]), width=max(3, int(0.18 * e)))
         _presenting_hand(ImageDraw.Draw(hand), wrist, e, skin, fa)
     else:
         elbow = write_elbow(av)
