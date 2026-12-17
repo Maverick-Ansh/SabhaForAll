@@ -351,14 +351,16 @@ class _ReadabilityParser(HTMLParser):
         "annotation", "annotation-xml",
     })
     BOILER_CLASS_RX = re.compile(
-        r"\b(?:nav|navbar|header|footer|sidebar|side-bar|menu|breadcrumb|cookie|consent|gdpr|"
-        r"banner|popup|modal|newsletter|subscribe|promo|advert|ad-slot|sponsor|social|share|"
-        r"related-posts|recommended|comment-form|pagination|toolbar|widget|toc-wrapper)\b",
+        r"(?:^|\s)(?:nav|navbar|site-header|page-header|site-footer|page-footer|footer|sidebar|side-bar|"
+        r"menu|breadcrumb|breadcrumbs|cookie|cookie-banner|consent|gdpr|popup|modal|newsletter|"
+        r"subscribe-box|promo|advert|ad-slot|sponsor|social-share|share-buttons|related-posts|"
+        r"recommended|comment-form|pagination|toolbar|ltx_page_footer|ltx_page_navbar|ltx_bibliography)(?=$|\s)",
         re.I,
     )
     MAIN_CLASS_RX = re.compile(
-        r"\b(?:article|post-content|entry-content|main-content|story-body|markdown-body|"
-        r"prose|documentation|doc-content|product-detail|pdp|spec|readme|answer|postcell)\b",
+        r"(?:^|\s)(?:article|post-content|entry-content|main-content|story-body|markdown-body|"
+        r"prose|documentation|doc-content|product-detail|pdp|spec|readme|answer|postcell|"
+        r"ltx_document|ltx_page_main|md-content|rst-content)(?=$|\s)",
         re.I,
     )
 
@@ -366,7 +368,9 @@ class _ReadabilityParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.title = ""
         self._in_title = False
+        self._skip_tag: str | None = None
         self._skip_depth = 0
+        self._main_tag: str | None = None
         self._main_depth = 0
         self._in_link = 0
         self.total_chars = 0
@@ -380,8 +384,9 @@ class _ReadabilityParser(HTMLParser):
             self.main_chunks.append(txt)
 
     def handle_starttag(self, tag: str, attrs):
-        if self._skip_depth > 0:
-            self._skip_depth += 1
+        if self._skip_tag is not None:
+            if tag == self._skip_tag:
+                self._skip_depth += 1
             return
         a = dict(attrs)
         cls_id = f"{a.get('class') or ''} {a.get('id') or ''} {a.get('role') or ''}"
@@ -391,13 +396,16 @@ class _ReadabilityParser(HTMLParser):
         if tag == "math":
             if a.get("alttext"):
                 self._emit(f" ${html.unescape(a['alttext'])}$ ")
-            self._skip_depth = 1
+            self._skip_tag, self._skip_depth = tag, 1
             return
         if tag in self.SKIP_TAGS or (tag in ("div", "section", "ul", "header") and self.BOILER_CLASS_RX.search(cls_id)):
-            self._skip_depth = 1
+            self._skip_tag, self._skip_depth = tag, 1
             return
-        if tag in ("main", "article") or (tag in ("div", "section") and self.MAIN_CLASS_RX.search(cls_id)):
-            self._main_depth += 1
+        if self._main_tag is not None:
+            if tag == self._main_tag:
+                self._main_depth += 1
+        elif tag in ("main", "article") or (tag in ("div", "section") and self.MAIN_CLASS_RX.search(cls_id)):
+            self._main_tag, self._main_depth = tag, 1
         if tag == "a":
             self._in_link += 1
         elif tag in ("h1", "h2", "h3", "h4"):
@@ -413,13 +421,20 @@ class _ReadabilityParser(HTMLParser):
         if tag == "title":
             self._in_title = False
             return
-        if self._skip_depth > 0:
-            self._skip_depth -= 1
+        if self._skip_tag is not None:
+            if tag == self._skip_tag:
+                self._skip_depth -= 1
+                if self._skip_depth <= 0:
+                    self._skip_tag = None
+                    self._skip_depth = 0
             return
         if tag == "a" and self._in_link > 0:
             self._in_link -= 1
-        if tag in ("main", "article") and self._main_depth > 0:
+        if self._main_tag is not None and tag == self._main_tag:
             self._main_depth -= 1
+            if self._main_depth <= 0:
+                self._main_tag = None
+                self._main_depth = 0
         if tag in ("h1", "h2", "h3", "h4", "p", "tr", "table", "li", "blockquote", "pre"):
             self._emit("\n")
 
@@ -427,7 +442,7 @@ class _ReadabilityParser(HTMLParser):
         if self._in_title:
             self.title += data
             return
-        if self._skip_depth > 0:
+        if self._skip_tag is not None:
             return
         s = data.strip()
         if s:
