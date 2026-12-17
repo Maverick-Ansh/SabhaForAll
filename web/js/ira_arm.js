@@ -310,3 +310,102 @@ export function armPose(rig, st, out = {}) {
   out.on = 1;
   return out;
 }
+
+// Crossed arms (Ira, Zara, Tara): the two forearms swing down about their elbows and leave through the
+// bottom fade, the upper arm on the rear side turns in about the shoulder as its forearm drops, and the
+// body underneath is the rest frame throughout, so nothing cross-fades. Astra's timing: the front arm
+// first (110 ms after she engages), the rear one 90 ms later, about 530 ms each; crossing again goes
+// the other way round, rear first, a little slower, after 8-12 s of silence, and speech cancels it.
+export const CROSS = {
+  engage: 250, // ms of talking before she uncrosses
+  uncross: [490, 570],
+  front: 110, // ms after engaging, the front forearm starts
+  rear: 200,
+  recross: [590, 690],
+  lag: [100, 140], // the front forearm follows the rear one by this much when crossing again
+  quiet: [8000, 12000],
+};
+
+// createCross(opts): update({ now, talking, writing, want, still }) -> { uf, ur, open }
+//   want: something needs her arms free (a gesture waiting, the arm still up)
+//   uf, ur: front and rear forearm progress, 0 crossed .. 1 hanging; open when both are down
+export function createCross({ rand = Math.random, cfg = CROSS } = {}) {
+  const pick = ([a, b]) => a + rand() * (b - a);
+  let f = plan(0, 0, 0, 1, 0),
+    r = plan(0, 0, 0, 1, 0),
+    want = 0,
+    talkSince = null,
+    quietSince = 0,
+    quietFor = pick(cfg.quiet);
+  const out = { uf: 0, ur: 0, open: false };
+  const at = (p, now) => planAt(p, now);
+  return {
+    reset() {
+      f = plan(0, 0, 0, 1, 0);
+      r = plan(0, 0, 0, 1, 0);
+      want = 0;
+      talkSince = null;
+    },
+    update({ now, talking = false, writing = false, want: need = false, still = false }) {
+      if (talking) {
+        if (talkSince === null) talkSince = now;
+        quietSince = null;
+      } else {
+        talkSince = null;
+        if (quietSince === null) {
+          quietSince = now;
+          quietFor = pick(cfg.quiet);
+        }
+      }
+      const engage = !still && (writing || need || (talking && now - talkSince >= cfg.engage));
+      const cf = at(f, now),
+        cr = at(r, now);
+      if (want === 0 && engage) {
+        want = 1;
+        const fromRest = cf.x < 0.001 && cr.x < 0.001; // fully crossed: the staggered start
+        const T = pick(cfg.uncross);
+        f = plan(cf.x, cf.v, 1, T * Math.max(0.5, 1 - cf.x), now + (fromRest ? cfg.front : 0));
+        r = plan(cr.x, cr.v, 1, T * Math.max(0.5, 1 - cr.x), now + (fromRest ? cfg.rear : 0));
+      } else if (want === 1 && !engage && !writing && quietSince !== null && now - quietSince >= quietFor) {
+        want = 0;
+        const T = pick(cfg.recross);
+        r = plan(cr.x, cr.v, 0, T * Math.max(0.5, cr.x), now);
+        f = plan(cf.x, cf.v, 0, T * Math.max(0.5, cf.x), now + pick(cfg.lag));
+      }
+      const nf = at(f, now),
+        nr = at(r, now);
+      out.uf = clamp01(nf.x);
+      out.ur = clamp01(nr.x);
+      out.open = out.uf >= 0.999 && out.ur >= 0.999;
+      return out;
+    },
+  };
+}
+
+// Shader inputs for the crossed forearms (rig.json "cross"). The rear elbow rides the upper arm as it
+// turns about the shoulder; the plate is sampled through the same turn (crossBend).
+export function crossPose(c, st, out = {}) {
+  const deg = Math.PI / 180;
+  const [sx, sy] = c.upper.shoulder;
+  const [ex, ey] = c.rear.elbow;
+  // how much of the shoulder turn reaches the elbow (bendAt() in the shader)
+  let w = clamp01((ey - sy - 40) / 140);
+  w = w * w * (3 - 2 * w) * clamp01((c.upper.x1 - ex) / 30);
+  const th = st.ur * c.upper.turn * deg * w,
+    co = Math.cos(th),
+    si = Math.sin(th);
+  out.front = c.front;
+  out.rear = c.rear;
+  out.rearElbow = [sx + co * (ex - sx) - si * (ey - sy), sy + si * (ex - sx) + co * (ey - sy)];
+  out.frontTurn = c.front.turn * deg * st.uf;
+  out.frontStretch = 1 + (c.front.stretch - 1) * st.uf;
+  out.rearTurn = c.rear.turn * deg * st.ur;
+  out.rearStretch = 1 + (c.rear.stretch - 1) * st.ur;
+  out.bend = (1 - st.ur) * c.upper.turn * deg;
+  out.shoulder = c.upper.shoulder;
+  out.x1 = c.upper.x1;
+  out.uf = st.uf;
+  out.ur = st.ur;
+  out.on = 1;
+  return out;
+}

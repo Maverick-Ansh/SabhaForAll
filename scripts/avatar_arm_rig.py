@@ -235,12 +235,160 @@ def clearance(av: str, layers: dict, steps: int = 101) -> float:
     return worst
 
 
+# Crossed arms, measured on the idle frame. Two forearms: the front one (Ira: from her image-right elbow,
+# its hand tucked against her other arm) and the rear one behind it (from her image-left elbow, its hand
+# resting on her other upper arm). Each swings down about its elbow and leaves through the bottom fade;
+# the hidden middle of the rear one is painted in (`tube`), since it shows once the front one has gone.
+# `upper`: her upper arm on the rear side bends about the shoulder from the crossed pose to hanging.
+CROSS = {
+    "ira": {
+        "front": {
+            "elbow": (348, 450), "turn": -100.0, "stretch": 1.3,
+            "poly": [(182, 398), (230, 395), (290, 397), (330, 399), (345, 415), (362, 438), (368, 458),
+                     (360, 472), (340, 478), (300, 471), (250, 463), (210, 452), (186, 440), (180, 420)],
+            "hand": [(146, 401), (165, 394), (191, 395), (191, 429), (170, 427), (149, 421)],
+            "hang": [(340, 452), (396, 452), (398, 520), (338, 520)],
+        },
+        "rear": {
+            "elbow": (102, 446), "turn": 108.0, "stretch": 1.3,
+            "poly": [(92, 420), (120, 414), (150, 421), (183, 432), (188, 443), (202, 456), (182, 471),
+                     (130, 473), (100, 466), (88, 446)],
+            "hand": [(267, 384), (285, 371), (300, 359), (315, 355), (323, 362), (324, 381), (318, 398),
+                     (300, 404), (274, 403)],
+            "tube": ((170, 447), (284, 396), 19.0),
+            "hang": [(120, 452), (182, 452), (186, 520), (118, 520)],
+            "profile": (125, 418, 470),  # x, y top, y bottom: a cross-section of the visible rear sleeve
+        },
+        "upper": {"shoulder": (145, 253), "turn": -14.9, "x1": 190},
+    },
+}
+
+
+def _tube(spec: dict, idle: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The hidden middle of the rear forearm: a sleeve tube shaded like a cross-section of its visible part."""
+    (ax, ay), (bx, by), r = spec["tube"]
+    x, y0, y1 = spec["profile"]
+    prof = idle[y0:y1, x, :3]
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
+    ab = np.array([bx - ax, by - ay], np.float32)
+    L = float(np.linalg.norm(ab))
+    u = ab / L
+    n = np.array([-u[1], u[0]], np.float32)
+    if n[1] < 0:
+        n = -n  # across the tube from its top edge to its bottom edge
+    rx, ry = xx - ax, yy - ay
+    t = rx * u[0] + ry * u[1]
+    s = rx * n[0] + ry * n[1]
+    inside = np.clip(r + 0.5 - np.abs(s), 0, 1) * np.clip(t + r, 0, 1) * np.clip(L + r - t, 0, 1)
+    k = np.clip((s + r) / (2 * r), 0, 1) * (len(prof) - 1)
+    rgb = prof[np.clip(k.astype(int), 0, len(prof) - 1)]
+    return rgb, inside
+
+
+def cross_cut(av: str, idle_im: Image.Image, rest_im: Image.Image) -> dict:
+    spec = CROSS[av]
+    idle = np.asarray(idle_im.convert("RGBA"), dtype=np.float32) / 255.0
+    rest = np.asarray(rest_im.convert("RGBA"), dtype=np.float32) / 255.0
+    a = idle[..., 3]
+
+    def mask(arm):
+        m = np.maximum(_poly(arm["poly"]), _poly(arm["hand"]))
+        return g._soft(np.maximum(m, _disc(arm["elbow"], 20)), 0.9)
+
+    front, rear = mask(spec["front"]), mask(spec["rear"])
+    trgb, tin = _tube(spec["rear"], idle)
+    hidden = tin * np.clip(front - 0.0, 0, 1)  # the tube only where the front forearm covers it
+    rear_rgb = idle[..., :3] * (1 - hidden[..., None]) + trgb * hidden[..., None]
+    rear_a = np.maximum(rear * a, hidden)
+
+    def layer(rgb, alpha):
+        out = np.zeros((512, 512, 4), np.float32)
+        out[..., :3] = rgb * (alpha > 0.002)[..., None]
+        out[..., 3] = alpha * (alpha > 0.002)
+        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
+
+    # the rest frame's hanging forearms (r: the rear side, g: the front side), hidden while crossed
+    hang = np.zeros((512, 512, 4), np.float32)
+    for i, k in enumerate(("rear", "front")):
+        hang[..., i] = g._soft(_poly(spec[k]["hang"]), 3.0)
+    hang[..., 3] = 1
+    return {"front": layer(idle[..., :3], front * a), "rear": layer(rear_rgb, rear_a),
+            "hang": Image.fromarray((hang * 255 + 0.5).astype(np.uint8)),
+            "rest": rest_im.convert("RGBA")}
+
+
+def _bend(P: np.ndarray, up: dict, ang: float) -> np.ndarray:
+    """Points of the upper-arm region turned about the shoulder by ang (radians), fading to nothing at the
+    shoulder and across the body (mirrors bendAt() in the shader)."""
+    S = np.asarray(up["shoulder"], float)
+    w = np.clip((P[..., 1] - S[1] - 40) / 140, 0, 1)
+    w = w * w * (3 - 2 * w) * np.clip((up["x1"] - P[..., 0]) / 30, 0, 1)
+    th = ang * w
+    c, s_ = np.cos(th), np.sin(th)
+    d = P - S
+    return S + np.stack([c * d[..., 0] - s_ * d[..., 1], s_ * d[..., 0] + c * d[..., 1]], -1)
+
+
+def _axis(arm: dict) -> np.ndarray:
+    """A crossed forearm's direction: from its elbow to the middle of its hand."""
+    c = np.mean(np.asarray(arm["hand"], float), axis=0) - np.asarray(arm["elbow"], float)
+    return c / np.linalg.norm(c)
+
+
+def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
+    """The uncross at front/rear progress uf, ur (0 crossed, 1 hanging), as the shader draws it."""
+    from scipy import ndimage
+
+    spec = CROSS[av]
+    up = spec["upper"]
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float64)
+    P = np.stack([xx, yy], -1)
+
+    def sample(img, src):
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        pm = arr.copy()
+        pm[..., :3] *= pm[..., 3:4]
+        return np.stack([ndimage.map_coordinates(pm[..., i], [src[..., 1], src[..., 0]], order=1) for i in range(4)], -1)
+
+    turn = math.radians(up["turn"])
+    u = ur  # the rear side's upper arm moves with the rear forearm
+    # one body, the rest frame: its upper arm turned out to where the crossed elbow is and back in as the
+    # arm drops, so nothing cross-fades; its own hanging forearms show only once each arm is down
+    src = _bend(P, up, (1 - u) * turn)
+    out = sample(L["rest"], src)
+    hang = np.asarray(L["hang"], dtype=np.float32) / 255.0
+    from scipy import ndimage as _nd
+    hl = _nd.map_coordinates(hang[..., 0], [src[..., 1], src[..., 0]], order=1)
+    hr = hang[..., 1]
+    out = out * (1 - hl * (1 - ur) - hr * (1 - uf))[..., None]
+    for name, k in (("rear", ur), ("front", uf)):
+        arm = spec[name]
+        E = np.asarray(arm["elbow"], float)
+        if name == "rear":
+            E = _bend(E[None, None, :], up, u * turn)[0, 0]
+        th = math.radians(arm["turn"]) * k
+        st = 1 + (arm["stretch"] - 1) * k  # longer as it hangs: it no longer points across her
+        d = P - E
+        c, s_ = math.cos(-th), math.sin(-th)
+        q = np.stack([c * d[..., 0] - s_ * d[..., 1], s_ * d[..., 0] + c * d[..., 1]], -1)
+        E0 = np.asarray(arm["elbow"], float)
+        f = _axis(arm)
+        n = np.array([-f[1], f[0]])
+        t = q @ f
+        t = np.where(t > 0, t / st, t)
+        spr = sample(L[name], E0 + t[..., None] * f + (q @ n)[..., None] * n)
+        out = spr + out * (1 - spr[..., 3:4])
+    fade = np.clip((yy - FADE_TOP) / (512 - FADE_TOP), 0, 1)
+    return out * (1 - fade * fade * (3 - 2 * fade))[..., None]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--assets", default="web/assets/ira")
     ap.add_argument("--av", default="ira")
     ap.add_argument("--explain", required=True)
     ap.add_argument("--base", required=True, help="the frame the explain frame was painted from")
+    ap.add_argument("--idle", default="", help="crossed-arm companions: the idle frame, to cut the crossed forearms")
     ap.add_argument("--preview", default="", help="write a contact sheet of the lift here")
     ap.add_argument("--write", action="store_true", help="write the layers and rig.json into the assets")
     a = ap.parse_args()
@@ -280,8 +428,19 @@ def main() -> None:
             "path": [[round(x, 2) for x in p] for p in path(av)],
             "shoulder": [round(_frame_shoulder(av)[0], 1), round(_frame_shoulder(av)[1], 1)],
         }
+        if a.idle and av in CROSS:
+            C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
+            for k in ("front", "rear", "hang"):
+                g.save_exact(C[k], os.path.join(dst, f"cross_{k}.webp"))
+            cs = CROSS[av]
+            rig["cross"] = {
+                "hang": "cross_hang.webp",
+                "upper": {"shoulder": list(cs["upper"]["shoulder"]), "turn": cs["upper"]["turn"], "x1": cs["upper"]["x1"]},
+                **{k: {"src": f"cross_{k}.webp", "elbow": list(cs[k]["elbow"]), "axis": [round(float(x), 4) for x in _axis(cs[k])],
+                       "turn": cs[k]["turn"], "stretch": cs[k]["stretch"]} for k in ("front", "rear")},
+            }
         json.dump(rig, open(path_, "w"), indent=1)
-        print("rig", av, rig["arm"])
+        print("rig", av, rig["arm"], "cross" in rig)
 
 
 if __name__ == "__main__":

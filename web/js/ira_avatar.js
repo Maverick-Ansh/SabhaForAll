@@ -9,7 +9,7 @@
 
 import { createDirector } from './ira_director.js';
 import { createGestures, createNotePad, GESTURE_MOODS } from './ira_body.js';
-import { createArm, armPose, stressTimes } from './ira_arm.js';
+import { createArm, armPose, stressTimes, createCross, crossPose } from './ira_arm.js';
 
 export const AVATAR_LIST = [
   {
@@ -368,6 +368,12 @@ uniform vec4 armB;               // forearm direction as painted xy, its turn (r
 uniform vec4 armC;               // wrist now xy, wrist as painted xy
 uniform vec4 armD;               // hand direction as painted xy, its turn (rad), 1 / its foreshortening
 uniform vec4 armE;               // rig on, lean into the gesture (0..1), shoulder xy
+uniform vec4 crossA;             // crossed forearms (layers 5 front, 6 rear, 7 the plate's own hanging forearms): front elbow xy, front direction xy
+uniform vec4 crossB;             // front turn (rad), front stretch, rear turn, rear stretch
+uniform vec4 crossC;             // rear elbow now xy, rear elbow as painted xy
+uniform vec4 crossD;             // rear direction xy, the rear upper arm's turn now (rad), crossed rig on
+uniform vec4 crossE;             // shoulder xy, inner edge x of the upper-arm turn, unused
+uniform vec2 crossF;             // front and rear progress, 0 crossed .. 1 hanging
 out vec4 color;
 
 float bell(vec2 q) { return exp(-dot(q, q)); }
@@ -395,20 +401,50 @@ vec2 leanAt(vec2 P) {
   vec2 dd = vec2(-2., 0.) + vec2(0., -3.) * bell((P - armE.zw) / vec2(30., 26.)) + vec2(-4., 0.) * bell((P - armA.zw) / vec2(26., 40.));
   return P - dd * armE.y;
 }
-// Plate, then the hand, then the forearm over it (the cuff covers the wrist). Premultiplied.
-vec4 armBody(vec2 P) {
-  vec4 b = texture(poses, vec3(leanAt(P) / 512., 2.));
-  vec4 h = texture(poses, vec3(handAt(P) / 512., 4.));
-  b = h + b * (1. - h.a);
-  vec4 f = texture(poses, vec3(foreAt(P) / 512., 3.));
-  return f + b * (1. - f.a);
+// Crossed arms: the plate's upper arm on the rear side turned about the shoulder (out to the crossed
+// elbow while crossed, back in as that arm drops), and each crossed forearm turned about its elbow and
+// lengthened as it hangs.
+vec2 bendAt(vec2 P) {
+  if (crossD.w < 0.5 || abs(crossD.z) < 1e-5) return P;
+  vec2 S = crossE.xy;
+  float w = smoothstep(0., 1., clamp((P.y - S.y - 40.) / 140., 0., 1.)) * clamp((crossE.z - P.x) / 30., 0., 1.);
+  return S + rot2(crossD.z * w) * (P - S);
 }
-float armAlpha(vec2 P) {
-  float a = textureLod(poses, vec3(leanAt(P) / 512., 2.), 1.6).a;
-  float h = textureLod(poses, vec3(handAt(P) / 512., 4.), 1.6).a;
-  float f = textureLod(poses, vec3(foreAt(P) / 512., 3.), 1.6).a;
-  return 1. - (1. - a) * (1. - h) * (1. - f);
+vec2 crossAt(vec2 P, vec2 E, vec2 E0, vec2 f, float turn, float stretch) {
+  vec2 d = rot2(-turn) * (P - E);
+  vec2 n = vec2(-f.y, f.x);
+  float t = dot(d, f);
+  return E0 + (t > 0. ? t / stretch : t) * f + dot(d, n) * n;
 }
+// Plate, the presenting hand, its forearm over it (the cuff covers the wrist), then the crossed forearms,
+// rear then front. Premultiplied. lod < 0: the colour (mip chosen by the GPU); lod >= 0: the coarse
+// silhouette the rim light follows.
+vec4 armLayer(vec2 uv, float i, float lod) { return lod < 0. ? texture(poses, vec3(uv, i)) : textureLod(poses, vec3(uv, i), lod); }
+vec4 armBody(vec2 P, float lod) {
+  vec2 pp = bendAt(leanAt(P));
+  vec4 b = armLayer(pp / 512., 2., lod);
+  float open = 1.;
+  if (crossD.w > 0.5) {
+    // the plate's own hanging forearms show only once each arm is down
+    float hr = armLayer(pp / 512., 7., lod).r, hf = armLayer(P / 512., 7., lod).g;
+    b *= clamp(1. - hr * (1. - crossF.y) - hf * (1. - crossF.x), 0., 1.);
+    open = smoothstep(0.92, 1., min(crossF.x, crossF.y));
+  }
+  if (open > 0.001) {
+    vec4 h = armLayer(handAt(P) / 512., 4., lod) * open;
+    b = h + b * (1. - h.a);
+    vec4 f = armLayer(foreAt(P) / 512., 3., lod) * open;
+    b = f + b * (1. - f.a);
+  }
+  if (crossD.w > 0.5) {
+    vec4 r = armLayer(crossAt(P, crossC.xy, crossC.zw, crossD.xy, crossB.z, crossB.w) / 512., 6., lod) * (1. - smoothstep(0.97, 1., crossF.y));
+    b = r + b * (1. - r.a);
+    vec4 f = armLayer(crossAt(P, crossA.xy, crossA.xy, crossA.zw, crossB.x, crossB.y) / 512., 5., lod) * (1. - smoothstep(0.97, 1., crossF.x));
+    b = f + b * (1. - f.a);
+  }
+  return b;
+}
+float armAlpha(vec2 P) { return armBody(P, 1.6).a; }
 
 // The soft silhouette the rim light follows: her resting body, or the pose she is in.
 float silhouette(vec2 uv, float bodyK) {
@@ -572,7 +608,7 @@ void main() {
     // a companion with a jointed arm: her body below the chin is the plate with the arm on it, always,
     // so the arm hangs, rises and lowers with nothing cross-fading
     bodyK = smoothstep(geo.y + 4. * s, geo.y + 16. * s, d.y);
-    c = mix(c, armBody(uv * 512.), bodyK);
+    c = mix(c, armBody(uv * 512., -1.), bodyK);
   } else if (poseW.x + poseW.y > 0.001) {
     bodyK = smoothstep(geo.y + 4. * s, geo.y + 16. * s, d.y);
     if (poseW.x > 0.001) c = mix(c, texture(poses, vec3(uv, 0.)), poseW.x * bodyK);
@@ -731,7 +767,7 @@ export const __rigTest = { faceRig, mouthMaskData, blinkMaskData, FRAMES, FACE }
 
 // GPU renderer: all frames of one companion live in a texture array, so a frame costs one draw call
 // and a handful of uniforms; nothing is re-uploaded while she talks.
-const POSE_LAYERS = 5;
+const POSE_LAYERS = 8;
 function gpuRenderer(canvas) {
   const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false, alpha: true });
   if (!gl) return null;
@@ -783,7 +819,8 @@ function gpuRenderer(canvas) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  // Body art: five 512 layers on unit 2 (explain, write, arm plate, forearm, hand), empty (transparent)
+  // Body art: eight 512 layers on unit 2 (explain, write, arm plate, forearm, hand, crossed front and rear
+  // forearms, the plate's hanging forearms), empty (transparent)
   // until a companion with body art loads.
   gl.uniform1i(gl.getUniformLocation(program, 'poses'), 2);
   const poseTex = gl.createTexture();
@@ -814,7 +851,7 @@ function gpuRenderer(canvas) {
     return px;
   }
   const U = {};
-  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim', 'poseW', 'armA', 'armB', 'armC', 'armD', 'armE'])
+  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim', 'poseW', 'armA', 'armB', 'armC', 'armD', 'armE', 'crossA', 'crossB', 'crossC', 'crossD', 'crossE', 'crossF'])
     U[k] = gl.getUniformLocation(program, k);
   let lost = false;
   canvas.addEventListener('webglcontextlost', (e) => {
@@ -855,7 +892,8 @@ function gpuRenderer(canvas) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RG, gl.UNSIGNED_BYTE, rg);
       gl.activeTexture(gl.TEXTURE0);
     },
-    // Body art [explain, write, plate, forearm, hand] (an image or null each), premultiplied like the face frames.
+    // Body art [explain, write, plate, forearm, hand, crossed front, crossed rear, hanging] (an image or null
+    // each), premultiplied like the face frames.
     setPoses(list) {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, poseTex);
@@ -896,6 +934,15 @@ function gpuRenderer(canvas) {
         gl.uniform4f(U.armD, a.hand0[0], a.hand0[1], a.handRot, 1 / a.handScale);
         gl.uniform4f(U.armE, 1, a.couple, a.shoulder[0], a.shoulder[1]);
       } else gl.uniform4f(U.armE, 0, 0, 0, 0);
+      const c = f.cross;
+      if (c?.on) {
+        gl.uniform4f(U.crossA, c.front.elbow[0], c.front.elbow[1], c.front.axis[0], c.front.axis[1]);
+        gl.uniform4f(U.crossB, c.frontTurn, c.frontStretch, c.rearTurn, c.rearStretch);
+        gl.uniform4f(U.crossC, c.rearElbow[0], c.rearElbow[1], c.rear.elbow[0], c.rear.elbow[1]);
+        gl.uniform4f(U.crossD, c.rear.axis[0], c.rear.axis[1], c.bend, 1);
+        gl.uniform4f(U.crossE, c.shoulder[0], c.shoulder[1], c.x1, 0);
+        gl.uniform2f(U.crossF, c.uf, c.ur);
+      } else gl.uniform4f(U.crossD, 0, 0, 0, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   };
@@ -1169,6 +1216,18 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     const shoulder = pt(a.shoulder) ? a.shoulder : [a.elbow[0], a.elbow[1] - 190];
     return { imgs, rig: { elbow: a.elbow, wrist: a.wrist, tilt: a.tilt, path: a.path, shoulder } };
   }
+  // Crossed forearms (rig.json "cross"): two sprites and the plate's hanging forearms, with their joints.
+  async function crossArt(base, c) {
+    const num = (v) => typeof v === 'number' && Number.isFinite(v);
+    const pt = (v) => Array.isArray(v) && v.length === 2 && v.every(num);
+    const arm = (a) => a && typeof a.src === 'string' && pt(a.elbow) && pt(a.axis) && num(a.turn) && num(a.stretch) && a.stretch > 0;
+    if (!c || typeof c.hang !== 'string' || !arm(c.front) || !arm(c.rear) || !pt(c.upper?.shoulder) || !num(c.upper?.turn) || !num(c.upper?.x1)) return null;
+    const imgs = await Promise.all([c.front.src, c.rear.src, c.hang].map(async (src) => {
+      const im = loadImg(base + src);
+      return (await im.done) ? im.img : null;
+    }));
+    return imgs.every(Boolean) ? { imgs, rig: { front: c.front, rear: c.rear, upper: c.upper } } : null;
+  }
   function bodyArt(av) {
     if (!bodyCache.has(av)) {
       const base = `assets/ira/${av}/body/v1/`;
@@ -1184,10 +1243,12 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
             }),
           );
           const arm = await armArt(base, spec.arm);
+          const cross = arm ? await crossArt(base, spec.cross) : null; // crossing needs the arm's plate
           return {
-            poses: [...poses, ...(arm ? arm.imgs : [null, null, null])],
+            poses: [...poses, ...(arm ? arm.imgs : [null, null, null]), ...(cross ? cross.imgs : [null, null, null])],
             hand: await handArt(base, spec.hand),
             arm: arm?.rig || null,
+            cross: cross?.rig || null,
             has: { explain: Boolean(poses[0] || arm), write: Boolean(poses[1]) },
           };
         })
@@ -1224,6 +1285,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
           S.body.x = S.body.v = 0;
           gestures.reset();
           arm.reset();
+          cross.reset();
+          pendingArm = 0;
           notes.refreshHand();
         }
         shown = want;
@@ -1569,7 +1632,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   const writing = { on: false, since: 0, strokes: 0, seen: 0, nodAt: 0 };
   const gestures = createGestures();
   const arm = createArm();
-  const ARM_OFF = { on: 0 };
+  const cross = createCross();
+  const ARM_OFF = { on: 0 },
+    CROSS_OFF = { on: 0 };
+  let pendingArm = 0; // a previewed gesture waiting for her arms to uncross (its hold, ms)
   // ms until the next stressed syllable the voice will play (so the arm can land on it), 1e9 when this
   // clip has no more, null when there is no clip to look ahead in (browser speech)
   function stressAhead(clip) {
@@ -1729,8 +1795,16 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // A jointed arm presents by itself (ira_arm.js); the painted explain pose is only for companions without one.
     const has = body ? (body.arm ? { ...body.has, explain: false } : body.has) : {};
     const g = gestures.update({ now, writing: writing.on, talking: talking && speakingNow, beat, mood, reduced: still, has, range: cue.intensity, weight: S.body.x });
+    // Crossed arms open when she starts talking (or writes, or a gesture needs the arm) and close again
+    // after a long silence; the arm can present only once they are open.
+    let crossSt = body?.cross ? cross.update({ now, talking: talking && speakingNow, writing: writing.on, want: pendingArm > 0 || arm.phase !== 'down', still }) : null;
+    if (crossSt && Array.isArray(hold?.cross)) crossSt = { uf: hold.cross[0], ur: hold.cross[1], open: hold.cross[0] >= 0.999 && hold.cross[1] >= 0.999 };
+    if (pendingArm && (!crossSt || crossSt.open)) {
+      arm.force(pendingArm, now);
+      pendingArm = 0;
+    }
     let armSt = body?.arm
-      ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on, range: cue.intensity, stressIn: stressAhead(clip), beat })
+      ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stressIn: stressAhead(clip), beat })
       : null;
     if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
     if (g.started && !still) S.nod.v += 10;
@@ -1799,6 +1873,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     f.poseW[0] = g.kind === 'explain' && body?.has.explain && !body.arm ? bodyW : 0;
     f.poseW[1] = g.kind === 'write' && body?.has.write && !body.arm ? bodyW : 0;
     f.arm = armSt ? armPose(body.arm, armSt, f.arm === ARM_OFF ? {} : f.arm) : ARM_OFF;
+    f.cross = crossSt ? crossPose(body.cross, crossSt, f.cross === CROSS_OFF ? {} : f.cross) : CROSS_OFF;
     f.pose[0] = 0;
     f.pose[1] = still ? 0 : -0.20 * breath;
     f.pose[2] = still ? 0 : S.roll.x * 0.022;
@@ -1892,10 +1967,14 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     },
     // Show a body pose for `ms` ('explain' or 'write'; needs the companion's body art).
     gesture(kind, ms = 2400) {
-      if (kind === 'explain' && body?.arm) arm.force(ms, performance.now());
+      if (kind === 'explain' && body?.arm) {
+        if (body.cross) pendingArm = ms; // her arms uncross first, then it rises
+        else arm.force(ms, performance.now());
+      }
       else gestures.force(kind, ms, performance.now());
     },
-    // Freeze rig channels for inspection: { shape:[open,wide,round,teeth,press], lids:[l,r], arm: 0..1 (along the lift) }.
+    // Freeze rig channels for inspection: { shape:[open,wide,round,teeth,press], lids:[l,r], arm: 0..1 (along the lift),
+    // cross: [front, rear] 0 crossed .. 1 hanging }.
     hold(spec) {
       hold = spec || null;
     },
@@ -1906,6 +1985,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       hand: Boolean(body?.hand),
       gesture: { kind: gestures.kind, w: Math.round(S.body.x * 100) / 100 },
       arm: body?.arm ? { phase: arm.phase, s: Math.round((lastFrame?.arm?.s ?? 0) * 1000) / 1000 } : null,
+      cross: body?.cross ? { uf: Math.round((lastFrame?.cross?.uf ?? 0) * 1000) / 1000, ur: Math.round((lastFrame?.cross?.ur ?? 0) * 1000) / 1000 } : null,
       frame: lastFrame && JSON.parse(JSON.stringify(lastFrame)),
     }),
     async playSyncPayload(payload, done) {

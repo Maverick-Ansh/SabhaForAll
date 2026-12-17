@@ -48,5 +48,42 @@
    145.3,
    253.1
   ]
+ },
+ "cross": {
+  "hang": "cross_hang.webp",
+  "upper": {
+   "shoulder": [
+    145,
+    253
+   ],
+   "turn": -14.9,
+   "x1": 190
+  },
+  "front": {
+   "src": "cross_front.webp",
+   "elbow": [
+    348,
+    450
+   ],
+   "axis": [
+    -0.9773,
+    -0.2116
+   ],
+   "turn": -100.0,
+   "stretch": 1.3
+  },
+  "rear": {
+   "src": "cross_rear.webp",
+   "elbow": [
+    102,
+    446
+   ],
+   "axis": [
+    0.9485,
+    -0.3167
+   ],
+   "turn": 108.0,
+   "stretch": 1.3
+  }
  }
 }
