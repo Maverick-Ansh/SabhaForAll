@@ -171,15 +171,44 @@ GPT Astra reviewed the code and the art, not just the plan.
   check compares each sample with the lowest above it (the rig script uses the same rule), and a
   refused cut's preview is saved as `.rejected`.
 
+- **Fourth review:** Astra confirmed every fix from the third review, including speech order across 39
+  more failure sequences, and passed Aria's motion. It held the release, narrowly, on the pen once more.
+  The pad trusted a readiness that did not match what was drawn:
+  - Zara and Tara, painted with crossed arms and with no rig to open them, got a pen at 27 and 67 ms.
+  - Ira got one when her rig answered 503.
+  - On the Canvas 2D fallback, which draws the crossed painting whatever the rig says, the pen showed
+    for 84 samples.
+  - Reduced motion switched on mid-line recrossed her arms at once, but the pen stayed for 302 ms.
+
+  Smaller findings: a cancelled utterance's late error closed the next one's mouth, the 1.4 s wait counted
+  timer callbacks rather than time (2,962 ms under load), a faint see-through seam ran up Aria's cuff
+  (25 px under 75 % opacity), and the documented speeds tied every random draw together.
+
+  All are fixed, each with a test that fails on the old code:
+  - **Busy hands:** the stage knows which companions are painted with busy hands: Ira, Zara and Tara
+    with crossed arms, Chloe with a folder, Sora with a tablet, Maya with clasped hands. For them,
+    `handsState` in `ira_body.js` gives free hands only when a crossed rig is posed by the WebGL
+    renderer and open. With nothing on screen that can free them, the note is completed without the
+    pen.
+  - **Same-frame recheck:** the stage tells the pad on the frame readiness, penless or reduced motion
+    changes, so the pen leaves, or the line completes, before that frame is drawn.
+  - **Speech:** a superseded utterance no longer touches the live one.
+  - **Wait:** the wait runs on a clock.
+  - **Cuff seam:** at the cuff, the hand now fills whatever the forearm's soft edge leaves. The rig
+    script measures see-through pixels inside the moving arm along the lift and refuses any (0 for
+    Ira and Aria).
+  - **Speeds:** the speed test sets each random draw at either end of its range on its own, and adds
+    gestures asked for again mid-flight.
+
 ## Art status
 
 | Companion | Body art | State |
 |---|---|---|
 | Ira | rest torso, presenting hand (76°), crossed forearms, pen hand | jointed arm and uncross live |
-| Aria | rest torso, presenting hand, pen hand | jointed arm live. Her v5 explain (seed 7) keeps the camel sleeve continuous; the hand is cut with its own outline (the jacket is close to her skin) and tucked 4 px under the cuff, so the joint shows no pale ring or gap |
+| Aria | rest torso, presenting hand, pen hand | jointed arm live. Her v5 explain (seed 7) keeps the camel sleeve continuous. The hand is cut with its own outline (the jacket is close to her skin), tucked 4 px under the cuff, and fills whatever the forearm's soft edge leaves there, so the joint shows no pale ring, gap or see-through seam |
 | Meera | pen hand | |
-| Zara | four rest torsos | sleeves come out stiff and boxy; not picked |
-| Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless |
+| Zara | four rest torsos | sleeves come out stiff and boxy; not picked. Painted with crossed arms and no rig to open them: her notes are completed without the pen |
+| Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless. Tara (crossed arms), Chloe, Sora and Maya are painted with busy hands, so their notes are completed without the pen |
 
 How the frames got here: Astra's review of v3 passed none of 13 frames (shoulders moved, gold
 hardware appeared, a seam where the arms began, the hand read as a wave). v5 answers it: one neutral
@@ -188,11 +217,15 @@ feathered colour matching, the hand repainted alone at four times the resolution
 explain frames are the first to keep her shoulders, hair and jacket intact.
 
 The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 29 tests):
-- **One speed peak:** the forearm's speed has a single broad peak of 429–475°/s across the lift
-  times (ceiling 520), with the wrist at 581–643 px/s (ceiling 800). Aria's shorter forearm swings
-  through 157°, so her path's middle points are fitted to one whose angle advances evenly: 388–478°/s,
-  wrist 380–420 px/s, fingertips 15 px or more from the edge. Every companion with an arm rig is held
-  to the same limits.
+- **One speed peak:** the forearm's speed has a single broad peak of 429–483°/s (ceiling 520), with
+  the wrist at 581–643 px/s (ceiling 800). This holds with each of the first eight random draws at
+  either end of its range independently: lift time, place to land, pitch.
+- **Aria's path:** her shorter forearm swings through 157°, so her path's middle points are fitted to
+  one whose angle advances evenly. That gives 388–489°/s, the wrist at 380–421 px/s, and fingertips
+  15 px or more from the edge.
+- **Asked again mid-flight:** a gesture asked for again while the last one lowers peaks at 483°/s for
+  Ira and 492°/s for Aria.
+- **Every rig:** every companion with an arm rig is held to the same limits.
 - **Cut short:** a lift cut short anywhere by writing stays inside both limits and never runs past
   the held pose.
 - **Edge clearance:** the fingertips stay 18.8 px or more from the frame edge, measured with the
@@ -211,11 +244,20 @@ The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 29 test
 - **Fades:** every rig's baked fade passes the page's check; one that brightens slowly lower down
   does not.
 
-The note pad (`tests/ira_body.test.mjs`) checks every 10 ms that a pen is on the pad only while her
-hands are free, on a slow load and through a companion switch mid-note. The speech engine
-(`tests/ira_speech.test.mjs`, 7 tests) runs against a fake audio clock and a fake browser voice. It
+The note pad (`tests/ira_body.test.mjs`, 23 tests) checks every 10 ms that a pen is on the pad only
+while her hands are free. It covers:
+- a slow load
+- a companion switch mid-note
+- readiness lost mid-line, acted on in the same call
+- penless companions
+- a wait under timers that fire three times late
+
+The stage's readiness (`handsState`) is checked against a table covering Zara, Tara, a failed rig and
+the 2D fallback. The speech engine
+(`tests/ira_speech.test.mjs`, 8 tests) runs against a fake audio clock and a fake browser voice. It
 checks the hand-over order with clauses fetched ahead, a push during the hand-over, no audio context
-(none, or autoplay blocked), synthesis errors and stops; the engine before the fix fails 4 of the 7.
+(none, or autoplay blocked), synthesis errors, stops, and a cancelled utterance's late error. The
+engine before the fixes fails 5 of the 8.
 
 ## Checked in a real browser
 
@@ -252,6 +294,17 @@ WebGL on SwiftShader (the CPU); the NVIDIA GPU stayed at 0 % and 0 MiB throughou
     and the session then ends.
   - **Aria's arm:** her arm runs raising, held, lowering, down, and arrives in about 0.85–0.97 s. Read
     back from the canvas at rest, mid-lift and at the top, her hand comes out of the cuff cleanly.
+- **After the fourth review**, sampled on every animation frame:
+  - **Painted busy hands:** Zara, Tara, Chloe, Sora and Maya show no pen in any frame; each note
+    completes once her art is known.
+  - **Failed rig:** Ira with her rig answering 503 shows no pen and completes at 93 ms.
+  - **Canvas 2D fallback:** Ira shows no pen and completes at 72 ms.
+  - **Reduced motion:** switched on just after Ira's pen came in, her arms recross and the pen leaves
+    on the same frame.
+  - **Earlier checks:** the slow load, the switch mid-note, the failed clause and Aria's lift still
+    pass.
+  - **Aria's cuff:** in the shader at the top of the lift, her cuff has 1 px under 75 % opacity,
+    down from 20.
 
 ## Not done yet (honest list)
 

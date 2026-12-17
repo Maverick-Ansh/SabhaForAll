@@ -8,7 +8,7 @@
 // companion stays in character through a whole reply.
 
 import { createDirector } from './ira_director.js';
-import { createGestures, createNotePad, GESTURE_MOODS } from './ira_body.js';
+import { createGestures, createNotePad, GESTURE_MOODS, BUSY_HANDS, handsState } from './ira_body.js';
 import { createArm, armPose, stressTimes, createCross, crossPose, fadeOk } from './ira_arm.js';
 import { createSpeech } from './ira_speech.js';
 
@@ -1317,7 +1317,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
           cross.reset();
           pendingArm = 0;
           bodyFor = null; // a new companion: the pen waits until her body art is known
-          handsFree = false;
+          handsFree = penless = false;
           notes.refreshHand();
         }
         shown = want;
@@ -1329,8 +1329,12 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
           bodyFor = want;
           // no body art: her hands are free now; with it, only once a frame has posed the rig (crossed arms
           // installed on a frame where handsFree was still true let the pen in 7 ms after the note began)
-          handsFree = !b;
-          if (!b) return;
+          if (!b) {
+            // none (or her rig failed to load): free, or, painted with busy hands, never on this screen
+            ({ free: handsFree, penless } = handsState({ known: true, busy: BUSY_HANDS.has(want), uncross: false, armDown: true }));
+            notes.recheck();
+            return;
+          }
           renderer.setPoses(b.poses);
           body = b;
           notes.refreshHand();
@@ -1531,13 +1535,17 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     return stressBuf.sort((a, b) => a - b);
   }
   // arms uncrossed and the presenting arm down, as posed on a frame of the shown companion's own rig: the pen
-  // can come in. False until her body art (or that she has none) is known.
+  // can come in. False until her body art (or that she has none) is known. penless: her painted hands are busy
+  // and nothing on screen can free them (handsState in ira_body.js).
   let handsFree = false,
+    penless = false,
+    wasStill = false,
     bodyFor = null;
   const notes = createNotePad(root, {
     reduced: () => reduced.matches,
     hand: () => body?.hand || null,
     ready: () => handsFree,
+    penless: () => penless,
     onWriting(s) {
       if (s.writing && !writing.on) writing.since = performance.now();
       writing.on = s.writing;
@@ -1706,7 +1714,21 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     let armSt = body?.arm
       ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stresses: stressesAhead(), beat })
       : null;
-    handsFree = bodyFor === shown && (!crossSt || crossSt.open) && (!armSt || arm.phase === 'down');
+    const hs = handsState({
+      known: bodyFor === shown,
+      busy: BUSY_HANDS.has(shown),
+      uncross: Boolean(crossSt) && renderer.kind === 'gpu',
+      open: Boolean(crossSt?.open),
+      armDown: !armSt || arm.phase === 'down',
+    });
+    if (hs.free !== handsFree || hs.penless !== penless || still !== wasStill) {
+      // on this frame, not at the next stroke: hands taken back (reduced motion recrosses them at once, say)
+      // take the pen with them before this frame is drawn
+      handsFree = hs.free;
+      penless = hs.penless;
+      wasStill = still;
+      notes.recheck();
+    }
     if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
     if (g.started && !still) S.nod.v += 10;
     // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,

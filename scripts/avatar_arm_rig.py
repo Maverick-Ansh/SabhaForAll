@@ -193,6 +193,14 @@ def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
     fore_m = g._soft(fore_m, 1.0) * (1 - g._soft(hand.astype(np.float32), 0.7) * (1.0 if spec.get("clean_matte") else 0.0))
     fore_a = a * fore_m
     inner_f = ndimage.binary_erosion((fore_m > 0.5) & (a > 0.97), iterations=2)
+    if spec.get("clean_matte"):
+        # where the wrist's soft edge met the forearm's, neither covered the painting (Astra: 42 % at
+        # (112, 386), a faint grey line up the cuff): at the cuff the hand takes whatever the forearm leaves,
+        # so together they are as opaque as the painting. Only at the cuff, so the hand carries no fringe of
+        # jacket anywhere else.
+        junction = ndimage.binary_dilation(hand, iterations=3) & (g._grow(_poly(spec["fore"]), 3) > 0.5)
+        need = np.clip((a - fore_a) / np.maximum(1 - fore_a, 1e-3), 0, 1)
+        hand_a = np.where(junction, np.maximum(hand_a, need), hand_a)
 
     plate = unfade(np.asarray(base.convert("RGBA"), dtype=np.float32) / 255.0, fc)
     return {"fore": _to_image(_decontaminate(rgb, inner_f), fore_a), "hand": _to_image(_decontaminate(rgb, inner_h), hand_a),
@@ -249,8 +257,9 @@ def _rot(t: float) -> np.ndarray:
     return np.array([[c, -s_], [s_, c]])
 
 
-def render(av: str, layers: dict, s: float) -> np.ndarray:
-    """Plate, then hand, then forearm, sampled through the inverse joint transforms (as the shader does)."""
+def render(av: str, layers: dict, s: float, parts: bool = False):
+    """Plate, then hand, then forearm, sampled through the inverse joint transforms (as the shader does).
+    parts: the posed hand and forearm alone (premultiplied RGBA), before the plate and the fades."""
     from scipy import ndimage
 
     spec = ARM[av]
@@ -279,6 +288,8 @@ def render(av: str, layers: dict, s: float) -> np.ndarray:
     d = (P - q["wrist"]) @ _rot(-q["psi"]).T
     a_, b_ = d @ u0, d @ v0
     hand = sample(layers["hand"], W0 + (a_ / q["sh"])[..., None] * u0 + b_[..., None] * v0)
+    if parts:
+        return hand, fore
     plate = np.asarray(layers["plate"], dtype=np.float32) / 255.0
     plate = plate.copy()
     plate[..., :3] *= plate[..., 3:4]
@@ -619,6 +630,24 @@ def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
     return out * (fade_at(L["fade"], yy) * stage_fade(yy))[..., None]
 
 
+SEAM_STEPS = (0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0)
+
+
+def arm_seams(av: str, layers: dict, steps=SEAM_STEPS) -> dict:
+    """Pixels inside the moving arm's own outline (hand and forearm together, before the plate and the fades)
+    that are less than 75 % opaque, at points along the lift: a seam where two soft edges meet and neither
+    sprite covers, which shows whatever is behind as a thin line. {s: count}."""
+    from scipy import ndimage
+
+    out = {}
+    for s in steps:
+        hand, fore = render(av, layers, s, parts=True)
+        u = fore[..., 3] + hand[..., 3] * (1 - fore[..., 3])
+        inside = ndimage.binary_erosion(ndimage.binary_fill_holes(u > 0.5), iterations=2)
+        out[s] = int((inside & (u < 0.75)).sum())
+    return out
+
+
 def fade_ok(fade) -> bool:
     """The page's own test of a baked fade (fadeOk in web/js/ira_arm.js): f(t) = 1 + c1 t + c2 t^2 + c3 t^3
     stays in [-0.05, 1.01] and never rises more than 0.005 above the lowest value above it."""
@@ -657,6 +686,11 @@ def main() -> None:
         refused = f"{av}: the fingertips come within {gap:.1f} px of the edge; move the path's middle points"
     elif not fade_ok(layers["fade"]):
         refused = f"{av}: the baked fade {layers['fade']} brightens lower down or leaves [0, 1]; the page would refuse it"
+    else:
+        seams = arm_seams(av, layers)
+        print(f"{av}: px inside the moving arm under 75 % opacity, along the lift: {seams}")
+        if any(seams.values()):
+            refused = f"{av}: the hand and forearm leave a see-through seam ({seams}); check the cuff's matte"
     C = None
     if refused is None and a.idle and av in CROSS:
         C = cross_cut(av, Image.open(a.idle), Image.open(a.base))

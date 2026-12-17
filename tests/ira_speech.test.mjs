@@ -72,8 +72,9 @@ function fakeVoice({ throwOn = () => false } = {}) {
   return { voice, win: { speechSynthesis: voice, SpeechSynthesisUtterance: Utterance, navigator: {} } };
 }
 
-function engine({ ac, win }) {
+function engine({ ac, win, onQuiet }) {
   return createSpeech({
+    onQuiet,
     audio: () => ac,
     decodeB64: (b64) => ({ seconds: Number(b64) }),
     envelope: (buf) => ({ env: new Array(Math.round(buf.duration * 100)).fill(0.5), fps: 100 }),
@@ -261,4 +262,26 @@ test('stopping mid hand-over silences both voices and never ends the session twi
   assert.deepEqual(voice.said, ['Fails.'], 'nothing more after the stop');
   assert.equal(sp.session, null);
   assert.equal(done, 0);
+});
+
+test("a cancelled utterance's late error does not quiet the next session's voice (Astra)", async () => {
+  const { voice, win } = fakeVoice();
+  let quiet = 0;
+  const sp = engine({ ac: null, win, onQuiet: () => quiet++ });
+  const a = sp.begin({ fetchClause: async () => ({}) });
+  a.push('First answer.');
+  await settle();
+  const ua = voice.current;
+  assert.deepEqual(voice.said, ['First answer.']);
+  const b = sp.begin({ fetchClause: async () => ({}) }); // barge-in: A is cancelled
+  b.push('Animation keeps going.');
+  await settle();
+  assert.deepEqual(voice.said, ['First answer.', 'Animation keeps going.']);
+  const before = quiet;
+  ua.onerror(); // A's cancellation error, delivered late
+  await settle();
+  assert.equal(quiet, before, 'the old utterance says nothing about the new one');
+  assert.equal(voice.said.length, 2, 'and does not start anything');
+  await voice.end();
+  assert.equal(quiet, before + 1, 'the new utterance ending does');
 });

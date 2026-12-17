@@ -112,15 +112,31 @@ test("every companion's arm rig keeps the speed limits and the fingertips clear 
   for (const [id, rig] of RIGS) {
     assert.ok(rig.hull?.length >= 3, `${id}: rig.json has the hand outline`);
     let worst = Infinity;
-    for (const r of [0, 0.5, 0.999]) {
-      const arm = createArm({ rand: seq([r]) });
+    // each draw at either end of its range on its own (lift time, place to land, pitch, ...), not all tied to
+    // one value: the first eight draws in every combination (Astra: 489 deg/s for Aria that tied draws missed)
+    const draws = (m, n = 8) => {
+      const d = [...Array(n)].map((_, b) => ((m >> b) & 1 ? 0.999 : 0));
+      let k = 0;
+      return () => (k < d.length ? d[k++] : 0.5);
+    };
+    for (let m = 0; m < 256; m++) {
+      const arm = createArm({ rand: draws(m) });
       arm.force(2500, 0);
-      const f = run(arm, 0, 4000, () => ({}), 1000 / 240, rig);
+      const f = run(arm, 0, m % 16 ? 1000 : 4000, () => ({}), 1000 / 240, rig);
       const sp = speeds(f.filter((x) => x.t <= 1000)); // the lift (the lowering is a second motion)
-      assert.ok(sp.w < 520 && sp.v < 800, `${id}, rand ${r}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
-      assert.equal(sp.peaks.length, 1, `${id}, rand ${r}: peaks ${sp.peaks}`);
-      worst = Math.min(worst, clearance(f, rig));
+      assert.ok(sp.w < 520 && sp.v < 800, `${id}, draws ${m}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
+      assert.equal(sp.peaks.length, 1, `${id}, draws ${m}: peaks ${sp.peaks}`);
+      if (m % 16 === 0) worst = Math.min(worst, clearance(f, rig));
     }
+    // asked again while a short gesture lowers (or still rises): turned round, within the same limits
+    for (let m = 0; m < 4096; m += 129)
+      for (let ask = 300; ask <= 3200; ask += 100) {
+        const arm = createArm({ rand: draws(m, 12) });
+        arm.force(250, 0);
+        const f = run(arm, 0, ask + 1500, (t) => (Math.abs(t - ask) < 1000 / 480 && arm.force(1500, t), {}), 1000 / 240, rig);
+        const sp = speeds(f);
+        assert.ok(sp.w < 520 && sp.v < 800, `${id}, draws ${m}, asked again at ${ask}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
+      }
     for (let seed = 1; seed <= 20; seed++) {
       const arm = createArm({ rand: prng(seed) });
       const stress = (t) => [0, 1, 2].map((k) => 700 * k + 700 - (t % 700) + 30);

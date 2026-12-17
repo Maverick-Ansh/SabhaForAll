@@ -103,6 +103,9 @@ export function createSpeech({ audio, decodeB64, envelope, strip, firstTag = () 
       const next = () => {
         if (over) return;
         over = true;
+        // a superseded session's utterance (cancelled, its error arriving late) must not quiet the one now
+        // speaking: the mouth would close under it
+        if (!live()) return;
         onQuiet?.();
         browserBusy = false;
         browserSpeak();

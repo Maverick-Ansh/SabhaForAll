@@ -63,7 +63,25 @@ function handEl(spec) {
   return anchor;
 }
 
-// createNotePad(host, { reduced, onWriting, hand, timers })
+// Companions painted with their hands busy: arms crossed (Ira, Zara, Tara), holding a folder (Chloe) or a
+// tablet (Sora), hands clasped (Maya). Their pen shows only once a rig has freed those hands on screen.
+export const BUSY_HANDS = new Set(['ira', 'zara', 'tara', 'chloe', 'sora', 'maya']);
+
+// Whether her pen can show now (free), or never will for this body on this screen (penless).
+//   known    her body art, or that she has none, is known for the companion on screen
+//   busy     painted with her hands busy (BUSY_HANDS)
+//   uncross  a crossed rig is posed on screen: her rig has one and the renderer draws it (the 2D fallback
+//            draws the painting as it is, crossed whatever the rig says)
+//   open     both crossed forearms are down; armDown: the presenting arm is down
+// Not known yet: wait. Busy with nothing that can free them (no rig, a rig that failed to load, the 2D
+// fallback): penless, so the note is completed without the pen rather than drawn over her painted hands.
+export function handsState({ known, busy, uncross, open, armDown }) {
+  if (!known) return { free: false, penless: false };
+  if (busy && !uncross) return { free: false, penless: true };
+  return { free: Boolean((!uncross || open) && armDown), penless: false };
+}
+
+// createNotePad(host, { reduced, onWriting, hand, ready, penless, timers })
 //   host       the stage root; the pad is appended to it
 //   reduced    () => boolean, prefers-reduced-motion
 //   onWriting  (state) => void with state = { writing: bool, stroke: 0..1 }: the face rig glances
@@ -73,10 +91,17 @@ function handEl(spec) {
 //              pen and the first stroke wait for it, while onWriting has already told the avatar to free
 //              them. It is asked again before every stroke and when the hand changes: hands taken back
 //              mid-line (another companion, whose arms are still crossed) take the pen away and the line
-//              waits. A wait is at most READY_WAIT ms; past that the line is completed without the pen,
-//              never with it drawn over arms that are not free
+//              waits. A wait is at most READY_WAIT ms (by the clock, timers.now or performance.now); past
+//              that the line is completed without the pen, never with it drawn over arms that are not free
+//   penless    () => boolean, nothing on screen can free her hands (painted crossed or holding something,
+//              with no rig that moves them): the line is completed at once, without the pen
+//   recheck()  call it the moment readiness, penless or reduced motion changes: the pen leaves (or the
+//              line completes) on that frame, not at the next stroke
 export const READY_WAIT = 1400;
-export function createNotePad(host, { reduced = () => false, onWriting, hand = () => null, ready = () => true, timers = globalThis } = {}) {
+export function createNotePad(host, { reduced = () => false, onWriting, hand = () => null, ready = () => true, penless = () => false, timers = globalThis } = {}) {
+  const clock = typeof timers.now === 'function' ? () => timers.now() : () => performance.now();
+  // the pen may be shown: her hands are free, and they can be
+  const free = () => !penless() && ready() === true;
   let pad = null,
     list = null,
     leaveTimer = 0,
@@ -147,37 +172,51 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const ink = document.createElement('span');
       ink.className = 'ira-pad-ink';
       line.append(ink);
-      current = { line, pen: null };
+      current = { line, pen: null, atOnce: null };
       list.append(line);
       while (list.children.length > 3) list.firstElementChild.remove(); // the pad holds the last three
 
       const shown = padText(text);
+      // once over (written, completed at once, or the pad closed), every callback still scheduled for this
+      // line does nothing
+      let over = false;
       const finish = () => {
-        current?.pen?.remove();
-        current = null;
+        if (over) return;
+        over = true;
+        if (current?.line === line) {
+          current.pen?.remove();
+          current = null;
+        }
         line.classList.add('is-done'); // draws the tick
         onWriting?.({ writing: false, stroke: 0 });
         later(resolve, 260);
       };
-      // reduced motion, from the start or switched on part way: the rest of the line at once, no pen
+      // reduced motion or hands that cannot be freed, from the start or part way: the rest at once, no pen
       const atOnce = () => {
+        if (over) return;
         ink.textContent = shown;
         finish();
       };
-      if (reduced()) return atOnce();
+      current.atOnce = atOnce;
+      const quit = () => {
+        over = true;
+        resolve();
+      };
+      if (reduced() || penless()) return atOnce();
       const { at, total } = planStrokes(shown, { seed: shown.length * 31 + list.children.length });
       const chars = [...shown];
       onWriting?.({ writing: true, stroke: 0 });
       let i = 0,
-        waited = 0;
+        deadline = null;
       const step = () => {
-        if (closed) return resolve();
-        if (reduced()) return atOnce();
-        // her hands were taken back, or the pen with them (refreshHand): the line waits for them again
-        if (!ready() || !current?.pen) {
+        if (over) return;
+        if (closed) return quit();
+        if (reduced() || penless()) return atOnce();
+        // her hands were taken back, or the pen with them (recheck): the line waits for them again
+        if (!free() || !current?.pen) {
           current?.pen?.remove();
           if (current?.line === line) current.pen = null;
-          waited = 0;
+          deadline = null;
           return wait();
         }
         // write every character that is due (timers can fire late on a busy main thread)
@@ -196,17 +235,35 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         if (current?.line === line) current.pen = pen;
         later(step, 220);
       };
+      // Free hands first: a timer that fires late (a busy main thread) and finds them free may still bring
+      // the pen in, which is safe; only hands still taken at the deadline complete the line without it.
       const wait = () => {
-        if (closed) return resolve();
-        if (reduced()) return atOnce();
-        if (ready()) return begin();
-        if (waited >= READY_WAIT) return atOnce();
-        waited += 40;
+        if (over) return;
+        if (closed) return quit();
+        if (reduced() || penless()) return atOnce();
+        deadline ??= clock() + READY_WAIT;
+        if (free()) {
+          deadline = null;
+          return begin();
+        }
+        if (clock() >= deadline) return atOnce();
         later(wait, 40);
       };
       wait();
       void total;
     });
+  }
+
+  // Readiness, penless or reduced motion changed: on this very frame, the line is completed at once
+  // (reduced motion, hands that cannot be freed) or the pen leaves hands that were taken back; the writing
+  // then waits for them (see step).
+  function recheck() {
+    if (!current) return;
+    if (reduced() || penless()) return current.atOnce?.();
+    if (current.pen && !free()) {
+      current.pen.remove();
+      current.pen = null;
+    }
   }
 
   return {
@@ -225,15 +282,12 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
     get busy() {
       return pending > 0;
     },
+    recheck,
     // The companion changed mid-note: the line being written gets the new hand (or the drawn pen), once her
     // hands are free; until then the pen leaves the line and the writing waits for them.
     refreshHand() {
+      recheck();
       if (!current?.pen) return;
-      if (!ready()) {
-        current.pen.remove();
-        current.pen = null;
-        return;
-      }
       const pen = penFor(hand());
       current.pen.replaceWith(pen);
       current.pen = pen;

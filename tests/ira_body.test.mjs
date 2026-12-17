@@ -1,6 +1,6 @@
 // Writing receipt tests (no browser): node tests/ira_body.test.mjs
 import assert from 'node:assert/strict';
-import { GESTURE_MOODS, READY_WAIT, createGestures, createNotePad, padText, planStrokes } from '../web/js/ira_body.js';
+import { GESTURE_MOODS, READY_WAIT, BUSY_HANDS, handsState, createGestures, createNotePad, padText, planStrokes } from '../web/js/ira_body.js';
 
 let failed = 0;
 const queue = [];
@@ -97,6 +97,7 @@ function fakeTimers() {
     seq = 0;
   const q = new Map();
   return {
+    now: () => now,
     setTimeout(fn, ms) {
       q.set(++seq, { fn, at: now + Math.max(0, ms) });
       return seq;
@@ -517,6 +518,84 @@ test('reduced motion switched on while a note waits or is being written: the res
     await timers.advance(400);
     await done;
   }
+});
+
+test("the stage's readiness: painted busy hands with nothing to free them on screen are penless (Astra: Zara, Tara, a failed rig, the 2D fallback)", () => {
+  const at = (id, o) => handsState({ known: true, busy: BUSY_HANDS.has(id), uncross: false, open: false, armDown: true, ...o });
+  for (const id of ['zara', 'tara', 'chloe', 'sora', 'maya']) assert.deepEqual(at(id, {}), { free: false, penless: true }, `${id}: no rig frees her hands`);
+  assert.deepEqual(at('ira', {}), { free: false, penless: true }, 'Ira whose rig failed to load (a 503), or on the 2D fallback: penless');
+  assert.deepEqual(at('ira', { uncross: true }), { free: false, penless: false }, 'Ira posed crossed by her rig: wait');
+  assert.deepEqual(at('ira', { uncross: true, open: true }), { free: true, penless: false }, 'arms open: free');
+  assert.deepEqual(at('ira', { uncross: true, open: true, armDown: false }), { free: false, penless: false }, 'presenting: wait');
+  for (const id of ['aria', 'diya', 'meera', 'elena']) assert.deepEqual(at(id, {}), { free: true, penless: false }, `${id}: hands free in her painting`);
+  assert.deepEqual(handsState({ known: false, busy: true }), { free: false, penless: false }, 'body not known yet: wait, never penless');
+});
+
+test('a penless companion: the note is completed at once, the pen never shown', async () => {
+  const host = new Node_('div');
+  const timers = fakeTimers();
+  const beats = [];
+  const pad = createNotePad(host, { timers, ready: () => false, penless: () => true, onWriting: (s) => beats.push(s) });
+  const done = pad.write('likes oat milk');
+  await settle();
+  const el = host.children[0];
+  assert.equal(el.querySelectorAll('.ira-pad-ink')[0].textContent, 'likes oat milk', 'at once, no wait');
+  assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0);
+  assert.equal(beats.at(-1)?.writing, false);
+  await timers.advance(400);
+  await done;
+});
+
+test('readiness lost mid-line is acted on at once (recheck), not at the next stroke (Astra: +302 ms)', async () => {
+  for (const what of ['reduced', 'taken', 'penless']) {
+    const host = new Node_('div');
+    const timers = fakeTimers();
+    let still = false,
+      free = true,
+      never = false;
+    const pad = createNotePad(host, { timers, ready: () => free, reduced: () => still, penless: () => never });
+    const text = 'prefers early morning meetings';
+    const done = pad.write(text);
+    await timers.advance(700);
+    const el = host.children[0];
+    const ink = () => el.querySelectorAll('.ira-pad-ink')[0].textContent;
+    assert.equal(el.querySelectorAll('.ira-pad-pen').length, 1, `${what}: writing`);
+    const part = ink();
+    if (what === 'reduced') still = true; // reduced motion recrosses her arms on this frame
+    if (what === 'taken') free = false;
+    if (what === 'penless') never = true;
+    pad.recheck(); // the stage calls it on the frame the change is seen; no timer runs in between
+    assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0, `${what}: the pen is gone on the same frame`);
+    if (what === 'taken') {
+      assert.equal(ink(), part, 'taken: the line waits');
+      free = true;
+      await timers.advance(300);
+      assert.equal(el.querySelectorAll('.ira-pad-pen').length, 1, 'taken: and goes on once they are free');
+    } else assert.equal(ink(), text, `${what}: the rest of the line at once`);
+    await timers.advance(4000);
+    await done;
+    assert.equal(ink(), text);
+    assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0);
+  }
+});
+
+test('the wait for free hands is timed by the clock, not by counting timer callbacks (Astra: 2,962 ms for 1,400)', async () => {
+  // a busy main thread: every timer fires three times late
+  const base = fakeTimers();
+  const timers = { ...base, setTimeout: (fn, ms) => base.setTimeout(fn, ms * 3) };
+  const host = new Node_('div');
+  const pad = createNotePad(host, { timers, ready: () => false });
+  const done = pad.write('ok then');
+  await settle();
+  const el = host.children[0];
+  let doneAt = null;
+  for (let t = 0; t < 4000 && doneAt === null; t += 10) {
+    await base.advance(10);
+    if (el.querySelectorAll('.ira-pad-ink')[0].textContent === 'ok then') doneAt = base.now();
+  }
+  assert.ok(doneAt >= READY_WAIT && doneAt <= READY_WAIT + 130, `completed at ${doneAt} ms`);
+  await base.advance(1000);
+  await done;
 });
 
 test('empty notes are ignored', async () => {
