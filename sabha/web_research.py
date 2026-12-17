@@ -26,7 +26,7 @@ from aiohttp import web
 
 from . import webtools
 from .codex import _parse_json_obj, _pick_model
-from .search_engine import NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
+from .search_engine import ENGINE_VERSION, NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
 from .talk import ChatError, stream_chat, strip_think
 from .util import ApiError, new_id, now, short
 
@@ -637,11 +637,13 @@ class WebResearchManager:
         kept_us = sum(1 for p in kept_pages.values() if p.get("verdict") == "usable")
         post_rej = sum(1 for r in rejected_audit if r.get("stage") == "post_fetch")
         decision_audit = {
-            "engine": "sabha-inhouse-v1",
+            "engine": ENGINE_VERSION,
             "intent": route["intent"],
             "freshness": route["freshness"],
             "entities": route["entities"],
             "neural_head_used": neural_head_used,
+            "online_head": self.engine.head.calibrator.stats(),
+            "cache_hit_rate": self.engine.query_cache.stats().get("hit_rate", 0.0),
             "candidates_triaged": total_triaged,
             "pre_dropped": total_pre_dropped,
             "fetched_total": total_fetched,
@@ -779,9 +781,23 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
             "dropped": tri["dropped"],
         })
 
+    async def batch_search(request):
+        b = await body_of(request)
+        qs = [str(x).strip() for x in (b.get("queries") or []) if str(x).strip()]
+        if not qs:
+            raise ApiError(400, "queries must be a non-empty list")
+        if len(qs) > 200:
+            raise ApiError(400, "at most 200 queries per batch API call")
+        conc = max(1, min(32, int(b.get("max_concurrency") or 12)))
+        mode_h = str(b.get("mode") or "")
+        eng = mgr(request).engine
+        out = await asyncio.to_thread(eng.search_batch, qs, max_concurrency=conc, mode_hint=mode_h)
+        return web.json_response({"count": len(out), "results": out, "telemetry": eng.telemetry.snapshot()})
+
     router.add_get("/api/web-research", list_)
     router.add_get("/api/web-research/engine", engine_status)
     router.add_post("/api/web-research/triage", triage_dryrun)
+    router.add_post("/api/web-research/batch", batch_search)
     router.add_post("/api/web-research/sync", sync_)
     router.add_post("/api/web-research", create)
     router.add_get("/api/web-research/{id}", get_)

@@ -481,6 +481,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
           h('span.ws-pill', null, MODE_LABELS[rec.mode] || rec.mode || 'Research'),
           audit?.intent ? h('span.ws-pill.head', null, `Head · ${audit.intent.replace(/_/g, ' ')}`) : null,
           audit?.neural_head_used ? h('span.ws-pill.head', null, 'Neural Gate') : null,
+          audit?.online_head?.updates >= 15 ? h('span.ws-pill.head', null, `Calibrated (${audit.online_head.updates})`) : null,
           rec.in_cloud ? h('span.ws-pill.cloud', null, 'HF Cloud') : null,
         ),
         h('div.ws-stats', null,

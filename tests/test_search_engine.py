@@ -1,9 +1,15 @@
-"""Comprehensive unit & integration tests for Sabha's In-House Search Engine & Front-Head Decision Model."""
+"""Comprehensive unit & integration tests for Sabha's Million-Scale In-House Search Engine v2."""
 from __future__ import annotations
 
+import contextlib
+import gzip
 import json
+import sqlite3
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -26,7 +32,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 def run_tests() -> int:
     with tempfile.TemporaryDirectory(prefix="sabha_se_test_") as td:
-        eng = se.SabhaSearchEngine(data_dir=td)
+        eng = se.SabhaSearchEngine(data_dir=td, max_pages=250, max_db_mb=32.0, cache_entries=256)
 
         # 1) Stage-0 Intent & Freshness Routing
         cases = [
@@ -67,14 +73,13 @@ def run_tests() -> int:
         check("stage1 pre-fetch: routes paywall wsj.com to snippet_only/drop",
               "wsj.com" in snip_doms or "wsj.com" in drop_doms, f"snip={snip_doms} drop={drop_doms}")
 
-        # Neural head blend test
         neural = {1: {"action": "fetch", "score": 0.96, "reason": "official HF model weights"}}
         tri2 = eng.head.triage_candidates(q_ml, route_ml, cands, neural_decisions=neural)
         check("stage1 neural blend: preserves neural reason & boosts score",
               tri2["to_fetch"][0]["utility_pred"] > 0.8 and any("head:" in r for r in tri2["to_fetch"][0]["pre_reasons"]),
               str(tri2["to_fetch"][0]))
 
-        # 3) Stage-2 Post-Fetch Content Utility Judge (all useless failure modes + good page + SimHash duplicate)
+        # 3) Stage-2 Post-Fetch Content Utility Judge
         good_text = (
             "Qwen3.5 9B AWQ quantization benchmark on vLLM 0.8 shows 142.5 tokens/s on a single L4 GPU "
             "and 78.4 tokens/s on Tesla T4 with 4-bit quantization. Memory usage drops from 18.2 GB to 6.1 GB "
@@ -108,7 +113,7 @@ def run_tests() -> int:
         v_dup = eng.head.judge_page(q_ml, route_ml, {"ok": True, "title": "Mirror of Qwen3.5 Benchmark", "text": good_text + " Extra minor footer.", "link_ratio": 0.08}, seen_h)
         check("stage2 judge: rejects SimHash near-duplicate", v_dup["verdict"] == "useless" and v_dup["reason"] == "near_duplicate_content", str(v_dup))
 
-        # 4) In-House Readability + SPA Hydration Extractor (__NEXT_DATA__ without Jina!)
+        # 4) In-House Readability + SPA Hydration + Code Block Preservation
         spa_html = """
         <html><head><title>Sony WH-1000XM5 Store</title>
         <script id="__NEXT_DATA__" type="application/json">
@@ -122,17 +127,30 @@ def run_tests() -> int:
               ex["via"] == "inhouse_hydration" and len(ex["offers"]) >= 1 and ex["offers"][0]["price"] == 24990.0 and "30-hour battery" in ex["text"],
               str(ex))
 
-        # 5) Query-Aware BM25 Passage Slicer (finds needle buried deep in long document)
+        code_html = "<html><body><main><h1>vLLM Fix</h1><p>Set GPU memory utilization to avoid CUDA OOM crashes on Tesla T4 GPUs when serving 9B models.</p><pre><code>vllm serve Qwen/Qwen3.5-9B --gpu-memory-utilization 0.85</code></pre></main></body></html>"
+        ex_code = se.extract_main_content(code_html, "https://docs.vllm.ai/fix")
+        check("readability v2: preserves fenced code blocks", "```" in ex_code["text"] and "--gpu-memory-utilization 0.85" in ex_code["text"], repr(ex_code["text"]))
+
+        # 5) MMR Query-Aware BM25 Passage Slicer (diversity + buried needle)
         long_doc = "\n\n".join(
-            [f"Background section {i}: General overview of company milestones and administrative announcements." * 3 for i in range(12)]
-            + ["Deep benchmark table: Qwen3.5 9B AWQ achieves 142.5 tokens/s on vLLM 0.8 with 74.8% MMLU accuracy and only 6.1 GB VRAM."]
+            [f"Background section {i}: General overview of company milestones and administrative announcements." * 3 for i in range(10)]
+            + [
+                "Deep benchmark table: Qwen3.5 9B AWQ achieves 142.5 tokens/s on vLLM 0.8 with 74.8% MMLU accuracy and only 6.1 GB VRAM.",
+                "Deep benchmark table: Qwen3.5 9B AWQ achieves 142.5 tokens/s on vLLM 0.8 with 74.8% MMLU accuracy and only 6.1 GB VRAM. (repeated copy)",
+                "Deployment memory note: Quantization using Marlin 4-bit GEMM cuts Tesla T4 latency to 12.8 ms/token while keeping context at 32768 tokens.",
+            ]
             + [f"Appendix note {i}: Legal disclaimers and licensing footnotes for archival purposes." * 3 for i in range(6)]
         )
-        sliced = se.extract_best_passages(q_ml, long_doc, max_chars=900)
-        check("BM25 passage slicer: surfaces buried answer from deep inside long page",
-              "142.5 tokens/s" in sliced and "74.8% MMLU" in sliced, repr(sliced[:200]))
+        sliced = se.extract_best_passages(q_ml, long_doc, max_chars=950)
+        check("BM25+MMR passage slicer: surfaces buried answer & complementary facts",
+              "142.5 tokens/s" in sliced and "Marlin 4-bit GEMM" in sliced, repr(sliced[:300]))
 
-        # 6) Persistent SQLite FTS5 Local Search Index + Learned Domain Reputation
+        # IDF + proximity superiority check
+        sc_exact = se.bm25_score(["qwen3.5", "vllm", "model"], "qwen3.5 vllm quantization benchmark on GPU")
+        sc_generic = se.bm25_score(["qwen3.5", "vllm", "model"], "model model model system guide overview")
+        check("IDF+proximity BM25: ranks specific entity match far above generic word spam", sc_exact > sc_generic * 2.0, f"{sc_exact} vs {sc_generic}")
+
+        # 6) Persistent SQLite FTS5 v2 Index + O(1) LSH Dedup + Intent-Aware Domain Reputation
         eng.index.upsert_page({
             "url": "https://huggingface.co/Qwen/Qwen3.5-9B-AWQ",
             "domain": "huggingface.co",
@@ -142,23 +160,125 @@ def run_tests() -> int:
             "offers": [],
         }, utility=0.91, simhash_val=v_good["simhash"])
         fts_hits = eng.index.search_fts("Qwen3.5 vLLM Marlin benchmark", limit=5)
-        check("local FTS5 index: retrieves indexed page via BM25", len(fts_hits) == 1 and fts_hits[0]["domain"] == "huggingface.co", str(fts_hits))
+        check("local FTS5 v2 index: retrieves zlib-compressed page via BM25", len(fts_hits) == 1 and fts_hits[0]["domain"] == "huggingface.co", str(fts_hits))
 
-        # Record 3 useless hits on a bad domain -> learned domain reputation lowers Stage-1 score
+        # Re-upserting same URL updates cleanly via O(log N) rowid without duplicating rows
+        eng.index.upsert_page({
+            "url": "https://huggingface.co/Qwen/Qwen3.5-9B-AWQ",
+            "domain": "huggingface.co",
+            "title": "Qwen3.5 9B AWQ vLLM Benchmark Updated",
+            "date": "Mar 2026",
+            "text": good_text + " Updated 2026 Marlin numbers.",
+            "offers": [],
+        }, utility=0.94, simhash_val=v_good["simhash"])
+        fts_hits2 = eng.index.search_fts("Qwen3.5 vLLM Marlin benchmark", limit=5)
+        check("local FTS5 v2 index: O(log N) rowid upsert leaves single updated row",
+              len(fts_hits2) == 1 and "Updated" in fts_hits2[0]["title"], str(fts_hits2))
+
+        # O(1) 4-band LSH near-duplicate detection across corpus
+        check("LSH 4-band dedup: detects near-duplicate in O(1)",
+              eng.index.has_near_duplicate(v_dup["simhash"], max_hamming=6, exclude_url_norm="https://mirror.example.com/copy"))
+
+        # Intent-aware domain reputation learning + O(1) cache
         for _ in range(3):
-            eng.index.record_domain("flaky-blog.example.com", "useless", 0.05, latency_ms=900, reason="bot_challenge_or_js_wall")
-        learned_p, meta_p = eng.index.domain_prior("flaky-blog.example.com")
+            eng.index.record_domain("flaky-blog.example.com", "useless", 0.05, latency_ms=900, reason="bot_challenge_or_js_wall", intent="ml_models")
+        learned_p, meta_p = eng.index.domain_prior("flaky-blog.example.com", intent="ml_models")
         check("domain reputation learning: penalizes repeat useless domain",
               learned_p is not None and learned_p < 0.30 and meta_p["useless_rate"] == 1.0, f"{learned_p} {meta_p}")
 
-        # 7) Provider Circuit Breaker
+        for _ in range(4):
+            eng.index.record_domain("mixed-forum.example.com", "high_value", 0.88, intent="troubleshooting")
+            eng.index.record_domain("mixed-forum.example.com", "useless", 0.12, intent="research_paper")
+        p_tr, _ = eng.index.domain_prior("mixed-forum.example.com", intent="troubleshooting")
+        p_rp, _ = eng.index.domain_prior("mixed-forum.example.com", intent="research_paper")
+        check("intent-aware domain reputation: separates troubleshooting vs research_paper yield",
+              p_tr is not None and p_rp is not None and p_tr > p_rp + 0.25, f"tr={p_tr} rp={p_rp}")
+
+        # 7) Provider Circuit Breaker v2 (empty_ok vs failures vs 429 exponential backoff)
+        for _ in range(5):
+            eng.health.record("huggingface", True, 120, 0)  # empty_ok must NOT open circuit!
+        check("circuit breaker v2: empty 0-hit response does NOT open circuit", eng.health.allow("huggingface"))
+
         for _ in range(3):
             eng.health.record("ddg_lite", False, 1200, 0)
         check("circuit breaker: opens after 3 consecutive failures", not eng.health.allow("ddg_lite"))
         eng.health.record("bing_web", True, 310, 6)
         check("circuit breaker: keeps healthy provider open", eng.health.allow("bing_web"))
 
-        # 8) Adaptive Backfill when first 2 fetched URLs return useless bot/paywall pages
+        eng.health.record("github", False, 400, 0, status_code=429, retry_after=120.0)
+        snap_gh = eng.health.snapshot()["github"]
+        check("circuit breaker v2: HTTP 429 opens circuit immediately with Retry-After",
+              snap_gh["circuit_open"] and snap_gh["rate_limited"] == 1 and snap_gh["cooldown_rem_s"] >= 100, str(snap_gh))
+
+        # 8) Token Bucket Rate Limiter
+        tb = se.TokenBucketLimiter({"test_prov": (1.0, 3.0)})
+        acqs = [tb.try_acquire("test_prov") for _ in range(5)]
+        check("token bucket: allows burst of 3 then throttles cleanly", acqs == [True, True, True, False, False], str(acqs))
+
+        # 9) Scan-Resistant 2-Tier SLRU Bounded TTL Cache & Single-Flight Coalescing
+        cache = se.BoundedTTLCache(max_entries=64)
+        cache.set("hot_key", "HOT", ttl_s=60.0)
+        cache.get("hot_key")  # 2nd touch promotes hot_key to Protected tier
+        for i in range(120):
+            cache.set(f"k{i}", i, ttl_s=60.0)
+        check("bounded SLRU TTL cache: enforces ceiling & protects hot keys from long-tail scan flood",
+              len(cache) <= 64 and cache.evictions > 50 and cache.get("hot_key") == "HOT", str(cache.stats()))
+
+        sf = se.SingleFlight()
+        calls = {"n": 0}
+        def slow_fn():
+            calls["n"] += 1
+            time.sleep(0.05)
+            return "shared_result"
+        with ThreadPoolExecutor(max_workers=12) as ex_sf:
+            res_sf = list(ex_sf.map(lambda _: sf.do("same_key", slow_fn), range(12)))
+        check("single-flight coalescer: 12 concurrent callers trigger exactly 1 execution",
+              calls["n"] == 1 and all(r == "shared_result" for r in res_sf) and sf.coalesced_calls == 11,
+              f"calls={calls['n']} sf={sf.stats()}")
+
+        # 10) Security: SSRF Guard & Gzip-Bomb Streaming Cap
+        check("SSRF guard: blocks loopback, RFC1918 & cloud metadata IPs",
+              not se._is_safe_url("http://127.0.0.1:8787/api")[0]
+              and not se._is_safe_url("http://169.254.169.254/latest/meta-data/")[0]
+              and not se._is_safe_url("http://10.0.0.1/admin")[0]
+              and not se._is_safe_url("file:///etc/passwd")[0]
+              and se._is_safe_url("https://arxiv.org/abs/1706.03762")[0])
+
+        # 10 MB of zeros compresses to ~10 KB -> bounded decompressor must cap at max_out!
+        bomb = gzip.compress(b"A" * 5_000_000)
+        decompressed = se._bounded_decompress(bomb, "gzip", max_out=250_000)
+        check("gzip-bomb guard: caps decompressed output at max_out", len(decompressed) == 250_000, str(len(decompressed)))
+
+        # 11) Bounded SQLite Eviction Test (verifies disk/row count stays bounded)
+        ev_eng = se.SabhaSearchEngine(data_dir=Path(td) / "evict_test", max_pages=200, max_db_mb=16.0)
+        for i in range(320):
+            ev_eng.index.upsert_page({
+                "url": f"https://example.org/doc/{i}",
+                "domain": "example.org",
+                "title": f"Document {i} about Qwen3.5",
+                "date": "2026",
+                "text": (f"Unique document {i} content with concrete benchmark details and Qwen3.5 numbers. " * 6),
+                "offers": [],
+            }, utility=0.5 + (i % 5) * 0.1, simhash_val=i + 1)
+        st_ev = ev_eng.index.stats()
+        check("bounded SQLite index: auto-evicts excess pages below ceiling",
+              st_ev["indexed_pages"] <= 264 and st_ev["evictions"] >= 50, str(st_ev))
+        ev_eng.index.close()
+
+        # 12) Online Head Calibrator learning test
+        cal = se.OnlineHeadCalibrator()
+        good_f = (0.9, 0.9, 0.8, 1.0, 0.15, 0.08, 0.14, 0.0)
+        bad_f = (0.1, 0.2, 0.1, 0.4, 0.0, -0.1, 0.0, -0.22)
+        for _ in range(40):
+            cal.observe(good_f, 0.75, 0.92, True)
+            cal.observe(bad_f, 0.30, 0.08, False)
+        p_good = cal.predict(good_f, 0.70)
+        p_bad = cal.predict(bad_f, 0.35)
+        check("online head calibrator: learns separation & tracks precision/Brier",
+              p_good > p_bad + 0.35 and cal.stats()["updates"] == 80 and cal.stats()["precision"] == 1.0,
+              f"good={p_good} bad={p_bad} stats={cal.stats()}")
+
+        # 13) Adaptive Backfill when first 2 fetched URLs return useless bot/paywall pages
         fake_pages = {
             "https://botwall.example.com/a": {"url": "https://botwall.example.com/a", "domain": "botwall.example.com", "title": "Just a moment...", "text": "Verify you are human Cloudflare challenge enable JavaScript.", "offers": [], "link_ratio": 0.0, "via": "inhouse_dom", "latency_ms": 120, "ok": True},
             "https://paywall.example.com/b": {"url": "https://paywall.example.com/b", "domain": "paywall.example.com", "title": "Locked", "text": "Subscribe to continue reading this article. Already a subscriber? Sign in.", "offers": [], "link_ratio": 0.0, "via": "inhouse_dom", "latency_ms": 140, "ok": True},
@@ -175,11 +295,32 @@ def run_tests() -> int:
               len(bf["rejected"]) == 2 and len(bf["kept"]) == 2 and all(p["verdict"] in ("high_value", "usable") for p in bf["kept"]),
               f"kept={len(bf['kept'])} rej={len(bf['rejected'])}")
 
-        # 9) Engine status snapshot
+        # 14) v1 -> v2 transparent SQLite schema migration test
+        mig_dir = Path(td) / "mig_test"
+        mig_dir.mkdir(parents=True, exist_ok=True)
+        mig_db = mig_dir / "search_index.sqlite"
+        with contextlib.closing(sqlite3.connect(str(mig_db))) as c:
+            with c:
+                c.execute("CREATE TABLE pages (url_norm TEXT PRIMARY KEY, url TEXT, domain TEXT, title TEXT, date TEXT, content TEXT, snippet TEXT, offers_json TEXT, utility REAL, simhash TEXT, fetched_ts REAL)")
+                c.execute("CREATE VIRTUAL TABLE pages_fts USING fts5(url_norm UNINDEXED, title, content, domain)")
+                c.execute("INSERT INTO pages VALUES ('https://arxiv.org/abs/1706.03762','https://arxiv.org/abs/1706.03762','arxiv.org','Attention Is All You Need','2017',?,'Transformer paper','[]',0.92,'12345',?)",
+                          ("Attention Is All You Need introduces the Transformer architecture based solely on self-attention mechanisms without recurrence or convolution. " * 3, time.time()))
+        mig_idx = se.LocalSearchIndex(mig_db)
+        mig_hits = mig_idx.search_fts("Transformer self-attention", limit=5)
+        check("v1->v2 SQLite migration: preserves legacy indexed pages seamlessly",
+              len(mig_hits) == 1 and "Attention" in mig_hits[0]["title"], str(mig_hits))
+        mig_idx.close()
+
+        # 15) Engine status snapshot (v2 telemetry)
         st = eng.status()
-        check("engine status: reports indexed pages & tracked domains",
-              st["zero_key"] is True and st["index"]["indexed_pages"] >= 1 and st["index"]["tracked_domains"] >= 3,
-              json.dumps(st))
+        check("engine status v2: reports cache, single-flight, online head, telemetry & bounded index",
+              st["engine"] == se.ENGINE_VERSION
+              and st["zero_key"] is True
+              and "cache" in st and "single_flight" in st and "online_head" in st and "telemetry" in st
+              and st["index"]["indexed_pages"] >= 1 and st["index"]["tracked_domains"] >= 3,
+              json.dumps(st)[:300])
+
+        eng.index.close()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED: {', '.join(FAILS)}")
     return 1 if FAILS else 0
