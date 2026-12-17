@@ -156,17 +156,19 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         onWriting?.({ writing: false, stroke: 0 });
         later(resolve, 260);
       };
-      if (reduced()) {
+      // reduced motion, from the start or switched on part way: the rest of the line at once, no pen
+      const atOnce = () => {
         ink.textContent = shown;
         finish();
-        return;
-      }
+      };
+      if (reduced()) return atOnce();
       const { at, total } = planStrokes(shown, { seed: shown.length * 31 + list.children.length });
       const chars = [...shown];
       onWriting?.({ writing: true, stroke: 0 });
       let i = 0;
       const step = () => {
         if (closed) return resolve();
+        if (reduced()) return atOnce();
         // write every character that is due (timers can fire late on a busy main thread)
         const t0 = at[i];
         let out = '';
@@ -179,6 +181,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       // the pen comes in once her hands are free, then finds the line
       const begin = () => {
         if (closed) return resolve();
+        if (reduced()) return atOnce();
         const pen = penFor(hand());
         line.append(pen);
         if (current?.line === line) current.pen = pen;
@@ -187,6 +190,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       let waited = 0;
       const wait = () => {
         if (closed) return resolve();
+        if (reduced()) return atOnce();
         if (ready() || waited >= READY_WAIT) return begin();
         waited += 40;
         later(wait, 40);

@@ -408,6 +408,28 @@ test('the pen waits for her hands to be free: arms uncrossed and the presenting 
   await done2;
 });
 
+test('reduced motion switched on while a note waits or is being written: the rest at once, no pen', async () => {
+  for (const when of ['waiting', 'writing']) {
+    const host = new Node_('div');
+    const timers = fakeTimers();
+    const beats = [];
+    let still = false,
+      free = when === 'writing';
+    const pad = createNotePad(host, { timers, onWriting: (s) => beats.push(s), ready: () => free, reduced: () => still });
+    const done = pad.write('likes oat milk');
+    await timers.advance(when === 'writing' ? 600 : 300);
+    const el = host.children[0];
+    if (when === 'writing') assert.ok(el.querySelectorAll('.ira-pad-ink')[0].textContent.length > 0, 'part written');
+    still = true;
+    await timers.advance(500); // by her next stroke (a pause between words at most)
+    assert.equal(el.querySelectorAll('.ira-pad-ink')[0].textContent, 'likes oat milk', `${when}: the whole line at once (${JSON.stringify(el.querySelectorAll('.ira-pad-ink')[0].textContent)})`);
+    assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0, `${when}: no pen`);
+    assert.equal(beats.at(-1)?.writing, false, `${when}: the avatar is told writing is over`);
+    await timers.advance(400);
+    await done;
+  }
+});
+
 test('empty notes are ignored', async () => {
   const host = new Node_('div');
   const pad = createNotePad(host, { timers: fakeTimers() });

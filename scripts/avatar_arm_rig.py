@@ -104,6 +104,8 @@ def fade_curve(im: Image.Image) -> list[float]:
 
 def fade_at(fc, y) -> np.ndarray:
     y0, c1, c2, c3 = fc
+    if y0 >= 512:  # no fade
+        return np.ones_like(np.asarray(y, np.float64))
     t = np.clip((np.asarray(y, np.float64) - y0) / (512 - y0), 0, 1)
     return np.clip(1 + t * (c1 + t * (c2 + t * c3)), 0, 1)
 
@@ -249,7 +251,8 @@ def render(av: str, layers: dict, s: float) -> np.ndarray:
     plate = plate.copy()
     plate[..., :3] *= plate[..., 3:4]
     # the cuff's soft shadow on the hand where it comes out of the sleeve (the shader's contact shadow)
-    hand = hand * (1 - CONTACT * _contact(layers, q, f0, n0, E0, sample)[..., None])
+    hand = hand.copy()
+    hand[..., :3] *= 1 - CONTACT * _contact(layers, q, f0, n0, E0, sample)[..., None]  # colour only, as the shader
     out = hand + plate * (1 - hand[..., 3:4])
     out = fore + out * (1 - fore[..., 3:4])
     return out * (fade_at(layers["fade"], yy) * stage_fade(yy))[..., None]
@@ -344,7 +347,9 @@ CROSS = {
     "ira": {
         "front": {
             "elbow": (348, 450), "turn": -100.0, "stretch": 1.3,
-            "poly": [(182, 398), (230, 395), (290, 397), (330, 399), (345, 415), (362, 438), (368, 458),
+            # the top edge follows the sleeve's own (395 at x 205 down to 401 at 250-300): above it is the shadow
+            # the forearm casts on her jacket, which stays on the jacket when the forearm swings away
+            "poly": [(182, 398), (205, 395), (232, 397), (250, 400), (290, 400), (304, 402), (330, 399), (345, 415), (362, 438), (368, 458),
                      (360, 472), (340, 478), (300, 471), (250, 463), (210, 452), (186, 440), (180, 420)],
             "hand": [(146, 401), (165, 394), (191, 395), (191, 429), (170, 427), (149, 421)],
             "hang": [(340, 452), (396, 452), (398, 520), (338, 520)],
@@ -359,7 +364,7 @@ CROSS = {
             # the wrist (b), its width tapering from the elbow side to the wrist; `join`: px it overlaps the
             # visible parts at both ends, blended, so neither join shows as a seam (Astra: 44-50 px wide,
             # 6-8 px overlap, a curved centreline, not a straight ribbon)
-            "tube": {"a": (174, 450), "c": (232, 441), "b": (282, 400), "w": (47.0, 40.0), "join": 7.0},
+            "tube": {"a": (174, 446), "c": (232, 441), "b": (282, 400), "w": (45.0, 40.0), "join": 7.0},
             "hang": [(120, 452), (182, 452), (186, 520), (118, 520)],
         },
         # the bend fades out across x1 - width .. x1 (Astra: over 155-235; over 160-190 it folded the jacket
@@ -406,6 +411,22 @@ def _tube(spec: dict, idle: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     k = np.linspace(-1, 1, 64)
     pts = p0[None, :] + (k * 0.5 * w0)[:, None] * nrm[0][None, :]
     prof = np.stack([ndimage.map_coordinates(idle[..., i], [pts[:, 1], pts[:, 0]], order=1, mode="nearest") for i in range(3)], -1)
+    # where the cut runs past the sleeve (the shadow below it, the hand above) it carries on in the sleeve's own
+    # colour, or the tube took a dark outline along its edge
+    lab = _lab(prof[None])[0]
+    mid = np.median(lab[16:48], axis=0)
+    ok = np.linalg.norm((lab - mid) * [0.5, 1, 1], axis=-1) < 8  # its own shading is within 5
+    # the unbroken run of sleeve round the middle of the cut, less a sample at each end that runs out of it
+    # (a sample half on the shadow passes the colour test)
+    i0 = i1 = len(prof) // 2
+    if ok[i0]:
+        while i0 > 0 and ok[i0 - 1]:
+            i0 -= 1
+        while i1 < len(prof) - 1 and ok[i1 + 1]:
+            i1 += 1
+        i0 += 2 if i0 > 0 else 0
+        i1 -= 2 if i1 < len(prof) - 1 else 0
+        prof = prof[np.clip(np.arange(len(prof)), i0, max(i0, i1))]
     kk = np.clip((s / np.maximum(r, 1e-3) + 1) / 2, 0, 1) * (len(prof) - 1)
     rgb = prof[np.clip(np.round(kk).astype(int), 0, len(prof) - 1)].reshape(512, 512, 3)
     return rgb.astype(np.float32), inside.astype(np.float32)
@@ -446,7 +467,10 @@ def cross_cut(av: str, idle_im: Image.Image, rest_im: Image.Image) -> dict:
     front = np.maximum(g._soft(front, 0.9), g._soft(fh.astype(np.float32), 0.6))
     front = front * (1 - g._soft(fingers.astype(np.float32), 0.6))
     rear = mask(spec["rear"])
-    inner_front = ndimage.binary_erosion((front > 0.5) & (a > 0.97), iterations=2)
+    # the cut-out's edge is cleaned only where the painting itself is see-through (her silhouette): inside the
+    # body the mask's edge is a cut through her own pixels, and refilling it brightened the shadow round the
+    # tucked hand into a pale rim
+    inner_front = ndimage.binary_erosion(a > 0.97, iterations=2)
 
     trgb, tin = _tube(spec["rear"], rgb)
     # the tube shows where the front forearm covered the rear one, and blends into the visible sleeve over
@@ -457,8 +481,19 @@ def cross_cut(av: str, idle_im: Image.Image, rest_im: Image.Image) -> dict:
     keep_skin = 1 - g._soft(fingers.astype(np.float32), 1.0)
     w = tin * np.maximum(front, feather * keep_skin)
     rear_rgb = rgb * (1 - w[..., None]) + trgb * w[..., None]
+    # The rear sprite also owns the sleeve wherever the front one no longer does, or the plate showed through
+    # (Astra: a pale wedge under the front hand and along the front forearm's lower edge, both sprites clear):
+    # the strip of sleeve between the tucked front hand and the rear forearm, and the tube's whole run, not
+    # only where it lies under the front forearm. Never skin: the front hand's own skin stays on the front.
+    skin_any = g._soft((fh | fingers).astype(np.float32), 0.8)
+    # sleeve-coloured only (the shadow folds beside the hand are her jacket's, and stay on the plate)
+    sl = _lab(rgb)
+    ref = np.median(sl[ndimage.binary_erosion(_poly(spec["rear"]["poly"]) > 0.5, iterations=4) & (a > 0.97)], axis=0)
+    sleeve = np.linalg.norm((sl - ref) * [0.5, 1, 1], axis=-1) < 12
+    under = (g._grow(_poly(spec["rear"]["poly"]), 6) > 0.5) & (g._grow(_poly(fa["hand"]), 4) > 0.5) & (dist >= 34) & sleeve
+    own = np.maximum(np.maximum(rear, g._soft(under.astype(np.float32), 0.8) * (1 - skin_any)), tin * (1 - skin_any))
     # under the front forearm the rear sprite is the tube or nothing (not the front forearm's own pixels)
-    rear_a = np.maximum(rear * a * (1 - front * (1 - tin)), tin * front)
+    rear_a = np.maximum(own * a * (1 - front * (1 - tin)), tin * front)
 
     hang = np.zeros((512, 512, 4), np.float32)
     for i, k in enumerate(("rear", "front")):
@@ -489,6 +524,17 @@ def bend_folds(up: dict, ang: float) -> int:
     dxx, dxy = np.gradient(Q[..., 0], axis=1), np.gradient(Q[..., 0], axis=0)
     dyx, dyy = np.gradient(Q[..., 1], axis=1), np.gradient(Q[..., 1], axis=0)
     return int(((dxx * dyy - dxy * dyx) <= 0.05).sum())
+
+
+def sleeve_holes(av: str, C: dict, floor: float = 0.19) -> int:
+    """Pixels of the crossed rear sleeve (its tube) that neither forearm sprite covers while the body there is
+    more than `floor` opaque: where the plate would show through her crossed arms (Astra: a pale wedge)."""
+    _, tin = _tube(CROSS[av]["rear"], np.zeros((512, 512, 3), np.float32))
+    fa = np.asarray(C["front"], dtype=np.float32)[..., 3] / 255.0
+    ra = np.asarray(C["rear"], dtype=np.float32)[..., 3] / 255.0
+    yy = np.arange(512, dtype=np.float64)[:, None]
+    shown = (fade_at(C["fade"], yy) * stage_fade(yy)) > floor
+    return int(((tin > 0.5) & (fa < 0.05) & (ra < 0.05) & shown).sum())
 
 
 def _axis(arm: dict) -> np.ndarray:
@@ -574,6 +620,18 @@ def main() -> None:
         print("preview", a.preview)
     if gap < FINGER_GAP:
         raise SystemExit(f"{av}: the fingertips come within {gap:.1f} px of the edge; move the path's middle points")
+    C = None
+    if a.idle and av in CROSS:
+        # every check before anything is written, so a refused cut leaves the assets as they were
+        C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
+        up = CROSS[av]["upper"]
+        folds = bend_folds(up, math.radians(up["turn"]))
+        holes = sleeve_holes(av, C)
+        print(f"{av}: the shoulder bend folds {folds} px; {holes} px of the crossed sleeve are covered by neither forearm")
+        if folds:
+            raise SystemExit(f"{av}: the shoulder bend folds the plate onto itself; widen upper.width")
+        if holes:
+            raise SystemExit(f"{av}: the plate shows through the crossed sleeve; check rear.tube and the masks")
     if a.write:
         dst = os.path.join(a.assets, av, "body", "v1")
         os.makedirs(dst, exist_ok=True)
@@ -590,13 +648,7 @@ def main() -> None:
             "fade": layers["fade"],
             "hull": [[round(x, 1) for x in p] for p in hand_hull(layers)],
         }
-        if a.idle and av in CROSS:
-            C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
-            up = CROSS[av]["upper"]
-            folds = bend_folds(up, math.radians(up["turn"]))
-            print(f"{av}: the shoulder bend folds {folds} px")
-            if folds:
-                raise SystemExit(f"{av}: the shoulder bend folds the plate onto itself; widen upper.width")
+        if C is not None:
             for k in ("front", "rear", "hang"):
                 g.save_exact(C[k], os.path.join(dst, f"cross_{k}.webp"))
             cs = CROSS[av]

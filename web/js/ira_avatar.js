@@ -398,6 +398,7 @@ vec2 handAt(vec2 P) {
 // The rig's layers are opaque; the frame's own bottom fade (rig.json "fade") is applied once to what they
 // make together, so no layer shows through another where it fades.
 float fadeAt(float y) {
+  if (armF.x >= 512.) return 1.; // no fade (and no division by zero)
   float t = clamp((y - armF.x) / (512. - armF.x), 0., 1.);
   return clamp(1. + t * (armF.y + t * (armF.z + t * armF.w)), 0., 1.);
 }
@@ -1229,13 +1230,26 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     }));
     return imgs.every(Boolean) ? imgs : null;
   }
+  // A fade curve the shader can use: from 1 at y0 it only ever falls, and stays within 0..1 (a little either
+  // side is clamped away), sampled down to the bottom of the frame.
+  function fadeOk([y0, c1, c2, c3]) {
+    if (y0 >= 512) return true;
+    let prev = 1;
+    for (let i = 0; i <= 32; i++) {
+      const t = i / 32,
+        f = 1 + t * (c1 + t * (c2 + t * c3));
+      if (f < -0.05 || f > 1.01 || f > prev + 0.005) return false;
+      prev = f;
+    }
+    return true;
+  }
   async function armArt(base, a) {
     if (!a || !['plate', 'fore', 'hand'].every((k) => typeof a[k] === 'string' && a[k])) return null;
     if (!pt(a.elbow) || !pt(a.wrist) || !(Array.isArray(a.path) && a.path.length === 4 && a.path.every(pt))) return null;
     if (gap(a.elbow, a.wrist) < 20 || gap(a.path[0], a.path[3]) < 20 || gap(a.path[3], a.wrist) > 2) return null;
     if (!(num(a.tilt) && a.tilt > 0 && a.tilt < 180)) return null;
     const fade = a.fade === undefined ? [512, 0, 0, 0] : a.fade;
-    if (!(Array.isArray(fade) && fade.length === 4 && fade.every(num) && fade[0] >= 256 && fade[0] <= 512)) return null;
+    if (!(Array.isArray(fade) && fade.length === 4 && fade.every(num) && fade[0] >= 256 && fade[0] <= 512 && fadeOk(fade))) return null;
     const imgs = await layers(base, [a.plate, a.fore, a.hand]);
     if (!imgs) return null;
     const shoulder = pt(a.shoulder) ? a.shoulder : [a.elbow[0], a.elbow[1] - 190];
@@ -1312,6 +1326,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
           arm.reset();
           cross.reset();
           pendingArm = 0;
+          bodyFor = null; // a new companion: the pen waits until her body art is known
+          handsFree = false;
           notes.refreshHand();
         }
         shown = want;
@@ -1319,7 +1335,12 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         canvas.classList.remove('is-swapping');
         if (same && body) return;
         bodyArt(want).then((b) => {
-          if (ticket !== loading || shown !== want || !b) return;
+          if (ticket !== loading || shown !== want) return;
+          bodyFor = want;
+          // no body art: her hands are free now; with it, only once a frame has posed the rig (crossed arms
+          // installed on a frame where handsFree was still true let the pen in 7 ms after the note began)
+          handsFree = !b;
+          if (!b) return;
           renderer.setPoses(b.poses);
           body = b;
           notes.refreshHand();
@@ -1457,8 +1478,16 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       q.next = q.texts.length;
       q.pending = [];
       const go = () => browserSpeak();
-      if (q.clips.length) q.clips.at(-1).src.onended = go;
-      else go();
+      const last = q.clips.at(-1);
+      if (last) {
+        // after the clip's own clean-up (it leaves q.clips): a clip left there looked like audio still to come,
+        // and the arm, looking ahead in it, never got a browser word's beat
+        const own = last.src.onended;
+        last.src.onended = (e) => {
+          own?.call(last.src, e);
+          go();
+        };
+      } else go();
     }
     const ready = (async () => {
       if (!unlock() || (ac.state !== 'running' && navigator.userActivation?.hasBeenActive === false)) return false;
@@ -1667,8 +1696,9 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   const stressBuf = [];
   function stressesAhead() {
     const clips = session?.clips;
-    if (!clips?.length || !ac) return null;
+    if (!clips?.length || !ac || browser) return null; // browser speech: no look-ahead, the arm goes on its beats
     const at = heard();
+    if (!clips.some((c) => c.end > at)) return null; // everything scheduled has been heard
     stressBuf.length = 0;
     for (const c of clips) {
       if (!c.stress) {
@@ -1685,7 +1715,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     }
     return stressBuf.sort((a, b) => a - b);
   }
-  let handsFree = true; // arms uncrossed and the presenting arm down: the pen can come in
+  // arms uncrossed and the presenting arm down, as posed on a frame of the shown companion's own rig: the pen
+  // can come in. False until her body art (or that she has none) is known.
+  let handsFree = false,
+    bodyFor = null;
   const notes = createNotePad(root, {
     reduced: () => reduced.matches,
     hand: () => body?.hand || null,
@@ -1857,7 +1890,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     let armSt = body?.arm
       ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stresses: stressesAhead(), beat })
       : null;
-    handsFree = (!crossSt || crossSt.open) && (!armSt || arm.phase === 'down');
+    handsFree = bodyFor === shown && (!crossSt || crossSt.open) && (!armSt || arm.phase === 'down');
     if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
     if (g.started && !still) S.nod.v += 10;
     // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,

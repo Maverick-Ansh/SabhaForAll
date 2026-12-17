@@ -130,14 +130,34 @@ GPT Astra reviewed the code and the art, not just the plan.
   All of these are fixed and each has a test. Its suggested path, a 2 px variation and a contact
   shadow at the cuff are in.
 
+- **Second motion review:** Astra approved the presenting gesture and its motion path, measured
+  independently (429–475°/s, 18.8 px clearance, the 1.5 s hold in WebGL), and held the release for:
+  - a pale wedge where neither crossed forearm covered the hidden sleeve (346 px, up to 100 % opacity
+    under the tucked hand)
+  - the pen appearing 7 ms after a note began on a cold load, before her crossed arms had rendered
+  - browser speech after a failed audio clip never getting an arm beat (a stale clip hid them)
+  - a second change of course while braking dipping the path to −0.047, the arm "lowering" at 0 for
+    417 ms
+  - reduced motion switched on while a note waited for her hands
+  - smaller ones: files written before the fold check, the offline contact shadow darkening alpha,
+    the no-fade setting dividing by zero, a stationary start counting as a move, and a clearance test
+    whose speech never lifted the arm
+
+  All are fixed, each with a test or a probe that fails on the old code. The rear sprite now owns the
+  sleeve under the tucked hand and the whole run of the hidden sleeve (0 uncovered px; the rig script
+  refuses to write if any appear), and the hidden sleeve starts where the painted one is (446, 45 px
+  wide). Two more seams found on the way are gone too: the edge clean-up lightened the shadow round the
+  tucked hand into a pale rim, and the front forearm carried a strip of the shadow it casts on her jacket.
+
 ## Art status
 
 | Companion | Body art | State |
 |---|---|---|
 | Ira | rest torso, presenting hand (76°), crossed forearms, pen hand | jointed arm and uncross live |
-| Aria | pen hand | v5 explain failed (no arm / bare forearm); needs another pass |
+| Aria | pen hand | v5 explain painted a bare forearm (her camel jacket is close to her skin); the guide now paints a darker sleeve and a cuff band, and the sleeve comes out continuous |
+| Meera | pen hand | |
 | Zara | four rest torsos | sleeves come out stiff and boxy; not picked |
-| Diya, Chloe, Sora, Maya, Meera, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet) |
+| Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless |
 
 How the frames got here: Astra's review of v3 passed none of 13 frames (shoulders moved, gold
 hardware appeared, a seam where the arms began, the hand read as a wave). v5 answers it: one neutral
@@ -145,7 +165,7 @@ rest torso per crossed companion, the presenting hand at 72–80° (Astra's rang
 feathered colour matching, the hand repainted alone at four times the resolution. Ira's v5 rest and
 explain frames are the first to keep her shoulders, hair and jacket intact.
 
-The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 24 tests):
+The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 26 tests):
 - **One speed peak:** the forearm's speed has a single broad peak of 429–475°/s across the lift
   times (ceiling 520), with the wrist at 581–643 px/s (ceiling 800).
 - **Cut short:** a lift cut short anywhere by writing stays inside both limits and never runs past
@@ -156,6 +176,11 @@ The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 24 test
 - **Reduced motion:** turning it on mid-gesture puts the arm down and the arms crossed at once.
 - **Writing:** writing beats a requested gesture.
 - **Recross:** speech during a recross turns it round within the brake.
+- **Two changes of course:** a gesture asked for while lowering, then writing a frame later, never
+  dips below the bottom of the path (a command during a brake keeps the brake; a move the arm is
+  already making is never planned past its end).
+- **Speech while held:** in the clearance runs most seeds gesture while she talks and ride stressed
+  words with accents, so the speech part is really exercised.
 
 ## Checked in a real browser
 
@@ -172,6 +197,14 @@ The jointed arm was checked the same way, in the real WebGL renderer, after Astr
 - **No jumps:** the largest step in a frame is 0.041 of the path.
 - **Frozen frames:** at points along the lift and the uncross, the crossed state shows no shirt
   through the forearms, the jacket is not pinched, and the hidden sleeve is a curved sleeve.
+
+Since the laptop's GPU is off-limits, page checks run in headless Chrome with the GPU disabled and
+WebGL on SwiftShader (the CPU); the NVIDIA GPU stayed at 0 % and 0 MiB throughout:
+- **Pen on a cold load:** a note asked for on the first frame. Before the fix the pen came in at
+  26 ms, before her body art had loaded, and stayed while her arms were crossed. Now it comes in at
+  936 ms, after both arms are down (911 ms). Aria, with no arm rig, gets it at 211 ms.
+- **Browser voice after a failed clip:** the first clause plays as audio, the next fails over to the
+  browser voice. Before the fix her arm never rose on its word beats; now it rises and holds.
 
 ## Not done yet (honest list)
 

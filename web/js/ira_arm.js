@@ -42,6 +42,18 @@ export function plan(x0, v0, x1, T, t0) {
   return { t0, T, x0, x1, a1, a3: 10 * d - 6 * a1, a4: -15 * d + 8 * a1, a5: 6 * d - 3 * a1 };
 }
 
+// At rest at x since long ago (so nothing counts it as a move still under way).
+export const still = (x = 0) => plan(x, 0, x, 1, -1e9);
+
+// Same-direction moves: a quintic from (x0, v0) that is already heading for x1 keeps to its own side of x1
+// only while v0 T <= 2.5 (x1 - x0); past that it would run beyond x1 and come back. This is the longest T
+// that stays monotonic (a pure slow-down onto x1, never faster than v0).
+export function monotonicT(x0, v0, x1, T) {
+  const d = Math.abs(x1 - x0),
+    sp = Math.abs(v0);
+  return sp > 1e-9 && (x1 - x0) * v0 > 0 && sp * T > 2.5 * d ? Math.max(1, (2.5 * d) / sp) : T;
+}
+
 export function planAt(p, now) {
   const u = clamp01((now - p.t0) / p.T);
   if (u >= 1) return { x: p.x1, v: 0, u: 1 };
@@ -121,7 +133,7 @@ export const ARM = {
 // to a stop (over about 100 ms, never past the end of its path), then sets off the other way from rest.
 export function createArm({ rand = Math.random, cfg = ARM } = {}) {
   const pick = ([a, b]) => a + rand() * (b - a);
-  let p = plan(0, 0, 0, 1, 0), // path progress, 0 hanging .. 1 held
+  let p = still(0), // path progress, 0 hanging .. 1 held
     then = null, // after a brake: { x1, T(x) } to set off toward once stopped
     phase = 'down', // down | raising | held | lowering
     since = 0, // when the phase began
@@ -142,7 +154,7 @@ export function createArm({ rand = Math.random, cfg = ARM } = {}) {
   const hand = { x: 0, v: 0 }, // hand angle as a fraction of its held lean, trailing the path
     drift = { x: 0, v: 0 },
     couple = { x: 0, v: 0 },
-    out = { s: 0, ox: 0, oy: 0, dpsi: 0, hand: 0, couple: 0, elbowDy: 0, phase: 'down', active: false };
+    out = { s: 0, ox: 0, oy: 0, dpsi: 0, hand: 0, couple: 0, elbowDy: 0, phase: 'down', active: false, accents: 0 };
 
   // Head for x1, arriving at rest after T(x) ms (x: where the arm is when it sets off).
   function go(now, x1, T) {
@@ -150,13 +162,20 @@ export function createArm({ rand = Math.random, cfg = ARM } = {}) {
     const dir = Math.sign(x1 - cur.x);
     if (cur.v * dir < -1e-7) {
       // moving the other way: stop first. This quintic's speed falls as (1-u)^2 (1+2u), so it covers
-      // v*Tb/2; Tb is shortened if that would run past the end of the path.
+      // v*Tb/2; Tb is shortened if that would run past the end of the path. A brake already under way
+      // carries on as planned and only its next destination changes.
+      if (then && cur.u < 1) {
+        then = { x1, T };
+        return;
+      }
       const room = cur.v > 0 ? 1 - cur.x : cur.x;
       const Tb = Math.max(1, Math.min(cfg.brake, (1.8 * room) / Math.abs(cur.v)));
       p = plan(cur.x, cur.v, cur.x + (cur.v * Tb) / 2, Tb, now);
       then = { x1, T };
     } else {
-      p = plan(cur.x, cur.v, x1, T(cur.x), now);
+      // already going this way (or at rest): on to x1 from here, never past it (a brake turned back the way
+      // it was going, say, is still moving fast toward x1)
+      p = plan(cur.x, cur.v, x1, monotonicT(cur.x, cur.v, x1, T(cur.x)), now);
       then = null;
     }
   }
@@ -180,12 +199,13 @@ export function createArm({ rand = Math.random, cfg = ARM } = {}) {
   function goDown(now) {
     const L = pick(cfg.lower);
     turnRound(now);
-    go(now, 0, (x) => Math.max(cfg.lowerMin, L * x));
+    // the last pixel or so (a turn-round at the bottom) settles at once rather than over the minimum lowering
+    go(now, 0, (x) => (x < 0.005 ? 120 : Math.max(cfg.lowerMin, L * x)));
     phase = 'lowering';
     since = now;
   }
   function settle(now) {
-    p = plan(0, 0, 0, 1, now);
+    p = still(0);
     then = null;
     phase = 'down';
     since = now;
@@ -229,6 +249,7 @@ export function createArm({ rand = Math.random, cfg = ARM } = {}) {
         out.s = out.ox = out.oy = out.dpsi = out.hand = out.couple = out.elbowDy = 0;
         out.phase = 'down';
         out.active = false;
+        out.accents = 0;
         return out;
       }
       if (blocked) forceHold = forcedUntil = 0; // writing wins over a requested gesture
@@ -328,6 +349,7 @@ export function createArm({ rand = Math.random, cfg = ARM } = {}) {
       out.couple = couple.x;
       out.elbowDy = dr * Math.sin(TAU * 0.234 * (t - 0.07));
       out.phase = phase;
+      out.accents = accentCount; // accents begun in this hold
       out.active = s > 0.0005 || couple.x > 0.002 || accents.length > 0;
       return out;
     },
@@ -419,7 +441,7 @@ export const CROSS = {
 //   uf, ur: front and rear forearm progress, 0 crossed .. 1 hanging; open when both are down
 export function createCross({ rand = Math.random, cfg = CROSS } = {}) {
   const pick = ([a, b]) => a + rand() * (b - a);
-  const arm = () => ({ p: plan(0, 0, 0, 1, 0), then: null });
+  const arm = () => ({ p: still(0), then: null });
   let f = arm(),
     r = arm(),
     want = 0,
@@ -432,12 +454,17 @@ export function createCross({ rand = Math.random, cfg = CROSS } = {}) {
     const cur = planAt(a.p, now);
     const dir = Math.sign(x1 - cur.x);
     if (cur.v * dir < -1e-7) {
+      if (a.then && cur.u < 1) {
+        a.then = { x1, T, start: Math.max(start, a.p.t0 + a.p.T) };
+        return;
+      }
       const room = cur.v > 0 ? 1 - cur.x : cur.x;
       const Tb = Math.max(1, Math.min(cfg.brake, (1.8 * room) / Math.abs(cur.v)));
       a.p = plan(cur.x, cur.v, cur.x + (cur.v * Tb) / 2, Tb, now);
       a.then = { x1, T, start: Math.max(start, now + Tb) };
     } else {
-      a.p = plan(cur.x, start > now ? 0 : cur.v, x1, T(cur.x), start);
+      const v0 = start > now ? 0 : cur.v;
+      a.p = plan(cur.x, v0, x1, monotonicT(cur.x, v0, x1, T(cur.x)), start);
       a.then = null;
     }
   }

@@ -147,6 +147,40 @@ test('a gesture asked for again while lowering turns round smoothly and keeps wh
   assert.ok(speeds(h).w < 520);
 });
 
+test('a second change of course while braking never runs past the end of the path (Astra: -0.047)', () => {
+  const step = 1000 / 60;
+  let checked = 0;
+  for (let ask = 1000; ask <= 2000; ask += 25)
+    for (const lag of [1, 2, 5]) {
+      const arm = createArm({ rand: seq([0.5]) });
+      arm.force(250, 0);
+      const write = ask + lag * step;
+      const f = [];
+      for (let t = 0; t <= 3500; t += step) {
+        if (Math.abs(t - ask) < step / 2) arm.force(1500, t); // a gesture asked for while lowering
+        const st = arm.update({ now: t, dt: step / 1000, blocked: t >= write - 1e-6 }); // ... and writing just after
+        f.push({ t, ...st, pose: armPose(RIG, st, {}) });
+      }
+      if (!f.some((x) => x.t >= ask && x.t < write && x.phase === 'raising')) continue;
+      checked++;
+      // an arm already on its way up brakes first, then comes down without turning again
+      let after = f.filter((x) => x.t >= write);
+      const top = after.reduce((m, x, i) => (x.s > after[m].s ? i : m), 0);
+      assert.ok(after[top].s - after[0].s < 0.06, `asked at ${ask}, writing ${lag} frames later: rose ${(after[top].s - after[0].s).toFixed(3)} after writing began`);
+      after = after.slice(top);
+      for (let i = 1; i < after.length; i++)
+        assert.ok(after[i].s <= after[i - 1].s + 1e-9, `asked at ${ask}, writing ${lag} frames later: it went back up at ${after[i].t.toFixed(0)}`);
+      // never below the bottom: a curve that dips under 0 is clamped there, so the arm would sit at exactly 0
+      // while still 'lowering' (Astra measured 417 ms of it); the end of a real lowering is one frame of it at most
+      const clamped = after.filter((x) => x.phase === 'lowering' && x.s === 0).length;
+      assert.ok(clamped <= 1, `asked at ${ask}, writing ${lag} frames later: ${clamped} frames lowering at exactly 0`);
+      assert.equal(after.at(-1).phase, 'down');
+      const sp = speeds(f);
+      assert.ok(sp.w < 520 && sp.v < 800, `asked at ${ask}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
+    }
+  assert.ok(checked >= 20, `${checked} cases caught the arm braking`);
+});
+
 test('writing wins over a requested gesture: the arm goes down once and stays down', () => {
   const arm = createArm({ rand: seq([0.5]) });
   arm.force(3000, 0);
@@ -228,16 +262,25 @@ test('dense speech (a stress every 500 ms) still gets gestures, each landing on 
 
 test('the fingertips stay clear of the frame edge through whole gestures, whatever the variation', () => {
   assert.ok(RIG.hull?.length >= 3, 'rig.json has the hand outline');
-  let worst = Infinity;
+  let worst = Infinity,
+    spoken = 0,
+    accented = 0;
   for (let seed = 1; seed <= 40; seed++) {
     const arm = createArm({ rand: prng(seed) });
-    // accents on a stress every 700 ms while held, lowering on the bridge rule
-    const stress = (t) => [700 - (t % 700) + 30];
+    // a stress every 700 ms, the next two seconds of them in view: gestures land on them and accents ride
+    // them while held, and the arm lowers on the bridge rule when speech stops
+    const stress = (t) => [0, 1, 2].map((k) => 700 * k + 700 - (t % 700) + 30);
     const f = run(arm, 0, 6000, (t) => ({ talking: t < 4200, engaged: true, stresses: stress(t), beat: false }), 1000 / 60);
+    if (f.some((x) => x.t < 4200 && x.phase === 'held')) spoken++;
+    if (f.some((x) => x.accents > 0)) accented++;
     arm.force(2000, 6000);
     const g = run(arm, 6000, 9500);
     worst = Math.min(worst, clearance(f), clearance(g));
   }
+  // the speech part is really tested: most seeds gesture while she talks (30 % of phrases are left alone),
+  // and the held hand rides stressed words
+  assert.ok(spoken >= 30, `${spoken} of 40 seeds gestured while talking`);
+  assert.ok(accented >= 20, `${accented} of 40 seeds accented a stress while held`);
   // and the extremes of the variation (rand 0 and 1 for every draw)
   for (const r of [0, 0.999]) {
     const arm = createArm({ rand: seq([r]) });
@@ -328,6 +371,13 @@ test('crossed arms open when she starts talking: front first, rear after, both d
   const open = f.find((x) => x.open)?.t;
   assert.ok(open && open - engaged < 900, `open at ${open}`);
   for (let i = 1; i < f.length; i++) assert.ok(f[i].uf >= f[i - 1].uf - 1e-9 && f[i].ur >= f[i - 1].ur - 1e-9);
+});
+
+test('from the very first frame, crossed arms wait for the engage delay like any other time', () => {
+  const c = createCross({ rand: seq([0.5]) });
+  const f = runCross(c, 0, 1500, () => ({ talking: true }));
+  const first = f.find((x) => x.uf > 0.001)?.t;
+  assert.ok(first >= CROSS.engage + CROSS.front, `front started at ${first?.toFixed(0)} ms`);
 });
 
 test('they cross again only after 8-12 s of silence, rear first; speech reopens without a jump', () => {
