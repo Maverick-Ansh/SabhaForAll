@@ -42,10 +42,11 @@ ARM = {
                  (150, 472), (133, 470), (121, 432), (106, 388), (95, 357)],
         "hand_box": (24, 270, 142, 346),
         "tilt": 76.0,
-        # the path's middle control points (px from the elbow, px from the wrist), searched for the
-        # smoothest forearm turn (peak 399 deg/s over an 800 ms lift, Astra's ceiling is 520) with the
-        # forearm foreshortened to 66 px half way and the fingertips 17 px clear of the edge
-        "ctrl": ((-110, -6), (-36, 126)),
+        # the path's middle control points (px from the elbow, px from the wrist): Astra's (36,442), (96,444).
+        # Over an 800 ms minimum-jerk lift the forearm turns with one peak of 433 deg/s (ceiling 520), the
+        # wrist peaks at 609 px/s (ceiling 800), the forearm foreshortens to 63 px, and the fingertips stay
+        # 21 px clear of the edge, 15 px at the motion's extremes (EXTREMES; the floor is 12)
+        "ctrl": ((-110, -10), (-23, 110)),
     },
 }
 HANG = 1.15        # hanging forearm length over the held one: the held forearm leans toward the camera
@@ -81,11 +82,54 @@ def _decontaminate(rgb: np.ndarray, inner: np.ndarray, sigma: float = 2.5) -> np
     return np.where(keep | (den < 1e-4), rgb, fill)
 
 
+# The body frames come with their bottom fade painted into the alpha. Layers cut from them and moved
+# separately cannot keep it: each faded layer let the one under it show through (the shirt and the hidden
+# sleeve under her crossed forearms showed through their faded ends), and the stage fades them again. So
+# the layers are stored opaque, and the fade is put back once, on the composited body: rig.json "fade" is
+# that curve, which the shader applies (fadeAt) before its own stage fade.
+def fade_curve(im: Image.Image) -> list[float]:
+    """The frame's baked bottom fade: y0, then c1..c3 of f = 1 + c1 t + c2 t^2 + c3 t^3, t = (y - y0) / (512 - y0),
+    f = 1 above y0. Measured as the most opaque pixel in each row, only ever falling below y=300 (match_fade)."""
+    a = np.asarray(im.convert("RGBA"), dtype=np.float32)[..., 3] / 255.0
+    env = np.minimum.accumulate(np.where(np.arange(512) > 300, a.max(axis=1), 1.0))
+    below = np.nonzero(env < 0.995)[0]
+    if not len(below):
+        return [512.0, 0.0, 0.0, 0.0]
+    y0 = float(max(below[0] - 2, 301))
+    ys = np.arange(int(y0), 512, dtype=np.float64)
+    t = (ys - y0) / (512 - y0)
+    c, *_ = np.linalg.lstsq(np.stack([t, t * t, t ** 3], -1), env[ys.astype(int)] - 1.0, rcond=None)
+    return [y0] + [round(float(x), 5) for x in c]
+
+
+def fade_at(fc, y) -> np.ndarray:
+    y0, c1, c2, c3 = fc
+    t = np.clip((np.asarray(y, np.float64) - y0) / (512 - y0), 0, 1)
+    return np.clip(1 + t * (c1 + t * (c2 + t * c3)), 0, 1)
+
+
+def unfade(rgba: np.ndarray, fc) -> np.ndarray:
+    """Alpha without the baked fade (RGBA float, straight alpha). The colour under a faded pixel is intact."""
+    out = rgba.copy()
+    f = fade_at(fc, np.arange(512))[:, None]
+    out[..., 3] = np.clip(rgba[..., 3] / np.maximum(f, 1e-3), 0, 1)
+    return out
+
+
+def _to_image(rgb: np.ndarray, alpha: np.ndarray) -> Image.Image:
+    """A layer for the shader: straight alpha, nothing stored under the clear part (small files)."""
+    out = np.zeros((512, 512, 4), np.float32)
+    out[..., :3] = rgb * (alpha > 0.002)[..., None]
+    out[..., 3] = alpha * (alpha > 0.002)
+    return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
+
+
 def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
     from scipy import ndimage
 
     spec = ARM[av]
-    ex = np.asarray(explain.convert("RGBA"), dtype=np.float32) / 255.0
+    fc = fade_curve(base)
+    ex = unfade(np.asarray(explain.convert("RGBA"), dtype=np.float32) / 255.0, fc)
     rgb, a = ex[..., :3], ex[..., 3]
 
     # the hand: skin-coloured, inside its box, above the cuff
@@ -116,14 +160,9 @@ def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
     fore_a = a * fore_m
     inner_f = ndimage.binary_erosion((fore_m > 0.5) & (a > 0.97), iterations=2)
 
-    def layer(alpha, inner):
-        out = np.zeros((512, 512, 4), np.float32)
-        out[..., :3] = _decontaminate(rgb, inner) * (alpha > 0.002)[..., None]  # nothing under the clear part
-        out[..., 3] = alpha * (alpha > 0.002)
-        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
-
-    return {"fore": layer(fore_a, inner_f), "hand": layer(hand_a, inner_h), "plate": base.convert("RGBA"),
-            "hand_mask": hand, "sleeve_w": sleeve_w}
+    plate = unfade(np.asarray(base.convert("RGBA"), dtype=np.float32) / 255.0, fc)
+    return {"fore": _to_image(_decontaminate(rgb, inner_f), fore_a), "hand": _to_image(_decontaminate(rgb, inner_h), hand_a),
+            "plate": _to_image(plate[..., :3], plate[..., 3]), "hand_mask": hand, "sleeve_w": sleeve_w, "fade": fc}
 
 
 def path(av: str) -> list[list[float]]:
@@ -152,19 +191,22 @@ def bezier(P, s: float) -> np.ndarray:
     return u ** 3 * P[0] + 3 * u * u * s * P[1] + 3 * u * s * s * P[2] + s ** 3 * P[3]
 
 
-def pose(av: str, s: float, P=None) -> dict:
-    """The joint transforms at path progress s (0 hanging, 1 held). Mirrors armPose() in web/js/ira_arm.js."""
+def pose(av: str, s: float, P=None, ox: float = 0.0, oy: float = 0.0, dpsi: float = 0.0, hand: float | None = None) -> dict:
+    """The joint transforms at path progress s (0 hanging, 1 held), with the motion's offsets (ox, oy px on the
+    wrist, dpsi rad on the hand, hand: the hand's own progress when it trails the path). Mirrors armPose() in
+    web/js/ira_arm.js."""
     spec = ARM[av]
     P = P or path(av)
     E, W0 = np.asarray(spec["elbow"], float), np.asarray(spec["wrist"], float)
     F0 = W0 - E
-    w = bezier(P, s)
+    w = bezier(P, s) + (ox, oy)
     F = w - E
     da = math.atan2(F[1], F[0]) - math.atan2(F0[1], F0[0])
     k = float(np.linalg.norm(F0) / max(np.linalg.norm(F), 1e-3))
     H = math.radians(180 - spec["tilt"])
-    psi = H * s - H  # the hand turns from pointing down to its held lean as the wrist travels
-    sh = 0.66 + 0.34 * float(np.clip((s - 0.59) / 0.41, 0, 1)) ** 2 * (3 - 2 * float(np.clip((s - 0.59) / 0.41, 0, 1)))
+    psi = H * (s if hand is None else hand) - H + dpsi  # the hand turns from pointing down to its held lean
+    u = float(np.clip((s - 0.59) / 0.41, 0, 1))
+    sh = 0.66 + 0.34 * u * u * (3 - 2 * u)
     return {"elbow": E, "wrist": w, "da": da, "k": k, "psi": psi, "sh": sh}
 
 
@@ -206,33 +248,91 @@ def render(av: str, layers: dict, s: float) -> np.ndarray:
     plate = np.asarray(layers["plate"], dtype=np.float32) / 255.0
     plate = plate.copy()
     plate[..., :3] *= plate[..., 3:4]
+    # the cuff's soft shadow on the hand where it comes out of the sleeve (the shader's contact shadow)
+    hand = hand * (1 - CONTACT * _contact(layers, q, f0, n0, E0, sample)[..., None])
     out = hand + plate * (1 - hand[..., 3:4])
     out = fore + out * (1 - fore[..., 3:4])
-    fade = 1 - np.clip((yy - FADE_TOP) / (512 - FADE_TOP), 0, 1) ** 2 * (3 - 2 * np.clip((yy - FADE_TOP) / (512 - FADE_TOP), 0, 1))
-    return out * fade[..., None]
+    return out * (fade_at(layers["fade"], yy) * stage_fade(yy))[..., None]
 
 
-def clearance(av: str, layers: dict, steps: int = 101) -> float:
-    """Smallest gap between the fingertips and the frame's left edge over the whole lift, counting only
-    the part of the hand above the fade."""
+CONTACT = 0.15     # how dark the cuff's shadow on the hand is
+CONTACT_SHIFT = 4  # px the shadow falls past the cuff, toward the fingers
+
+
+def _contact(layers, q, f0, n0, E0, sample) -> np.ndarray:
+    """The forearm's coverage moved a few px down the hand and blurred: where the hand is in the cuff's shadow."""
+    from scipy import ndimage
+
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float64)
+    tilt_dir = q["wrist"] - q["elbow"]
+    tilt_dir = tilt_dir / max(np.linalg.norm(tilt_dir), 1e-6)
+    P = np.stack([xx, yy], -1) - CONTACT_SHIFT * tilt_dir
+    d = (P - q["elbow"]) @ _rot(-q["da"]).T
+    t, n = d @ f0, d @ n0
+    t = np.where(t > 0, t * q["k"], t)
+    cov = sample(layers["fore"], E0 + t[..., None] * f0 + n[..., None] * n0)[..., 3]
+    return ndimage.gaussian_filter(cov, 1.6)
+
+
+def stage_fade(y) -> np.ndarray:
+    t = np.clip((np.asarray(y, np.float64) - FADE_TOP) / (512 - FADE_TOP), 0, 1)
+    return 1 - t * t * (3 - 2 * t)
+
+
+def hand_points(layers: dict) -> np.ndarray:
     hand = np.asarray(layers["hand"], dtype=np.float32)[..., 3] / 255.0
     ys, xs = np.nonzero(hand > 0.3)
-    pts = np.stack([xs, ys], -1).astype(float)
+    return np.stack([xs, ys], -1).astype(float)
+
+
+def hand_hull(layers: dict) -> list[list[float]]:
+    """The hand sprite's outline as a convex polygon (rig.json "hull"): enough for the motion tests to check
+    the fingertips against the frame edge without decoding the sprite."""
+    from scipy.spatial import ConvexHull
+
+    pts = hand_points(layers)
+    h = ConvexHull(pts)
+    return [[float(x), float(y)] for x, y in pts[h.vertices]]
+
+
+def clearance(av: str, layers: dict, steps: int = 101, offsets=((0.0, 0.0, 0.0, 0.0),), P=None) -> float:
+    """Smallest gap between the fingertips and the frame's left edge over the whole lift, counting only
+    the part of the hand above the fade. offsets: (ox, oy, dpsi, hand lag) combinations to try, so the
+    per-gesture variation, accents, drift and the trailing hand are covered too."""
+    pts = hand_points(layers)
     spec = ARM[av]
     W0 = np.asarray(spec["wrist"], float)
     tilt = math.radians(spec["tilt"])
     u0 = np.array([-math.sin(tilt), -math.cos(tilt)])
     v0 = np.array([-u0[1], u0[0]])
     worst = 1e9
-    for i in range(steps):
-        q = pose(av, i / (steps - 1))
-        rel = pts - W0
-        a_, b_ = rel @ u0 * q["sh"], rel @ v0
-        moved = q["wrist"] + (np.outer(a_, u0) + np.outer(b_, v0)) @ _rot(q["psi"]).T
-        vis = moved[moved[:, 1] < FADE_TOP + 30]
-        if len(vis):
-            worst = min(worst, float(vis[:, 0].min()))
+    for ox, oy, dpsi, lag in offsets:
+        for i in range(steps):
+            s = i / (steps - 1)
+            vw = _vary_w(s)
+            q = pose(av, s, P, ox * vw - LEAN, oy * vw, dpsi * vw, float(np.clip(s - lag, 0, 1)))
+            rel = pts - W0
+            a_, b_ = rel @ u0 * q["sh"], rel @ v0
+            moved = q["wrist"] + (np.outer(a_, u0) + np.outer(b_, v0)) @ _rot(q["psi"]).T
+            vis = moved[moved[:, 1] < FADE_TOP + 30]
+            if len(vis):
+                worst = min(worst, float(vis[:, 0].min()))
     return worst
+
+
+def _vary_w(s: float) -> float:
+    """How much of the per-gesture variation applies at s (ira_arm.js: smooth(0.5, 1, s))."""
+    u = float(np.clip((s - 0.5) / 0.5, 0, 1))
+    return u * u * (3 - 2 * u)
+
+
+# The extremes the motion can add on top of the path (ira_arm.js ARM), as (ox, oy, dpsi, hand lag): the
+# variation (x 2, y 7 px, 4 degrees), accents (out 2, up 7), drift (1.5 and 2 px, 1.05 degrees), the arrival
+# (up 2.5 px, 2 degrees) and the hand trailing by up to 12 of its 104 degrees; and the lean into the gesture,
+# 2 px toward the edge, at every s.
+LEAN = 2.0
+EXTREMES = [(ox, oy, sp * math.radians(4 + 2 + 1.05), sl * 12 / 104)
+            for ox in (-2 - 2 - 1.5, 2 + 1.5) for oy in (-7 - 7 - 2.5 - 2, 7 + 2) for sp in (-1, 1) for sl in (-1, 1)]
 
 
 # Crossed arms, measured on the idle frame. Two forearms: the front one (Ira: from her image-right elbow,
@@ -255,66 +355,119 @@ CROSS = {
                      (130, 473), (100, 466), (88, 446)],
             "hand": [(267, 384), (285, 371), (300, 359), (315, 355), (323, 362), (324, 381), (318, 398),
                      (300, 404), (274, 403)],
-            "tube": ((170, 447), (284, 396), 19.0),
+            # the hidden sleeve: a quadratic centreline from inside the visible sleeve (a) through c to under
+            # the wrist (b), its width tapering from the elbow side to the wrist; `join`: px it overlaps the
+            # visible parts at both ends, blended, so neither join shows as a seam (Astra: 44-50 px wide,
+            # 6-8 px overlap, a curved centreline, not a straight ribbon)
+            "tube": {"a": (174, 450), "c": (232, 441), "b": (282, 400), "w": (47.0, 40.0), "join": 7.0},
             "hang": [(120, 452), (182, 452), (186, 520), (118, 520)],
-            "profile": (125, 418, 470),  # x, y top, y bottom: a cross-section of the visible rear sleeve
         },
-        "upper": {"shoulder": (145, 253), "turn": -14.9, "x1": 190},
+        # the bend fades out across x1 - width .. x1 (Astra: over 155-235; over 160-190 it folded the jacket
+        # back on itself, the warp's Jacobian went negative at (170, 420))
+        "upper": {"shoulder": (145, 253), "turn": -14.9, "x1": 235, "width": 80},
     },
 }
 
 
+def _qbez(a, c, b, t):
+    t = np.asarray(t, np.float64)[..., None]
+    a, c, b = (np.asarray(v, np.float64) for v in (a, c, b))
+    return (1 - t) ** 2 * a + 2 * (1 - t) * t * c + t * t * b
+
+
 def _tube(spec: dict, idle: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The hidden middle of the rear forearm: a sleeve tube shaded like a cross-section of its visible part."""
-    (ax, ay), (bx, by), r = spec["tube"]
-    x, y0, y1 = spec["profile"]
-    prof = idle[y0:y1, x, :3]
-    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
-    ab = np.array([bx - ax, by - ay], np.float32)
-    L = float(np.linalg.norm(ab))
-    u = ab / L
-    n = np.array([-u[1], u[0]], np.float32)
-    if n[1] < 0:
-        n = -n  # across the tube from its top edge to its bottom edge
-    rx, ry = xx - ax, yy - ay
-    t = rx * u[0] + ry * u[1]
-    s = rx * n[0] + ry * n[1]
-    inside = np.clip(r + 0.5 - np.abs(s), 0, 1) * np.clip(t + r, 0, 1) * np.clip(L + r - t, 0, 1)
-    k = np.clip((s + r) / (2 * r), 0, 1) * (len(prof) - 1)
-    rgb = prof[np.clip(k.astype(int), 0, len(prof) - 1)]
-    return rgb, inside
+    """The hidden middle of the rear forearm: a tapering sleeve on a curved centreline, shaded across its width
+    like a cross-section of the visible sleeve where the two meet. Returns its colour and its coverage."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+
+    tb = spec["tube"]
+    a, c, b = tb["a"], tb["c"], tb["b"]
+    w0, w1 = tb["w"]
+    ts = np.linspace(0, 1, 400)
+    line = _qbez(a, c, b, ts)
+    tan = np.gradient(line, axis=0)
+    tan /= np.linalg.norm(tan, axis=1, keepdims=True)
+    nrm = np.stack([-tan[:, 1], tan[:, 0]], -1)
+    nrm[nrm[:, 1] < 0] *= -1  # across the sleeve from its top edge to its bottom edge
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float64)
+    P = np.stack([xx, yy], -1).reshape(-1, 2)
+    dist, idx = cKDTree(line).query(P)
+    d = P - line[idx]
+    s = np.einsum("ij,ij->i", d, nrm[idx])  # signed distance across
+    along = np.einsum("ij,ij->i", d, tan[idx])  # past either end
+    t = ts[idx]
+    r = 0.5 * (w0 + (w1 - w0) * t)
+    inside = np.clip(r + 0.5 - np.abs(s), 0, 1)
+    end = np.where((idx == 0) | (idx == len(ts) - 1), np.clip(r * 0.6 + 0.5 - np.abs(along), 0, 1), 1.0)
+    inside = (inside * end).reshape(512, 512)
+    # the profile: a cut across the visible sleeve, 8 px back from where the tube starts
+    p0 = np.asarray(a, float) - 8 * tan[0]
+    k = np.linspace(-1, 1, 64)
+    pts = p0[None, :] + (k * 0.5 * w0)[:, None] * nrm[0][None, :]
+    prof = np.stack([ndimage.map_coordinates(idle[..., i], [pts[:, 1], pts[:, 0]], order=1, mode="nearest") for i in range(3)], -1)
+    kk = np.clip((s / np.maximum(r, 1e-3) + 1) / 2, 0, 1) * (len(prof) - 1)
+    rgb = prof[np.clip(np.round(kk).astype(int), 0, len(prof) - 1)].reshape(512, 512, 3)
+    return rgb.astype(np.float32), inside.astype(np.float32)
+
+
+def _skin(rgb: np.ndarray, skin: np.ndarray) -> np.ndarray:
+    d = _lab(rgb) - _lab(skin[None, None, :])
+    return np.sqrt((0.6 * d[..., 0]) ** 2 + d[..., 1] ** 2 + d[..., 2] ** 2)
 
 
 def cross_cut(av: str, idle_im: Image.Image, rest_im: Image.Image) -> dict:
+    from scipy import ndimage
+
     spec = CROSS[av]
-    idle = np.asarray(idle_im.convert("RGBA"), dtype=np.float32) / 255.0
-    rest = np.asarray(rest_im.convert("RGBA"), dtype=np.float32) / 255.0
-    a = idle[..., 3]
+    fc = fade_curve(rest_im)
+    idle = unfade(np.asarray(idle_im.convert("RGBA"), dtype=np.float32) / 255.0, fc)
+    rgb, a = idle[..., :3], idle[..., 3]
 
     def mask(arm):
         m = np.maximum(_poly(arm["poly"]), _poly(arm["hand"]))
         return g._soft(np.maximum(m, _disc(arm["elbow"], 20)), 0.9)
 
-    front, rear = mask(spec["front"]), mask(spec["rear"])
-    trgb, tin = _tube(spec["rear"], idle)
-    hidden = tin * np.clip(front - 0.0, 0, 1)  # the tube only where the front forearm covers it
-    rear_rgb = idle[..., :3] * (1 - hidden[..., None]) + trgb * hidden[..., None]
-    rear_a = np.maximum(rear * a, hidden)
+    # the rear hand's fingers reach under the front forearm's top edge: they stay on the rear sprite (on the
+    # front one they turned away with it, a loose flesh-coloured streak)
+    skin = np.asarray(g.skin_of(rest_im, av)[:3], dtype=np.float32) / 255.0
+    zone = g._grow(_poly(spec["rear"]["hand"]), 4) > 0.5
+    fingers = ndimage.binary_closing((_skin(rgb, skin) < 30) & zone & (a > 0.3), iterations=1)
+    fingers = ndimage.binary_dilation(fingers, iterations=1)
+    # the front hand is its skin alone: its polygon also took the dark fold of the jacket above it and the
+    # rear sleeve under it, a dark cut-out once the plate showed round them
+    dist = _skin(rgb, skin)
+    fh = ndimage.binary_fill_holes(ndimage.binary_closing((dist < 34) & (g._grow(_poly(spec["front"]["hand"]), 2) > 0.5) & (a > 0.3), iterations=2))
+    lab, n = ndimage.label(fh)
+    if n:
+        fh = lab == (1 + int(np.argmax(ndimage.sum(fh, lab, range(1, n + 1)))))
+    fa = spec["front"]
+    front = np.maximum(_poly(fa["poly"]), _disc(fa["elbow"], 20))
+    front = np.maximum(g._soft(front, 0.9), g._soft(fh.astype(np.float32), 0.6))
+    front = front * (1 - g._soft(fingers.astype(np.float32), 0.6))
+    rear = mask(spec["rear"])
+    inner_front = ndimage.binary_erosion((front > 0.5) & (a > 0.97), iterations=2)
 
-    def layer(rgb, alpha):
-        out = np.zeros((512, 512, 4), np.float32)
-        out[..., :3] = rgb * (alpha > 0.002)[..., None]
-        out[..., 3] = alpha * (alpha > 0.002)
-        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
+    trgb, tin = _tube(spec["rear"], rgb)
+    # the tube shows where the front forearm covered the rear one, and blends into the visible sleeve over
+    # `join` px past the front's edge (never over her fingers)
+    tb = spec["rear"]["tube"]
+    outside = ndimage.distance_transform_edt(front < 0.5)
+    feather = np.clip(1 - outside / tb["join"], 0, 1)
+    keep_skin = 1 - g._soft(fingers.astype(np.float32), 1.0)
+    w = tin * np.maximum(front, feather * keep_skin)
+    rear_rgb = rgb * (1 - w[..., None]) + trgb * w[..., None]
+    # under the front forearm the rear sprite is the tube or nothing (not the front forearm's own pixels)
+    rear_a = np.maximum(rear * a * (1 - front * (1 - tin)), tin * front)
 
-    # the rest frame's hanging forearms (r: the rear side, g: the front side), hidden while crossed
     hang = np.zeros((512, 512, 4), np.float32)
     for i, k in enumerate(("rear", "front")):
         hang[..., i] = g._soft(_poly(spec[k]["hang"]), 3.0)
     hang[..., 3] = 1
-    return {"front": layer(idle[..., :3], front * a), "rear": layer(rear_rgb, rear_a),
+    plate = unfade(np.asarray(rest_im.convert("RGBA"), dtype=np.float32) / 255.0, fc)
+    return {"front": _to_image(_decontaminate(rgb, inner_front), front * a), "rear": _to_image(rear_rgb, rear_a),
             "hang": Image.fromarray((hang * 255 + 0.5).astype(np.uint8)),
-            "rest": rest_im.convert("RGBA")}
+            "rest": _to_image(plate[..., :3], plate[..., 3]), "fade": fc, "fingers": fingers}
 
 
 def _bend(P: np.ndarray, up: dict, ang: float) -> np.ndarray:
@@ -322,11 +475,20 @@ def _bend(P: np.ndarray, up: dict, ang: float) -> np.ndarray:
     shoulder and across the body (mirrors bendAt() in the shader)."""
     S = np.asarray(up["shoulder"], float)
     w = np.clip((P[..., 1] - S[1] - 40) / 140, 0, 1)
-    w = w * w * (3 - 2 * w) * np.clip((up["x1"] - P[..., 0]) / 30, 0, 1)
+    w = w * w * (3 - 2 * w) * np.clip((up["x1"] - P[..., 0]) / up.get("width", 30), 0, 1)
     th = ang * w
     c, s_ = np.cos(th), np.sin(th)
     d = P - S
     return S + np.stack([c * d[..., 0] - s_ * d[..., 1], s_ * d[..., 0] + c * d[..., 1]], -1)
+
+
+def bend_folds(up: dict, ang: float) -> int:
+    """Pixels where the bend folds the plate onto itself (its Jacobian determinant is not positive)."""
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float64)
+    Q = _bend(np.stack([xx, yy], -1), up, ang)
+    dxx, dxy = np.gradient(Q[..., 0], axis=1), np.gradient(Q[..., 0], axis=0)
+    dyx, dyy = np.gradient(Q[..., 1], axis=1), np.gradient(Q[..., 1], axis=0)
+    return int(((dxx * dyy - dxy * dyx) <= 0.05).sum())
 
 
 def _axis(arm: dict) -> np.ndarray:
@@ -351,21 +513,19 @@ def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
         return np.stack([ndimage.map_coordinates(pm[..., i], [src[..., 1], src[..., 0]], order=1) for i in range(4)], -1)
 
     turn = math.radians(up["turn"])
-    u = ur  # the rear side's upper arm moves with the rear forearm
     # one body, the rest frame: its upper arm turned out to where the crossed elbow is and back in as the
     # arm drops, so nothing cross-fades; its own hanging forearms show only once each arm is down
-    src = _bend(P, up, (1 - u) * turn)
+    src = _bend(P, up, (1 - ur) * turn)
     out = sample(L["rest"], src)
     hang = np.asarray(L["hang"], dtype=np.float32) / 255.0
-    from scipy import ndimage as _nd
-    hl = _nd.map_coordinates(hang[..., 0], [src[..., 1], src[..., 0]], order=1)
+    hl = ndimage.map_coordinates(hang[..., 0], [src[..., 1], src[..., 0]], order=1)
     hr = hang[..., 1]
-    out = out * (1 - hl * (1 - ur) - hr * (1 - uf))[..., None]
+    out = out * np.clip(1 - hl * (1 - ur) - hr * (1 - uf), 0, 1)[..., None]
     for name, k in (("rear", ur), ("front", uf)):
         arm = spec[name]
         E = np.asarray(arm["elbow"], float)
         if name == "rear":
-            E = _bend(E[None, None, :], up, u * turn)[0, 0]
+            E = _bend(E[None, None, :], up, ur * turn)[0, 0]
         th = math.radians(arm["turn"]) * k
         st = 1 + (arm["stretch"] - 1) * k  # longer as it hangs: it no longer points across her
         d = P - E
@@ -378,8 +538,7 @@ def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
         t = np.where(t > 0, t / st, t)
         spr = sample(L[name], E0 + t[..., None] * f + (q @ n)[..., None] * n)
         out = spr + out * (1 - spr[..., 3:4])
-    fade = np.clip((yy - FADE_TOP) / (512 - FADE_TOP), 0, 1)
-    return out * (1 - fade * fade * (3 - 2 * fade))[..., None]
+    return out * (fade_at(L["fade"], yy) * stage_fade(yy))[..., None]
 
 
 def main() -> None:
@@ -394,8 +553,9 @@ def main() -> None:
     a = ap.parse_args()
     av = a.av
     layers = cut(av, Image.open(a.explain), Image.open(a.base))
-    gap = clearance(av, layers)
-    print(f"{av}: fingertip clearance over the lift {gap:.1f} px (need {FINGER_GAP})")
+    gap = clearance(av, layers, offsets=EXTREMES)
+    print(f"{av}: fingertip clearance over the lift {clearance(av, layers):.1f} px nominal, {gap:.1f} px at the "
+          f"motion's extremes (need {FINGER_GAP})")
     if a.preview:
         steps = [0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 1.0]
         tiles = []
@@ -427,15 +587,23 @@ def main() -> None:
             "elbow": list(spec["elbow"]), "wrist": list(spec["wrist"]), "tilt": spec["tilt"],
             "path": [[round(x, 2) for x in p] for p in path(av)],
             "shoulder": [round(_frame_shoulder(av)[0], 1), round(_frame_shoulder(av)[1], 1)],
+            "fade": layers["fade"],
+            "hull": [[round(x, 1) for x in p] for p in hand_hull(layers)],
         }
         if a.idle and av in CROSS:
             C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
+            up = CROSS[av]["upper"]
+            folds = bend_folds(up, math.radians(up["turn"]))
+            print(f"{av}: the shoulder bend folds {folds} px")
+            if folds:
+                raise SystemExit(f"{av}: the shoulder bend folds the plate onto itself; widen upper.width")
             for k in ("front", "rear", "hang"):
                 g.save_exact(C[k], os.path.join(dst, f"cross_{k}.webp"))
             cs = CROSS[av]
             rig["cross"] = {
                 "hang": "cross_hang.webp",
-                "upper": {"shoulder": list(cs["upper"]["shoulder"]), "turn": cs["upper"]["turn"], "x1": cs["upper"]["x1"]},
+                "upper": {"shoulder": list(cs["upper"]["shoulder"]), "turn": cs["upper"]["turn"], "x1": cs["upper"]["x1"],
+                          "width": cs["upper"].get("width", 30)},
                 **{k: {"src": f"cross_{k}.webp", "elbow": list(cs[k]["elbow"]), "axis": [round(float(x), 4) for x in _axis(cs[k])],
                        "turn": cs[k]["turn"], "stretch": cs[k]["stretch"]} for k in ("front", "rear")},
             }

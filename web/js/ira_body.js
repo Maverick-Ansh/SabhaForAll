@@ -69,7 +69,11 @@ function handEl(spec) {
 //   onWriting  (state) => void with state = { writing: bool, stroke: 0..1 }: the face rig glances
 //              down while writing and nods a little on strokes
 //   hand       () => hand spec or null: her own hand with the pen, in place of the drawn pen
-export function createNotePad(host, { reduced = () => false, onWriting, hand = () => null, timers = globalThis } = {}) {
+//   ready      () => boolean, her hands are free to write (arms uncrossed, the presenting arm down): the
+//              pen and the first stroke wait for it (at most READY_WAIT ms), while onWriting has already
+//              told the avatar to free them
+export const READY_WAIT = 1400;
+export function createNotePad(host, { reduced = () => false, onWriting, hand = () => null, ready = () => true, timers = globalThis } = {}) {
   let pad = null,
     list = null,
     leaveTimer = 0,
@@ -139,14 +143,14 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       line.className = 'ira-pad-line';
       const ink = document.createElement('span');
       ink.className = 'ira-pad-ink';
-      line.append(ink, penFor(hand()));
-      current = { line, pen: line.lastElementChild };
+      line.append(ink);
+      current = { line, pen: null };
       list.append(line);
       while (list.children.length > 3) list.firstElementChild.remove(); // the pad holds the last three
 
       const shown = padText(text);
       const finish = () => {
-        current?.pen.remove();
+        current?.pen?.remove();
         current = null;
         line.classList.add('is-done'); // draws the tick
         onWriting?.({ writing: false, stroke: 0 });
@@ -172,7 +176,22 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         if (i >= chars.length) later(finish, 140);
         else later(step, at[i] - t0);
       };
-      later(step, 220); // the pen finds the line first
+      // the pen comes in once her hands are free, then finds the line
+      const begin = () => {
+        if (closed) return resolve();
+        const pen = penFor(hand());
+        line.append(pen);
+        if (current?.line === line) current.pen = pen;
+        later(step, 220);
+      };
+      let waited = 0;
+      const wait = () => {
+        if (closed) return resolve();
+        if (ready() || waited >= READY_WAIT) return begin();
+        waited += 40;
+        later(wait, 40);
+      };
+      wait();
       void total;
     });
   }
@@ -195,7 +214,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
     },
     // The companion changed mid-note: the line being written gets the new hand (or the drawn pen).
     refreshHand() {
-      if (!current) return;
+      if (!current?.pen) return;
       const pen = penFor(hand());
       current.pen.replaceWith(pen);
       current.pen = pen;

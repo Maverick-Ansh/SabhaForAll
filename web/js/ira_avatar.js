@@ -368,11 +368,12 @@ uniform vec4 armB;               // forearm direction as painted xy, its turn (r
 uniform vec4 armC;               // wrist now xy, wrist as painted xy
 uniform vec4 armD;               // hand direction as painted xy, its turn (rad), 1 / its foreshortening
 uniform vec4 armE;               // rig on, lean into the gesture (0..1), shoulder xy
+uniform vec4 armF;               // the body's bottom fade, put back once on the composite (fadeAt): y0, c1, c2, c3
 uniform vec4 crossA;             // crossed forearms (layers 5 front, 6 rear, 7 the plate's own hanging forearms): front elbow xy, front direction xy
 uniform vec4 crossB;             // front turn (rad), front stretch, rear turn, rear stretch
 uniform vec4 crossC;             // rear elbow now xy, rear elbow as painted xy
 uniform vec4 crossD;             // rear direction xy, the rear upper arm's turn now (rad), crossed rig on
-uniform vec4 crossE;             // shoulder xy, inner edge x of the upper-arm turn, unused
+uniform vec4 crossE;             // shoulder xy, inner edge x of the upper-arm turn, the width it fades out over
 uniform vec2 crossF;             // front and rear progress, 0 crossed .. 1 hanging
 out vec4 color;
 
@@ -394,6 +395,12 @@ vec2 handAt(vec2 P) {
   vec2 u = armD.xy, v = vec2(-u.y, u.x);
   return armC.zw + dot(d, u) * armD.w * u + dot(d, v) * v;
 }
+// The rig's layers are opaque; the frame's own bottom fade (rig.json "fade") is applied once to what they
+// make together, so no layer shows through another where it fades.
+float fadeAt(float y) {
+  float t = clamp((y - armF.x) / (512. - armF.x), 0., 1.);
+  return clamp(1. + t * (armF.y + t * (armF.z + t * armF.w)), 0., 1.);
+}
 // The body leans into the gesture: 2 px toward it, the shoulder up 3, the elbow out 4 (armPose moves the
 // elbow joint by the same amount).
 vec2 leanAt(vec2 P) {
@@ -407,7 +414,7 @@ vec2 leanAt(vec2 P) {
 vec2 bendAt(vec2 P) {
   if (crossD.w < 0.5 || abs(crossD.z) < 1e-5) return P;
   vec2 S = crossE.xy;
-  float w = smoothstep(0., 1., clamp((P.y - S.y - 40.) / 140., 0., 1.)) * clamp((crossE.z - P.x) / 30., 0., 1.);
+  float w = smoothstep(0., 1., clamp((P.y - S.y - 40.) / 140., 0., 1.)) * clamp((crossE.z - P.x) / crossE.w, 0., 1.);
   return S + rot2(crossD.z * w) * (P - S);
 }
 vec2 crossAt(vec2 P, vec2 E, vec2 E0, vec2 f, float turn, float stretch) {
@@ -432,6 +439,12 @@ vec4 armBody(vec2 P, float lod) {
   }
   if (open > 0.001) {
     vec4 h = armLayer(handAt(P) / 512., 4., lod) * open;
+    if (lod < 0. && h.a > 0.001) {
+      // the cuff's soft shadow on the hand where it comes out of the sleeve: the forearm moved 4 px down
+      // the hand, blurred (Astra: 3-5 px at 12-18 %)
+      vec2 dir = normalize(armC.xy - armA.xy + vec2(1e-4, 0.));
+      h.rgb *= 1. - 0.15 * armLayer(foreAt(P - 4. * dir) / 512., 3., 1.7).a;
+    }
     b = h + b * (1. - h.a);
     vec4 f = armLayer(foreAt(P) / 512., 3., lod) * open;
     b = f + b * (1. - f.a);
@@ -442,14 +455,14 @@ vec4 armBody(vec2 P, float lod) {
     vec4 f = armLayer(crossAt(P, crossA.xy, crossA.xy, crossA.zw, crossB.x, crossB.y) / 512., 5., lod) * (1. - smoothstep(0.97, 1., crossF.x));
     b = f + b * (1. - f.a);
   }
-  return b;
+  return b * fadeAt(P.y);
 }
 float armAlpha(vec2 P) { return armBody(P, 1.6).a; }
 
 // The soft silhouette the rim light follows: her resting body, or the pose she is in.
 float silhouette(vec2 uv, float bodyK) {
   float a = textureLod(frames, vec3(uv, 0.), 1.6).a;
-  if (armE.x > 0.5) return mix(a, armAlpha(uv * 512.), bodyK);
+  if (armE.x > 0.5) return bodyK < 0.001 ? a : mix(a, armAlpha(uv * 512.), bodyK); // above the chin the arm never shows
   if (poseW.x > 0.001) a = mix(a, textureLod(poses, vec3(uv, 0.), 1.6).a, poseW.x * bodyK);
   if (poseW.y > 0.001) a = mix(a, textureLod(poses, vec3(uv, 1.), 1.6).a, poseW.y * bodyK);
   return a;
@@ -851,7 +864,7 @@ function gpuRenderer(canvas) {
     return px;
   }
   const U = {};
-  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim', 'poseW', 'armA', 'armB', 'armC', 'armD', 'armE', 'crossA', 'crossB', 'crossC', 'crossD', 'crossE', 'crossF'])
+  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim', 'poseW', 'armA', 'armB', 'armC', 'armD', 'armE', 'armF', 'crossA', 'crossB', 'crossC', 'crossD', 'crossE', 'crossF'])
     U[k] = gl.getUniformLocation(program, k);
   let lost = false;
   canvas.addEventListener('webglcontextlost', (e) => {
@@ -933,6 +946,7 @@ function gpuRenderer(canvas) {
         gl.uniform4f(U.armC, a.wrist[0], a.wrist[1], a.wrist0[0], a.wrist0[1]);
         gl.uniform4f(U.armD, a.hand0[0], a.hand0[1], a.handRot, 1 / a.handScale);
         gl.uniform4f(U.armE, 1, a.couple, a.shoulder[0], a.shoulder[1]);
+        gl.uniform4fv(U.armF, a.fade);
       } else gl.uniform4f(U.armE, 0, 0, 0, 0);
       const c = f.cross;
       if (c?.on) {
@@ -940,7 +954,7 @@ function gpuRenderer(canvas) {
         gl.uniform4f(U.crossB, c.frontTurn, c.frontStretch, c.rearTurn, c.rearStretch);
         gl.uniform4f(U.crossC, c.rearElbow[0], c.rearElbow[1], c.rear.elbow[0], c.rear.elbow[1]);
         gl.uniform4f(U.crossD, c.rear.axis[0], c.rear.axis[1], c.bend, 1);
-        gl.uniform4f(U.crossE, c.shoulder[0], c.shoulder[1], c.x1, 0);
+        gl.uniform4f(U.crossE, c.shoulder[0], c.shoulder[1], c.x1, c.width);
         gl.uniform2f(U.crossF, c.uf, c.ur);
       } else gl.uniform4f(U.crossD, 0, 0, 0, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1202,31 +1216,42 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     return { url: base + h.src, size: [w, hh], tip: [x, y] };
   }
   // The jointed arm (rig.json "arm", from scripts/avatar_arm_rig.py): three 512 layers and the joints. All
-  // of it must load and make sense, or she keeps the painted poses.
+  // of it must load and make sense (joints apart, a path that goes somewhere and ends at the wrist, 512
+  // sprites), or she keeps the painted poses.
+  const num = (x) => typeof x === 'number' && Number.isFinite(x);
+  const pt = (v) => Array.isArray(v) && v.length === 2 && v.every((x) => num(x) && x > -256 && x < 768);
+  const gap = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const full = (img) => (img.naturalWidth || img.width) === 512 && (img.naturalHeight || img.height) === 512;
+  async function layers(base, srcs) {
+    const imgs = await Promise.all(srcs.map(async (src) => {
+      const im = loadImg(base + src);
+      return (await im.done) && full(im.img) ? im.img : null;
+    }));
+    return imgs.every(Boolean) ? imgs : null;
+  }
   async function armArt(base, a) {
-    const pt = (v) => Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === 'number' && Number.isFinite(x) && x > -256 && x < 768);
     if (!a || !['plate', 'fore', 'hand'].every((k) => typeof a[k] === 'string' && a[k])) return null;
     if (!pt(a.elbow) || !pt(a.wrist) || !(Array.isArray(a.path) && a.path.length === 4 && a.path.every(pt))) return null;
-    if (!(typeof a.tilt === 'number' && a.tilt > 0 && a.tilt < 180)) return null;
-    const imgs = await Promise.all(['plate', 'fore', 'hand'].map(async (k) => {
-      const im = loadImg(base + a[k]);
-      return (await im.done) ? im.img : null;
-    }));
-    if (!imgs.every(Boolean)) return null;
+    if (gap(a.elbow, a.wrist) < 20 || gap(a.path[0], a.path[3]) < 20 || gap(a.path[3], a.wrist) > 2) return null;
+    if (!(num(a.tilt) && a.tilt > 0 && a.tilt < 180)) return null;
+    const fade = a.fade === undefined ? [512, 0, 0, 0] : a.fade;
+    if (!(Array.isArray(fade) && fade.length === 4 && fade.every(num) && fade[0] >= 256 && fade[0] <= 512)) return null;
+    const imgs = await layers(base, [a.plate, a.fore, a.hand]);
+    if (!imgs) return null;
     const shoulder = pt(a.shoulder) ? a.shoulder : [a.elbow[0], a.elbow[1] - 190];
-    return { imgs, rig: { elbow: a.elbow, wrist: a.wrist, tilt: a.tilt, path: a.path, shoulder } };
+    const hull = Array.isArray(a.hull) && a.hull.every(pt) ? a.hull : null;
+    return { imgs, rig: { elbow: a.elbow, wrist: a.wrist, tilt: a.tilt, path: a.path, shoulder, fade, hull } };
   }
   // Crossed forearms (rig.json "cross"): two sprites and the plate's hanging forearms, with their joints.
   async function crossArt(base, c) {
-    const num = (v) => typeof v === 'number' && Number.isFinite(v);
-    const pt = (v) => Array.isArray(v) && v.length === 2 && v.every(num);
-    const arm = (a) => a && typeof a.src === 'string' && pt(a.elbow) && pt(a.axis) && num(a.turn) && num(a.stretch) && a.stretch > 0;
-    if (!c || typeof c.hang !== 'string' || !arm(c.front) || !arm(c.rear) || !pt(c.upper?.shoulder) || !num(c.upper?.turn) || !num(c.upper?.x1)) return null;
-    const imgs = await Promise.all([c.front.src, c.rear.src, c.hang].map(async (src) => {
-      const im = loadImg(base + src);
-      return (await im.done) ? im.img : null;
-    }));
-    return imgs.every(Boolean) ? { imgs, rig: { front: c.front, rear: c.rear, upper: c.upper } } : null;
+    const unit = (v) => pt(v) && Math.abs(Math.hypot(v[0], v[1]) - 1) < 0.01;
+    const arm = (a) => a && typeof a.src === 'string' && pt(a.elbow) && unit(a.axis) && num(a.turn) && num(a.stretch) && a.stretch > 0.5 && a.stretch < 3;
+    const up = c?.upper;
+    if (!c || typeof c.hang !== 'string' || !arm(c.front) || !arm(c.rear) || !pt(up?.shoulder) || !num(up?.turn) || !num(up?.x1)) return null;
+    const width = up.width === undefined ? 30 : up.width;
+    if (!(num(width) && width > 0 && width < 512)) return null;
+    const imgs = await layers(base, [c.front.src, c.rear.src, c.hang]);
+    return imgs ? { imgs, rig: { front: c.front, rear: c.rear, upper: { ...up, width } } } : null;
   }
   function bodyArt(av) {
     if (!bodyCache.has(av)) {
@@ -1538,7 +1563,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   function pulseBrowserWord(word) {
     const now = performance.now();
     const track = wordTrack(word, now);
-    browser = { track, until: (track.at(-1)?.t || now) + 140 };
+    browser = { track, until: (track.at(-1)?.t || now) + 140, beat: /\p{L}{4,}/u.test(word || '') };
   }
   function sayCaption(text, emo, ms = 5000) {
     captionMood = normEmotion(emo || firstTag(text) || detectEmotion(text));
@@ -1636,18 +1661,35 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   const ARM_OFF = { on: 0 },
     CROSS_OFF = { on: 0 };
   let pendingArm = 0; // a previewed gesture waiting for her arms to uncross (its hold, ms)
-  // ms until the next stressed syllable the voice will play (so the arm can land on it), 1e9 when this
-  // clip has no more, null when there is no clip to look ahead in (browser speech)
-  function stressAhead(clip) {
-    if (!clip?.env) return null;
-    if (!clip.stress) clip.stress = stressTimes(clip.env, clip.fps);
-    const time = heard() - clip.start + clip.offset;
-    for (const x of clip.stress) if (x.t > time + 0.02) return (x.t - time) * 1000;
-    return 1e9;
+  // ms until each stressed syllable the voice has scheduled in the next 1.5 s, across all queued clips and
+  // soonest first (so the arm can pick one a lift away and land on it), or null when there is nothing to
+  // look ahead in (browser speech, silence)
+  const stressBuf = [];
+  function stressesAhead() {
+    const clips = session?.clips;
+    if (!clips?.length || !ac) return null;
+    const at = heard();
+    stressBuf.length = 0;
+    for (const c of clips) {
+      if (!c.stress) {
+        if (!c.env) continue;
+        c.stress = stressTimes(c.env, c.fps);
+      }
+      for (const x of c.stress) {
+        if (x.t < c.offset) continue;
+        const when = c.start + (x.t - c.offset);
+        if (when > c.end) break;
+        const ms = (when - at) * 1000;
+        if (ms > 20 && ms < 1500) stressBuf.push(ms);
+      }
+    }
+    return stressBuf.sort((a, b) => a - b);
   }
+  let handsFree = true; // arms uncrossed and the presenting arm down: the pen can come in
   const notes = createNotePad(root, {
     reduced: () => reduced.matches,
     hand: () => body?.hand || null,
+    ready: () => handsFree,
     onWriting(s) {
       if (s.writing && !writing.on) writing.since = performance.now();
       writing.on = s.writing;
@@ -1788,6 +1830,14 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         lastFlash = now;
         S.flash.v += 20;
       }
+    } else if (!clip && browser?.beat && now < browser.until) {
+      // browser speech has no loudness to read: a longer word's boundary stands in for a stress
+      browser.beat = false;
+      if (now - lastBeat > 360) {
+        lastBeat = now;
+        beat = true;
+        if (!still) S.nod.v += 16;
+      }
     }
 
     // Body: a pose blended in below the chin, the writing arm while she notes something down and an
@@ -1799,13 +1849,15 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // after a long silence; the arm can present only once they are open.
     let crossSt = body?.cross ? cross.update({ now, talking: talking && speakingNow, writing: writing.on, want: pendingArm > 0 || arm.phase !== 'down', still }) : null;
     if (crossSt && Array.isArray(hold?.cross)) crossSt = { uf: hold.cross[0], ur: hold.cross[1], open: hold.cross[0] >= 0.999 && hold.cross[1] >= 0.999 };
+    if (writing.on || still) pendingArm = 0; // writing wins over a requested gesture; reduced motion has none
     if (pendingArm && (!crossSt || crossSt.open)) {
       arm.force(pendingArm, now);
       pendingArm = 0;
     }
     let armSt = body?.arm
-      ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stressIn: stressAhead(clip), beat })
+      ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stresses: stressesAhead(), beat })
       : null;
+    handsFree = (!crossSt || crossSt.open) && (!armSt || arm.phase === 'down');
     if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
     if (g.started && !still) S.nod.v += 10;
     // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,
@@ -1967,10 +2019,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     },
     // Show a body pose for `ms` ('explain' or 'write'; needs the companion's body art).
     gesture(kind, ms = 2400) {
-      if (kind === 'explain' && body?.arm) {
-        if (body.cross) pendingArm = ms; // her arms uncross first, then it rises
-        else arm.force(ms, performance.now());
-      }
+      // the jointed arm rises once her arms are uncrossed, and not while she writes or with reduced motion
+      if (kind === 'explain' && body?.arm) pendingArm = ms;
       else gestures.force(kind, ms, performance.now());
     },
     // Freeze rig channels for inspection: { shape:[open,wide,round,teeth,press], lids:[l,r], arm: 0..1 (along the lift),

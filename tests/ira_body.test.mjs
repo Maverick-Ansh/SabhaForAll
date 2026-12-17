@@ -380,6 +380,34 @@ test('gestures: a beat while another pose falls does not use up the gesture', ()
   assert.equal(r.on, true, 'held for the full hold from when it started');
 });
 
+test('the pen waits for her hands to be free: arms uncrossed and the presenting arm down', async () => {
+  const host = new Node_('div');
+  const timers = fakeTimers();
+  const beats = [];
+  let free = false;
+  const pad = createNotePad(host, { timers, onWriting: (s) => beats.push(s), ready: () => free });
+  const done = pad.write('likes oat milk');
+  await timers.advance(600);
+  const el = host.children[0];
+  assert.equal(beats[0]?.writing, true, 'the avatar is told at once, so it can free her hands');
+  assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0, 'no pen yet');
+  assert.equal(el.querySelectorAll('.ira-pad-ink')[0].textContent, '', 'no ink yet');
+  free = true;
+  await timers.advance(60);
+  assert.equal(el.querySelectorAll('.ira-pad-pen').length, 1, 'the pen comes in');
+  await timers.advance(3200);
+  await done;
+  assert.equal(el.querySelectorAll('.ira-pad-ink')[0].textContent, 'likes oat milk');
+  // hands never free (a stuck rig): it writes anyway after READY_WAIT
+  const host2 = new Node_('div');
+  const pad2 = createNotePad(host2, { timers, ready: () => false });
+  const done2 = pad2.write('ok then');
+  await timers.advance(1500);
+  assert.equal(host2.children[0].querySelectorAll('.ira-pad-pen').length, 1, 'it does not wait for ever');
+  await timers.advance(3000);
+  await done2;
+});
+
 test('empty notes are ignored', async () => {
   const host = new Node_('div');
   const pad = createNotePad(host, { timers: fakeTimers() });

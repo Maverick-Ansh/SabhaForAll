@@ -71,16 +71,116 @@ clause someone is waiting on first and skips abandoned requests. Voice p50 under
   triggers, backoff, and alerts limited to one every 5 minutes. Ira's `watch_page` tool sets one up
   from chat.
 
+- **Instant acknowledgement** (`sabha/ira.py`, `sabha/ira_turns.py`). A tool turn opens with a
+  short in-persona line ("On it.") the moment it starts, so there is sound while the first model hop
+  runs. The lines are pre-synthesised on the GPU voice once its `/health` answers. If the model then
+  opens with its own acknowledgement, that sentence is dropped, but only when it is nothing more than
+  an acknowledgement ("Sure, your flight is at 6." is kept).
+- **Long searches that report back** (`sabha/web_research.py`, `sabha/scout_jobs.py`). Scout's
+  `extended` depth runs wave after wave (6 by default, up to 8) inside hard budgets (10–15 min, 18
+  queries, 30 pages). It stops early when the critic has enough, when two waves in a row find nothing
+  new, or when a budget runs out, and it records why. It runs detached: Ira gets a receipt at once,
+  at most two run together, cancel keeps what was found, and the owner is told in chat, on the bus
+  and on their phone when it ends.
+- **Running work across Sabha** (`sabha/ira_actions.py`). `studio_list`, `studio_start`,
+  `studio_status` and `studio_stop` over a closed list: long searches, page watches and research
+  runs. Each goes through the same manager as the app's own buttons, so their limits hold for her
+  too, and each step in the walkthrough opens its place (the report, the Research tab).
+- **Her body and hands move like a body** (`web/js/ira_arm.js`, `web/js/ira_avatar.js`,
+  `scripts/avatar_arm_rig.py`, `scripts/gen_avatar_body.py`). The arm is a jointed rig, not a
+  cross-fade between pictures: the forearm is pinned at the elbow and the hand at the wrist, and the
+  wrist travels a curved path up from under the frame into an open, palm-up offer. The forearm
+  shortens on the way (it points at you), the hand turns a moment behind it, the palm lands about
+  55 ms before a stressed syllable (looked ahead in the voice's envelope), overshoots 2–3 px and
+  settles, lifts a little on stressed words while held, and drifts slowly so it never freezes.
+  Companions with crossed arms keep their crossed idle and uncross as they start to talk: the front
+  forearm swings down first, the rear one 90 ms later, the upper arm turns in about the shoulder;
+  they cross again after 8–12 s of quiet. Every change of course is continuous: an arm turned round
+  mid-flight (writing starts, speech returns during a recross, a gesture is asked for again while it
+  lowers) brakes to a stop over about 100 ms and sets off again from rest, instead of reversing in a
+  frame. While she writes a note her arms come down first, then the pad draws her own hand holding the
+  pen, its nib on the end of the line. The art is made on the T4 with
+  SDXL inpainting (only the arm that moves is repainted), then cut into layers with the joints
+  measured on the painting.
+
+## Reviews by Astra
+
+GPT Astra reviewed the code and the art, not just the plan.
+
+- **Code:** 14 findings (acknowledgement echo cases, warming on the cloud voice, gestures with
+  missing art, a reloaded avatar keeping the old hand, cancel and budget edges in long searches).
+  All 14 are fixed and each has a test.
+- **Art, v2:** no pose frame passed. Bodies changed clothes, hands came out as mittens, the neck
+  read as a seam, hair was cut, and the crossed arms showed through mid-blend. Its two best pen
+  hands (Ira, Aria) ship as hand-only rigs. The generator was rebuilt from its notes (v3).
+
+- **Motion spec and review:** Astra wrote the motion spec the rig follows (curves, timings,
+  follow-through, choreography, acceptance checks), then reviewed the rig and said not to ship it:
+  - the crossed sprites kept the frame's painted fade, so the shirt and the hidden sleeve showed
+    through them
+  - the front sprite carried 103 px of the other hand's fingers
+  - the shoulder bend folded the jacket onto itself
+  - the hidden sleeve was a thin straight ribbon
+  - a lift cut short by writing ran to 588°/s and past the end of its path
+  - dense speech never got a gesture
+  - turning reduced motion on mid-gesture did not stop it
+  - a requested gesture fought writing
+  - the pen appeared while her arms were still crossed
+
+  All of these are fixed and each has a test. Its suggested path, a 2 px variation and a contact
+  shadow at the cuff are in.
+
+## Art status
+
+| Companion | Body art | State |
+|---|---|---|
+| Ira | rest torso, presenting hand (76°), crossed forearms, pen hand | jointed arm and uncross live |
+| Aria | pen hand | v5 explain failed (no arm / bare forearm); needs another pass |
+| Zara | four rest torsos | sleeves come out stiff and boxy; not picked |
+| Diya, Chloe, Sora, Maya, Meera, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet) |
+
+How the frames got here: Astra's review of v3 passed none of 13 frames (shoulders moved, gold
+hardware appeared, a seam where the arms began, the hand read as a wave). v5 answers it: one neutral
+rest torso per crossed companion, the presenting hand at 72–80° (Astra's range, three compared),
+feathered colour matching, the hand repainted alone at four times the resolution. Ira's v5 rest and
+explain frames are the first to keep her shoulders, hair and jacket intact.
+
+The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 24 tests):
+- **One speed peak:** the forearm's speed has a single broad peak of 429–475°/s across the lift
+  times (ceiling 520), with the wrist at 581–643 px/s (ceiling 800).
+- **Cut short:** a lift cut short anywhere by writing stays inside both limits and never runs past
+  the held pose.
+- **Edge clearance:** the fingertips stay 18.8 px or more from the frame edge, measured with the
+  hand's real outline at the extremes of the variation (floor 12).
+- **Dense speech:** a stress every 500 ms still gets gestures, each landing 20–110 ms before a stress.
+- **Reduced motion:** turning it on mid-gesture puts the arm down and the arms crossed at once.
+- **Writing:** writing beats a requested gesture.
+- **Recross:** speech during a recross turns it round within the brake.
+
+## Checked in a real browser
+
+The hub with the new UI ran in a browser: the renderer is on the GPU, Ira's pen hand loads from her
+rig, a companion with no pose art ignores the explain gesture instead of blending nothing, and
+switching companions in the middle of a note swaps the pen to the new companion's hand (or the drawn
+pen when she has none). No console errors.
+
+The jointed arm was checked the same way, in the real WebGL renderer, after Astra's fixes:
+- **Uncross:** Ira loads crossed, and a gesture uncrosses her. The front forearm starts at ~160 ms
+  and the rear at ~260 ms; both are down by ~680 ms.
+- **Lift:** the arm sets off at ~700 ms and the palm arrives at ~1.48 s.
+- **Hold and lower:** it holds the requested 1.5 s from arrival, then lowers in ~880 ms.
+- **No jumps:** the largest step in a frame is 0.041 of the path.
+- **Frozen frames:** at points along the lift and the uncross, the crossed state shows no shirt
+  through the forearms, the jacket is not pinched, and the hidden sleeve is a curved sleeve.
+
 ## Not done yet (honest list)
 
-- **Hands.** The painted avatars are head-and-shoulders portraits, and four of them have crossed
-  arms. Real hand movement needs new art: the SDXL-inpainting + 2.5D rig pilot in the plan, which
-  needs the T4 with vLLM stopped. The writing receipt and the glance work today without it, and
-  the same `onWriting` beats will drive a hand when the art lands.
-- **Extended Scout waves** (3+ rounds, background long searches) and **studio actions** (Ira driving
-  other Sabha tabs beyond her existing tools) from the plan.
-- **Browser check.** The new UI pieces (trace chips, pad, glance) are unit-tested against a fake DOM
-  but have not been looked at in a real browser yet.
+- **The jointed arm for the other nine.** See the art status above. Each needs approved frames and
+  its joints measured; Ira's took one GPU run once the generator was right.
+- **A painted transit hand and lighting on the moving arm** (Astra's spec): today the one hand is
+  foreshortened while it travels, and the sleeve keeps its painted light as it turns.
+- **Instant acknowledgement on the T4.** It is built and tested, but not yet re-measured on the box,
+  because the GPU was running SDXL for the art.
 - `tests/test_provision.py` fails on Windows on `main` as well: a subprocess-encoding problem in that
   test, not in this branch.
 
