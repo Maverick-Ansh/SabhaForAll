@@ -590,16 +590,21 @@ def fetch_and_extract(url: str, *, timeout: float = 15.0, max_chars: int = 12000
         url = "https://" + url
     dom = webtools.domain_of(url)
     try:
-        # arXiv links -> prefer clean arXiv HTML directly
+        # arXiv links -> try clean arXiv HTML first; if unavailable/placeholder (<600 chars), cleanly fall back to /abs/{id}
         m = webtools.ARXIV_ID.search(url) if "arxiv.org" in url else None
-        fetch_url = f"https://arxiv.org/html/{m.group(1)}{m.group(2) or ''}" if m else url
-        try:
-            raw, ctype, final, status = _http_get(fetch_url, timeout=timeout)
-        except webtools.WebError:
-            if fetch_url != url:
-                raw, ctype, final, status = _http_get(url, timeout=timeout)
-            else:
-                raise
+        if m:
+            aid = m.group(1) + (m.group(2) or "")
+            raw, ctype, final, status = b"", "", url, 0
+            try:
+                raw, ctype, final, status = _http_get(f"https://arxiv.org/html/{aid}", timeout=timeout)
+                if len(raw) < 1500 or b"No HTML for" in raw or b"HTML is not available" in raw:
+                    raw = b""
+            except webtools.WebError:
+                raw = b""
+            if not raw:
+                raw, ctype, final, status = _http_get(f"https://arxiv.org/abs/{aid}", timeout=timeout)
+        else:
+            raw, ctype, final, status = _http_get(url, timeout=timeout)
         ms = int((time.time() - t0) * 1000)
         if raw[:5] == b"%PDF-" or "pdf" in ctype.lower():
             txt = webtools.tidy(webtools.pdf_to_text(raw))
@@ -997,8 +1002,10 @@ def _prov_openalex(query: str, n: int) -> list[dict]:
 
 
 def _prov_github(query: str, n: int) -> list[dict]:
-    """Zero-key GitHub Public Repository Search API."""
-    url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode({"q": query, "sort": "stars", "per_page": min(n, 8)})
+    """Zero-key GitHub Public Repository Search API (narrowed to 2-3 core tokens for high recall)."""
+    core = _content_terms(query)[:3]
+    q_gh = " ".join(core) or query[:60]
+    url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode({"q": q_gh, "sort": "stars", "per_page": min(n, 8)})
     raw, _, _, _ = _http_get(url, timeout=11, headers={"Accept": "application/vnd.github+json", "User-Agent": "SabhaSearch/1.0"})
     out = []
     for r in json.loads(raw).get("items", []):
@@ -1015,7 +1022,11 @@ def _prov_github(query: str, n: int) -> list[dict]:
 
 def _prov_huggingface(query: str, n: int) -> list[dict]:
     """Zero-key Hugging Face Hub Models API for live open-weight AI models."""
-    url = "https://huggingface.co/api/models?" + urllib.parse.urlencode({"search": query, "sort": "downloads", "direction": "-1", "limit": min(n, 8)})
+    # HF search matches repo/model identifiers, so narrow long natural queries to the primary model token(s)
+    ents = _extract_entities(query)
+    model_toks = [e for e in ents if re.search(r"[a-z]\d|\d[a-z]|qwen|llama|deepseek|mistral|gemma|phi|jepa|mamba|flux|whisper|bge|jina", e, re.I)]
+    q_hf = " ".join((model_toks or ents)[:2]) or query[:40]
+    url = "https://huggingface.co/api/models?" + urllib.parse.urlencode({"search": q_hf, "sort": "downloads", "direction": "-1", "limit": min(n, 8)})
     raw, _, _, _ = _http_get(url, timeout=11, headers={"User-Agent": "SabhaSearch/1.0"})
     out = []
     for m in json.loads(raw):
@@ -1033,8 +1044,9 @@ def _prov_huggingface(query: str, n: int) -> list[dict]:
 
 def _prov_stackexchange(query: str, n: int) -> list[dict]:
     """Zero-key StackOverflow/StackExchange Search API for code & troubleshooting."""
+    q_so = " ".join(_content_terms(query)[:5]) or query[:80]
     url = "https://api.stackexchange.com/2.3/search/advanced?" + urllib.parse.urlencode({
-        "q": query, "order": "desc", "sort": "relevance", "site": "stackoverflow", "pagesize": min(n, 8), "accepted": "True",
+        "q": q_so, "order": "desc", "sort": "relevance", "site": "stackoverflow", "pagesize": min(n, 8),
     })
     raw, _, _, _ = _http_get(url, timeout=11, headers={"User-Agent": "SabhaSearch/1.0"})
     out = []
@@ -1053,6 +1065,27 @@ def _prov_stackexchange(query: str, n: int) -> list[dict]:
             "date": webtools.fmt_date(dt),
         })
     return out[:n]
+
+
+def _prov_wikipedia(query: str, n: int) -> list[dict]:
+    """Zero-key Wikipedia API with Wikimedia-compliant User-Agent so cloud IPs are never 403-blocked."""
+    url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+        {"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": min(n, 8)}
+    )
+    raw, _, _, _ = _http_get(url, timeout=11, headers={"User-Agent": "SabhaSearch/1.0 (https://github.com/Maverick-Ansh/SabhaForAll)"})
+    hits = json.loads(raw).get("query", {}).get("search", [])
+    return [{
+        "title": h["title"] + " (Wikipedia)",
+        "snippet": webtools._strip(h.get("snippet", "")),
+        "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(h["title"].replace(" ", "_")),
+        "date": webtools.fmt_date(h.get("timestamp")),
+    } for h in hits][:n]
+
+
+def _prov_hn(query: str, n: int) -> list[dict]:
+    """Zero-key Algolia Hacker News search narrowed to top 3 core terms for strong recall."""
+    q_hn = " ".join(_content_terms(query)[:3]) or query[:60]
+    return webtools._hn(q_hn, min(n, 6))
 
 
 def _prov_arxiv(query: str, n: int) -> list[dict]:
@@ -1145,12 +1178,12 @@ class DecisionHead:
         elif mh == "news":
             intent = "news_live"
         elif mh == "tech":
-            if _PAPER_RX.search(q):
+            if _TROUBLESHOOT_RX.search(q):
+                intent = "troubleshooting"
+            elif _PAPER_RX.search(q):
                 intent = "research_paper"
             elif _ML_MODEL_RX.search(q):
                 intent = "ml_models"
-            elif _TROUBLESHOOT_RX.search(q):
-                intent = "troubleshooting"
             else:
                 intent = "code_docs"
         else:
@@ -1178,39 +1211,39 @@ class DecisionHead:
         else:
             freshness = "evergreen"
 
-        # Optimal zero-key provider mix & weights per intent
+        # Optimal zero-key provider mix & weights per intent (bing_web + news_rss + direct APIs work reliably on cloud IPs)
         recipes: dict[str, list[tuple[str, float]]] = {
             "shopping": [
-                ("ddg_lite", 1.25), ("bing_web", 1.20), ("yahoo_web", 1.10),
-                ("reddit", 1.05), ("news_rss", 0.70), ("local_index", 0.85),
+                ("bing_web", 1.30), ("news_rss", 1.05), ("ddg_lite", 1.15),
+                ("yahoo_web", 0.95), ("reddit", 1.0), ("local_index", 0.85),
             ],
             "research_paper": [
-                ("arxiv", 1.45), ("openalex", 1.40), ("huggingface", 1.15),
-                ("github", 1.10), ("ddg_lite", 1.05), ("hn", 0.95), ("local_index", 1.05),
+                ("arxiv", 1.45), ("openalex", 1.40), ("bing_web", 1.15),
+                ("huggingface", 1.15), ("github", 1.15), ("hn", 0.95), ("local_index", 1.05),
             ],
             "ml_models": [
-                ("huggingface", 1.45), ("github", 1.35), ("arxiv", 1.25),
-                ("hn", 1.15), ("ddg_lite", 1.10), ("reddit", 0.95), ("news_rss", 0.90), ("local_index", 1.0),
+                ("huggingface", 1.45), ("github", 1.38), ("bing_web", 1.25),
+                ("arxiv", 1.25), ("hn", 1.15), ("news_rss", 0.95), ("ddg_lite", 1.0), ("local_index", 1.0),
             ],
             "code_docs": [
-                ("github", 1.40), ("stackexchange", 1.30), ("ddg_lite", 1.20),
-                ("bing_web", 1.10), ("hn", 0.95), ("local_index", 1.0),
+                ("github", 1.40), ("stackexchange", 1.35), ("bing_web", 1.25),
+                ("ddg_lite", 1.10), ("hn", 0.95), ("local_index", 1.0),
             ],
             "troubleshooting": [
-                ("stackexchange", 1.45), ("github", 1.35), ("ddg_lite", 1.20),
-                ("reddit", 1.05), ("bing_web", 1.0), ("local_index", 0.95),
+                ("stackexchange", 1.48), ("github", 1.38), ("bing_web", 1.25),
+                ("hn", 1.0), ("ddg_lite", 1.05), ("reddit", 1.0), ("local_index", 0.95),
             ],
             "news_live": [
-                ("news_rss", 1.45), ("ddg_lite", 1.15), ("bing_web", 1.10),
-                ("hn", 1.0), ("reddit", 0.95), ("yahoo_web", 0.95),
+                ("news_rss", 1.45), ("bing_web", 1.25), ("hn", 1.05),
+                ("ddg_lite", 1.05), ("reddit", 0.95), ("yahoo_web", 0.90),
             ],
             "factual_entity": [
-                ("wikipedia", 1.40), ("ddg_lite", 1.20), ("bing_web", 1.10),
-                ("openalex", 1.0), ("local_index", 1.05),
+                ("wikipedia", 1.45), ("bing_web", 1.25), ("openalex", 1.05),
+                ("ddg_lite", 1.10), ("local_index", 1.05),
             ],
             "general_web": [
-                ("ddg_lite", 1.20), ("bing_web", 1.15), ("yahoo_web", 1.05),
-                ("wikipedia", 0.95), ("reddit", 0.95), ("hn", 0.90), ("news_rss", 0.85), ("local_index", 1.0),
+                ("bing_web", 1.30), ("wikipedia", 1.05), ("news_rss", 1.00),
+                ("ddg_lite", 1.10), ("hn", 0.95), ("reddit", 0.95), ("local_index", 1.0),
             ],
         }
         return {
@@ -1371,9 +1404,12 @@ class DecisionHead:
         to_fetch = [c for c in scored if c["pre_action"] == "fetch"]
         snippet_only = [c for c in scored if c["pre_action"] == "snippet_only"]
         dropped = [c for c in scored if c["pre_action"] == "drop"]
-        # Safety net: if aggressive triage dropped everything, promote top 3 non-hard-spam candidates
+        # Safety net: if aggressive triage dropped everything, promote top 3 non-hard-spam, non-redirect candidates
         if not to_fetch and (snippet_only or dropped):
-            rescue = [c for c in (snippet_only + dropped) if c["domain"] not in _HARD_LOW_VALUE_DOMAINS][:3]
+            rescue = [
+                c for c in (snippet_only + dropped)
+                if c["domain"] not in _HARD_LOW_VALUE_DOMAINS and "news.google.com/rss/articles/" not in (c.get("url") or "")
+            ][:3]
             for c in rescue:
                 c["pre_action"] = "fetch"
                 c["pre_reasons"] = c["pre_reasons"] + ["safety_rescue"]
@@ -1488,11 +1524,11 @@ class SabhaSearchEngine:
             elif name == "stackexchange":
                 hits = _prov_stackexchange(query, per_engine)
             elif name == "wikipedia":
-                hits = webtools._wikipedia(query, per_engine)
+                hits = _prov_wikipedia(query, per_engine)
             elif name == "reddit":
                 hits = webtools._reddit(query, min(per_engine, 6))
             elif name == "hn":
-                hits = webtools._hn(query, min(per_engine, 6))
+                hits = _prov_hn(query, min(per_engine, 6))
             else:
                 hits = []
             ms = int((time.time() - t0) * 1000)
