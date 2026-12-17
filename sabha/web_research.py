@@ -26,7 +26,7 @@ from aiohttp import web
 
 from . import webtools
 from .codex import _parse_json_obj, _pick_model
-from .search_agent import AutonomousSearchAgent, RetailPriceIntelligence
+from .search_agent import AutonomousSearchAgent, RetailPriceIntelligence, SearchAuditLogger
 from .search_engine import ENGINE_VERSION, NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
 from .talk import ChatError, stream_chat, strip_think
 from .util import ApiError, new_id, now, short
@@ -131,7 +131,7 @@ def _fallback_queries(query: str, mode: str, region: str) -> list[str]:
     return [query.strip()[:100], f"{base} 2025 2026", f"{base} comparison review"]
 
 
-_CONF_RANK = {"serper_shopping": 0, "json_ld": 1, "hydration_json": 2, "microdata": 3, "meta_og": 4, "page_text": 5, "search_snippet": 6}
+_CONF_RANK = {"serper_shopping": 0, "amazon_in_catalog": 1, "flipkart_catalog": 1, "json_ld": 1, "hydration_json": 2, "snapdeal_catalog": 2, "microdata": 3, "meta_og": 4, "page_text": 5, "search_snippet": 6}
 
 
 def merge_offers(offers: list[dict], *, query: str = "", region: str = "") -> list[dict]:
@@ -169,6 +169,7 @@ class WebResearchManager:
         self.home = Path(hub.cfg.data_dir) / "web_research"
         self.home.mkdir(parents=True, exist_ok=True)
         self.engine = default_engine(data_dir=hub.cfg.data_dir)
+        self.audit_log = SearchAuditLogger(Path(hub.cfg.data_dir) / "search_agent.log")
         self.runs: dict[str, dict] = {}
         self._remote: dict[str, dict] = {}
         self._remote_ts: float = 0.0
@@ -700,6 +701,20 @@ class WebResearchManager:
             self._save(rec)
             self.runs[rec["id"]] = rec
             self._cloud_mirror(rec)
+        self.audit_log.log_run(
+            kind="web_scout_report",
+            goal=q,
+            intent=route["intent"],
+            region=region,
+            queries=all_queries,
+            engines=sorted(engines_used),
+            offers=merged_offers,
+            sources=sources,
+            rejected=rejected_audit,
+            elapsed_ms=(time.time() - t0) * 1000.0,
+            report_preview=report,
+            gaps=gaps_checked,
+        )
         return rec
 
     @staticmethod
@@ -811,8 +826,15 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         out = await asyncio.to_thread(agent.research, goal, mode_hint=mode_h, max_hops=max_hops, target_sources=target_sources)
         return web.json_response(out)
 
+    async def agent_log(request):
+        tail_n = max(10, min(2000, int(request.query.get("tail") or 250)))
+        m = mgr(request)
+        txt = await asyncio.to_thread(m.audit_log.tail, tail_n)
+        return web.json_response({"log_file": str(m.audit_log.path), "lines": len(txt.splitlines()), "text": txt})
+
     router.add_get("/api/web-research", list_)
     router.add_get("/api/web-research/engine", engine_status)
+    router.add_get("/api/web-research/agent/log", agent_log)
     router.add_post("/api/web-research/triage", triage_dryrun)
     router.add_post("/api/web-research/batch", batch_search)
     router.add_post("/api/web-research/agent", agent_research)

@@ -183,6 +183,7 @@ _HARD_LOW_VALUE_DOMAINS = frozenset({
     "tiktok.com", "chegg.com", "coursehero.com", "scribd.com", "studocu.com",
     "answers.com", "ask.com", "retailmenot.com", "coupondunia.in", "grabon.in", "cashkaro.com",
     "brainly.in", "brainly.com", "doubtnut.com",
+    "pornhub.com", "xvideos.com", "xnxx.com", "kisskh.co",
 })
 
 _PAYWALL_DOMAINS = frozenset({
@@ -272,6 +273,9 @@ _UA_HEADERS = {
 _PROVIDER_QUOTAS: dict[str, tuple[float, float]] = {
     "bing_rss": (3.0, 12.0),
     "bing_web": (2.0, 8.0),
+    "amazon_in": (0.8, 3.0),      # Polite direct Amazon India catalog search
+    "flipkart": (0.8, 3.0),       # Polite direct Flipkart catalog search
+    "snapdeal": (0.8, 3.0),       # Polite direct Snapdeal catalog search
     "ddg_lite": (1.0, 5.0),
     "ddg_html": (0.8, 4.0),
     "ddg_instant": (6.0, 20.0),
@@ -2161,8 +2165,25 @@ def _unwrap_bing_url(url: str) -> str:
     return url
 
 
+def _filter_poisoned_hits(query: str, hits: list[dict]) -> list[dict]:
+    """Drop cloud-IP search decoy/honeypot batches where almost zero hits overlap any core query token."""
+    if not hits:
+        return []
+    terms = _content_terms(query)
+    if not terms:
+        return hits
+    matched = 0
+    for h in hits:
+        blob = f"{h.get('title', '')} {h.get('snippet', '')} {h.get('url', '')}".lower()
+        if any(t in blob for t in terms):
+            matched += 1
+    if len(hits) >= 3 and (matched / len(hits)) < 0.20:
+        return []
+    return hits
+
+
 def _prov_bing_rss(query: str, n: int) -> list[dict]:
-    """Ultra-light zero-key Bing Web Search RSS XML — ~120ms on cloud IPs, zero heavy HTML parsing."""
+    """Ultra-light zero-key Bing Web Search RSS XML — ~120ms, protected by decoy-honeypot filter."""
     raw, _, _, _ = _http_get(
         "https://www.bing.com/search?" + urllib.parse.urlencode({"q": query, "format": "rss", "setlang": "en"}),
         timeout=10,
@@ -2176,6 +2197,164 @@ def _prov_bing_rss(query: str, n: int) -> list[dict]:
         dt = webtools.fmt_date(item.findtext("pubDate") or "")
         if title and link.startswith("http"):
             out.append({"title": title, "url": link, "snippet": desc[:340], "date": dt})
+        if len(out) >= n:
+            break
+    return _filter_poisoned_hits(query, out)
+
+
+def _prov_amazon_in(query: str, n: int) -> list[dict]:
+    """Direct zero-key Amazon India catalog search (polite, zero CAPTCHA bypass — backs off immediately if gated)."""
+    # Strip shopping boilerplate words ("cheapest", "price", "india", "amazon") for clean catalog search
+    clean_q = re.sub(r"\b(cheapest|lowest|best\s+deal|price|prices|india|amazon\.in|amazon|flipkart|croma|2025|2026|in\s+stock|buy|online|vs|versus)\b", " ", query, flags=re.I)
+    clean_q = " ".join(clean_q.split())[:80] or query[:80]
+    url = "https://www.amazon.in/s?" + urllib.parse.urlencode({"k": clean_q})
+    raw, _, _, _ = _http_get(
+        url, timeout=12, max_bytes=1_600_000,
+        headers={"Accept-Language": "en-IN,en;q=0.9"},
+    )
+    page = raw.decode("utf-8", "replace")
+    if re.search(r"Type the characters you see in this image|Robot Check|validateCaptcha", page[:12000], re.I):
+        raise webtools.WebError("amazon_in_captcha_gate")
+    cards = re.findall(
+        r'data-asin="([A-Z0-9]{10})"[^>]*data-component-type="s-search-result"(.*?)(?=data-component-type="s-search-result"|$)',
+        page, re.S,
+    )
+    out: list[dict] = []
+    seen_asins: set[str] = set()
+    for asin, blk in cards:
+        if asin in seen_asins:
+            continue
+        seen_asins.add(asin)
+        aria = re.search(r'<h2[^>]+aria-label="([^"]+)"', blk)
+        if aria:
+            title = html.unescape(aria.group(1)).strip()
+        else:
+            h2s = re.findall(r'<h2[^>]*>(.*?)</h2>', blk, re.S)
+            title = " ".join(webtools._strip(" ".join(h2s)).split())
+        if not title or len(title) < 4:
+            continue
+        pm = re.search(r'class="a-price-whole"[^>]*>([\d,]+)', blk)
+        mrp_m = re.search(r'class="a-price a-text-price"[^>]*>.*?₹([\d,]+)', blk, re.S)
+        rm = re.search(r'(\d\.\d)\s+out of 5 stars', blk)
+        rc = re.search(r'aria-label="([\d,]+)\s+ratings?"', blk) or re.search(r'class="a-size-base s-underline-text"[^>]*>\(?([\d,]+)\)?', blk)
+        pval = float(pm.group(1).replace(",", "")) if pm else None
+        rating = float(rm.group(1)) if rm else None
+        rcnt = int(rc.group(1).replace(",", "")) if rc else None
+        prod_url = f"https://www.amazon.in/dp/{asin}"
+        sn_bits = [f"Amazon India · ASIN {asin}"]
+        if pval is not None:
+            sn_bits.append(f"₹{int(pval):,}")
+        if mrp_m:
+            sn_bits.append(f"MRP ₹{mrp_m.group(1)}")
+        if rating is not None:
+            sn_bits.append(f"★{rating}" + (f" ({rcnt:,})" if rcnt else ""))
+        offer = {
+            "title": title[:160],
+            "merchant": "Amazon India",
+            "price": pval,
+            "currency": "INR",
+            "price_raw": f"₹{int(pval):,}" if pval is not None else "",
+            "in_stock": pval is not None,
+            "rating": rating,
+            "review_count": rcnt,
+            "asin": asin,
+            "url": prod_url,
+            "verified_via": "amazon_in_catalog",
+        } if pval is not None and pval > 1 else None
+        out.append({
+            "title": f"{title[:140]} — Amazon.in",
+            "url": prod_url,
+            "snippet": " · ".join(sn_bits),
+            "date": "",
+            "offer": offer,
+        })
+        if len(out) >= n:
+            break
+    return out
+
+
+def _prov_flipkart(query: str, n: int) -> list[dict]:
+    """Direct zero-key Flipkart catalog search (polite, zero CAPTCHA bypass — extracts live INR product cards)."""
+    clean_q = re.sub(r"\b(cheapest|lowest|best\s+deal|price|prices|india|amazon\.in|amazon|flipkart|croma|2025|2026|in\s+stock|buy|online|vs|versus)\b", " ", query, flags=re.I)
+    clean_q = " ".join(clean_q.split())[:80] or query[:80]
+    url = "https://www.flipkart.com/search?" + urllib.parse.urlencode({"q": clean_q})
+    raw, _, _, _ = _http_get(
+        url, timeout=12, max_bytes=1_500_000,
+        headers={"Accept-Language": "en-IN,en;q=0.9"},
+    )
+    page = raw.decode("utf-8", "replace")
+    if re.search(r"verify you are human|are you a robot|access denied", page[:8000], re.I):
+        raise webtools.WebError("flipkart_bot_gate")
+    cards = re.findall(r'data-id="([A-Z0-9]{10,20})"(.*?)(?=data-id="[A-Z0-9]{10,20}"|$)', page, re.S)
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for pid, blk in cards:
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        lm = re.search(r'href="(/[^"]+/p/itm[^"]+)"', blk)
+        tm = re.search(r'title="([^"]{6,180})"', blk) or re.search(r'alt="([^"]{6,180})"', blk)
+        pm = re.search(r'₹([\d,]+)', blk)
+        rm = re.search(r'>(\d\.\d)<', blk)
+        title = html.unescape(tm.group(1)).strip() if tm else ""
+        if not title or not lm:
+            continue
+        prod_url = "https://www.flipkart.com" + html.unescape(lm.group(1)).split("&lid=")[0]
+        pval = float(pm.group(1).replace(",", "")) if pm else None
+        rating = float(rm.group(1)) if rm else None
+        sn_bits = ["Flipkart"]
+        if pval is not None:
+            sn_bits.append(f"₹{int(pval):,}")
+        if rating is not None:
+            sn_bits.append(f"★{rating}")
+        offer = {
+            "title": title[:160],
+            "merchant": "Flipkart",
+            "price": pval,
+            "currency": "INR",
+            "price_raw": f"₹{int(pval):,}" if pval is not None else "",
+            "in_stock": pval is not None,
+            "rating": rating,
+            "url": prod_url,
+            "verified_via": "flipkart_catalog",
+        } if pval is not None and pval > 1 else None
+        out.append({
+            "title": f"{title[:140]} — Flipkart",
+            "url": prod_url,
+            "snippet": " · ".join(sn_bits),
+            "date": "",
+            "offer": offer,
+        })
+        if len(out) >= n:
+            break
+    return out
+
+
+def _prov_snapdeal(query: str, n: int) -> list[dict]:
+    """Direct zero-key Snapdeal India catalog search."""
+    clean_q = re.sub(r"\b(cheapest|lowest|best\s+deal|price|prices|india|amazon\.in|amazon|flipkart|croma|2025|2026|in\s+stock|buy|online|vs|versus)\b", " ", query, flags=re.I)
+    clean_q = " ".join(clean_q.split())[:80] or query[:80]
+    url = "https://www.snapdeal.com/search?" + urllib.parse.urlencode({"keyword": clean_q})
+    raw, _, _, _ = _http_get(url, timeout=11, max_bytes=800_000, headers={"Accept-Language": "en-IN,en;q=0.9"})
+    page = raw.decode("utf-8", "replace")
+    out: list[dict] = []
+    for blk in re.split(r'(?=<div[^>]+class="[^"]*product-tuple-listing)', page)[1:]:
+        lm = re.search(r'<a[^>]+href="(https://www\.snapdeal\.com/product/[^"]+)"', blk)
+        tm = re.search(r'class="product-title"[^>]*title="([^"]+)"', blk)
+        pm = re.search(r'class="lfloat product-price"[^>]*>Rs\.\s*([\d,]+)', blk)
+        if not (lm and tm):
+            continue
+        title = html.unescape(tm.group(1)).strip()
+        pval = float(pm.group(1).replace(",", "")) if pm else None
+        offer = {
+            "title": title[:160], "merchant": "Snapdeal", "price": pval, "currency": "INR",
+            "price_raw": f"₹{int(pval):,}" if pval else "", "in_stock": bool(pval),
+            "url": lm.group(1), "verified_via": "snapdeal_catalog",
+        } if pval and pval > 1 else None
+        out.append({
+            "title": f"{title[:140]} — Snapdeal", "url": lm.group(1),
+            "snippet": f"Snapdeal · ₹{int(pval):,}" if pval else "Snapdeal listing", "date": "", "offer": offer,
+        })
         if len(out) >= n:
             break
     return out
@@ -2780,8 +2959,9 @@ class DecisionHead:
         # Optimal 16-provider zero-key mix & weights per intent (bing_rss + direct public APIs lead for cloud resilience!)
         recipes: dict[str, list[tuple[str, float]]] = {
             "shopping": [
-                ("bing_rss", 1.35), ("bing_web", 1.25), ("news_rss", 1.05),
-                ("ddg_lite", 1.10), ("yahoo_web", 0.95), ("reddit", 1.0), ("local_index", 0.85),
+                ("amazon_in", 1.55), ("flipkart", 1.50), ("bing_rss", 1.30), ("bing_web", 1.22),
+                ("news_rss", 1.05), ("snapdeal", 1.00), ("ddg_lite", 1.05), ("yahoo_web", 0.90),
+                ("reddit", 0.95), ("local_index", 0.85),
             ],
             "research_paper": [
                 ("arxiv", 1.45), ("openalex", 1.42), ("crossref", 1.30), ("bing_rss", 1.20),
@@ -3176,6 +3356,12 @@ class SabhaSearchEngine:
                 return self.index.search_fts(query, limit=per_engine, max_age_s=ttl)
             if name == "bing_rss":
                 hits = _prov_bing_rss(query, per_engine)
+            elif name == "amazon_in":
+                hits = _prov_amazon_in(query, per_engine)
+            elif name == "flipkart":
+                hits = _prov_flipkart(query, per_engine)
+            elif name == "snapdeal":
+                hits = _prov_snapdeal(query, per_engine)
             elif name == "ddg_lite":
                 hits = _prov_ddg_lite(query, per_engine)
             elif name == "ddg_html":
@@ -3183,7 +3369,7 @@ class SabhaSearchEngine:
             elif name == "ddg_instant":
                 hits = _prov_ddg_instant(query, per_engine)
             elif name == "bing_web":
-                hits = webtools._bing(query, per_engine)
+                hits = _filter_poisoned_hits(query, webtools._bing(query, per_engine))
             elif name == "yahoo_web":
                 hits = _prov_yahoo(query, per_engine)
             elif name == "news_rss":
@@ -3270,6 +3456,8 @@ class SabhaSearchEngine:
                 for kname, kkey, kfn in keyed[:1]:
                     tasks.append((kname, q, 1.30, lambda _q=q, _k=kkey, _fn=kfn: _fn(_q, per_engine, _k)))
                 for pname, weight in providers:
+                    if pname in ("amazon_in", "flipkart", "snapdeal") and qi >= 2:
+                        continue
                     if pname in ("local_index", "wikipedia", "wikidata", "ddg_instant", "reddit", "hn", "huggingface", "stackexchange", "openalex", "crossref", "pypi") and qi >= 2:
                         continue
                     if pname in ("yahoo_web", "news_rss", "bing_web") and qi >= 3:

@@ -22,9 +22,12 @@ Built directly on top of `sabha-inhouse-v3` (100% zero-key, zero CAPTCHA bypass)
 """
 from __future__ import annotations
 
+import os
 import re
 import statistics
+import threading
 import time
+from pathlib import Path
 from typing import Callable
 
 from . import search_engine as se
@@ -62,13 +65,124 @@ _MERCHANT_ALIASES = {
 
 _VERIFY_RANK = {
     "serper_shopping": 0,
+    "amazon_in_catalog": 1,
+    "flipkart_catalog": 1,
     "json_ld": 1,
     "hydration_json": 2,
+    "snapdeal_catalog": 2,
     "microdata": 3,
     "meta_og": 4,
     "page_text": 5,
     "search_snippet": 6,
 }
+
+# ---------------------------------------------------------------- Rotating Human-Readable Search Audit Log
+
+_LOG_LOCK = threading.Lock()
+
+
+class SearchAuditLogger:
+    """Appends clean, human-readable audit trails of every search (queries, providers, products, verdicts, report)."""
+
+    def __init__(self, log_path: str | Path, *, max_bytes: int = 10 * 1024 * 1024):
+        self.path = Path(log_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = max_bytes
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+                bak = self.path.with_suffix(".log.1")
+                if bak.exists():
+                    bak.unlink()
+                self.path.replace(bak)
+        except OSError:
+            pass
+
+    def log_run(
+        self,
+        *,
+        kind: str,
+        goal: str,
+        intent: str,
+        region: str,
+        queries: list[str],
+        engines: list[str],
+        offers: list[dict],
+        dropped_accessories: int = 0,
+        dropped_outliers: int = 0,
+        sources: list[dict],
+        rejected: list[dict],
+        elapsed_ms: float = 0.0,
+        confidence: int | None = None,
+        report_preview: str = "",
+        gaps: list[str] | None = None,
+    ) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        lines = [
+            "=" * 88,
+            f"[{ts}] {kind.upper()} | Goal: {goal}",
+            f"  Intent: {intent} | Region: {region or 'global'} | Elapsed: {elapsed_ms:.1f}ms"
+            + (f" | Confidence: {confidence}%" if confidence is not None else ""),
+            f"  Providers answered ({len(engines)}): {', '.join(engines) or '(none)'}",
+            f"  Queries searched ({len(queries)}):",
+        ]
+        for i, q in enumerate(queries, 1):
+            lines.append(f"    Q{i}: {q}")
+        if gaps:
+            lines.append("  Gap-fill checks:")
+            for g in gaps:
+                lines.append(f"    - {g}")
+        lines.append(
+            f"  Products / Offers found ({len(offers)} kept | {dropped_accessories} accessories filtered | {dropped_outliers} outliers filtered):"
+        )
+        if offers:
+            for i, o in enumerate(offers[:20], 1):
+                rat = f" ★{o['rating']}" if o.get("rating") else ""
+                rc = f" ({o['review_count']:,})" if o.get("review_count") else ""
+                lines.append(
+                    f"    P{i:02d} [{o.get('merchant','?'):16s}] {str(o.get('price_raw') or o.get('price')):12s}"
+                    f" | via={o.get('verified_via','?'):17s}{rat}{rc} | {str(o.get('title',''))[:72]}"
+                )
+                if o.get("url"):
+                    lines.append(f"        URL: {o['url']}")
+        else:
+            lines.append("    (none)")
+        lines.append(f"  Verified Sources kept ({len(sources)}):")
+        for i, s in enumerate(sources[:12], 1):
+            lines.append(
+                f"    S{i:02d} [{s.get('domain','?'):22s}] util={s.get('utility','?')} ({s.get('verdict','?')}, via={s.get('via','?')}) | {str(s.get('title',''))[:68]}"
+            )
+            if s.get("url"):
+                lines.append(f"        URL: {s['url']}")
+        if rejected:
+            lines.append(f"  Rejected / Blocked / Useless ({len(rejected)}):")
+            for r in rejected[:12]:
+                lines.append(
+                    f"    X   [{r.get('domain','?'):22s}] stage={r.get('stage','?')} reason={r.get('reason','?')} | {str(r.get('url',''))[:80]}"
+                )
+        if report_preview:
+            lines.append("  Report preview:")
+            for rl in report_preview.strip().splitlines()[:18]:
+                lines.append(f"    | {rl[:140]}")
+        lines.append("")
+        block = "\n".join(lines) + "\n"
+        with _LOG_LOCK:
+            self._rotate_if_needed()
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(block)
+            except OSError:
+                pass
+
+    def tail(self, max_lines: int = 200) -> str:
+        if not self.path.exists():
+            return ""
+        try:
+            txt = self.path.read_text("utf-8", errors="replace")
+            return "\n".join(txt.splitlines()[-max_lines:])
+        except OSError:
+            return ""
 
 _COMPARE_SPLIT_RX = re.compile(r"\b(?:vs\.?|versus|compared\s+to|or)\b", re.I)
 _MD_TABLE_RX = re.compile(r"(?:^\|[^\n]+\|\n\|[\s:\-|]+\|\n(?:\|[^\n]+\|\n?)+)", re.M)
@@ -141,13 +255,64 @@ class RetailPriceIntelligence:
         if not cleaned:
             return {"offers": [], "dropped_accessories": dropped_acc, "dropped_outliers": 0, "summary": None}
 
+        # Compute query-to-title model/SKU match score so sponsored/lookalike models (e.g. WH-CH520 when searching WH-1000XM5)
+        # never hijack the lowest-price winner when exact-model listings exist!
+        q_sku_toks = [
+            t for t in se._tokens(query)
+            if len(t) >= 2 and t not in se._STOP and t not in (
+                "price", "prices", "cheapest", "lowest", "deal", "deals", "buy", "online",
+                "india", "usa", "amazon", "flipkart", "croma", "snapdeal", "best", "in", "stock",
+                "headphones", "headphone", "earbuds", "phone", "smartphone", "laptop", "mouse",
+                "keyboard", "monitor", "watch", "tablet", "tv", "camera", "speaker", "gpu",
+            )
+        ]
+        # Strongly distinctive model tokens (contain digits or hyphens like wh-1000xm5, 16, m4, 3s, s25, 128gb)
+        key_skus = [t for t in q_sku_toks if re.search(r"\d", t)] or q_sku_toks[:2]
+
+        def _title_sku_score(title_s: str) -> tuple[bool, float]:
+            tlow = (title_s or "").lower()
+            t_compact = re.sub(r"[\s_-]+", "", tlow)
+            if not q_sku_toks:
+                return True, 1.0
+            hits = 0
+            for t in q_sku_toks:
+                tc = re.sub(r"[\s_-]+", "", t)
+                if t in tlow or (len(tc) >= 3 and tc in t_compact):
+                    hits += 1
+            sku_hits = 0
+            for t in key_skus:
+                tc = re.sub(r"[\s_-]+", "", t)
+                if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", tlow) or (len(tc) >= 4 and tc in t_compact):
+                    sku_hits += 1
+            exact = (sku_hits == len(key_skus)) if key_skus else (hits >= max(1, len(q_sku_toks) // 2))
+            return exact, hits / max(1, len(q_sku_toks))
+
+        for x in cleaned:
+            is_ex, cov = _title_sku_score(x.get("title") or "")
+            x["_exact_model"] = is_ex
+            x["entity_match"] = round(cov, 2)
+
+        # If we found exact-model offers (e.g. actual WH-1000XM5 / iPhone 16 / MacBook M4 / MX Master 3S),
+        # drop wrong-model lookalikes BEFORE computing median/lowest price!
+        exact_only = [x for x in cleaned if x["_exact_model"]]
+        dropped_wrong = 0
+        if exact_only:
+            dropped_wrong = len(cleaned) - len(exact_only)
+            cleaned = exact_only
+        else:
+            # Otherwise keep only items matching at least 1 core model token if available
+            partial = [x for x in cleaned if x["entity_match"] >= 0.35]
+            if partial:
+                dropped_wrong = len(cleaned) - len(partial)
+                cleaned = partial
+
         # Group by currency and apply median-cluster outlier guard per currency
         by_cur: dict[str, list[dict]] = {}
         for o in cleaned:
             by_cur.setdefault(o["currency"] or "UNK", []).append(o)
 
         kept: list[dict] = []
-        dropped_out = 0
+        dropped_out = dropped_wrong
         for cur, group in by_cur.items():
             prices = [x["price"] for x in group]
             med = statistics.median(prices) if len(prices) >= 3 else 0.0
@@ -156,10 +321,7 @@ class RetailPriceIntelligence:
                 if med > 0 and (x["price"] < med * 0.25 or x["price"] > med * 4.5):
                     dropped_out += 1
                     continue
-                # Slight title-entity match score for tie-breaking
-                tlow = (x.get("title") or "").lower()
-                ent_hit = sum(1 for e in q_entities if e in tlow) / max(1, len(q_entities))
-                x["entity_match"] = round(ent_hit, 2)
+                x.pop("_exact_model", None)
                 kept.append(x)
 
         # Deduplicate by (merchant, currency, rounded price), keeping highest verification confidence
@@ -313,8 +475,10 @@ class AutonomousSearchAgent:
       Retail Price Intelligence + Cross-Source Evidence Graph + Confidence Score.
     """
 
-    def __init__(self, engine: se.SabhaSearchEngine):
+    def __init__(self, engine: se.SabhaSearchEngine, log_path: str | Path | None = None):
         self.engine = engine
+        default_log = Path(engine.index.path).parent / "search_agent.log"
+        self.audit_log = SearchAuditLogger(log_path or default_log)
 
     @staticmethod
     def detect_region(query: str) -> str:
@@ -513,8 +677,7 @@ class AutonomousSearchAgent:
             ),
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-
-        return {
+        out = {
             "engine": se.ENGINE_VERSION,
             "goal": goal,
             "intent": intent,
@@ -546,5 +709,23 @@ class AutonomousSearchAgent:
                 "pre_dropped": pre_dropped,
                 "post_rejected": len(rejected_all),
                 "elapsed_ms": elapsed_ms,
+                "log_file": str(self.audit_log.path),
             },
         }
+        self.audit_log.log_run(
+            kind="autonomous_agent",
+            goal=goal,
+            intent=intent,
+            region=region,
+            queries=queries_run,
+            engines=sorted(engines_used),
+            offers=price_intel["offers"],
+            dropped_accessories=price_intel["dropped_accessories"],
+            dropped_outliers=price_intel["dropped_outliers"],
+            sources=out["sources"],
+            rejected=rejected_all,
+            elapsed_ms=elapsed_ms,
+            confidence=out["confidence"],
+            gaps=gaps_checked,
+        )
+        return out
