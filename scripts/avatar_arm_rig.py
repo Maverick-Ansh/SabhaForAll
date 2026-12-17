@@ -49,6 +49,26 @@ ARM = {
         "ctrl": ((-110, -10), (-23, 110)),
     },
 }
+ARM["aria"] = {
+    # measured on v5e explain_0 (strength 0.72, seed 7). The cuff's near rim is a U, from (88, 376) down to
+    # (100, 392) and up to (119, 366): the skin inside it is her wrist coming out of the sleeve, so the hand's
+    # outline and the forearm's meet along it, and the wrist joint is the middle of the opening
+    "elbow": (138, 462),
+    "wrist": (104, 380),
+    "fore": [(84, 376), (89, 387), (98, 394), (107, 392), (115, 385), (120, 374), (122, 360), (127, 372), (133, 392),
+             (142, 415), (150, 438), (156, 458), (152, 474), (138, 480), (126, 474), (118, 456), (108, 433), (98, 410),
+             (90, 396), (85, 386)],
+    "hand_box": (24, 310, 126, 396),
+    "hand_poly": [(30, 340), (45, 321), (60, 321), (82, 333), (106, 339), (122, 348), (121, 362), (118, 374),
+                  (113, 383), (106, 390), (99, 393), (92, 388), (87, 379), (70, 373), (45, 365), (29, 356)],
+    "tilt": 56.0,  # wrist to fingers (from 50 to the hand's middle, 55 to the fingertips; the palm's long axis is 75)
+    # her forearm is shorter than Ira's (89 px to 121) and swings through 157 degrees, so the middle points are
+    # fitted (least squares) to a path whose angle about the elbow advances evenly while its length dips 50 px
+    # mid-lift (the forearm toward the camera): the turn then has one broad peak, 388-478 deg/s with the
+    # motion's variation (ceiling 520), the wrist at 380-420 px/s
+    "ctrl": ((-68, 15), (-21, 88)),
+    "clean_matte": True,
+}
 HANG = 1.15        # hanging forearm length over the held one: the held forearm leans toward the camera
 FINGER_GAP = 12    # px the fingertips keep from the left edge whenever they are above the fade
 FADE_TOP = 425     # the stage fades the body out from here to the bottom of the frame
@@ -141,6 +161,10 @@ def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
     x0, y0, x1, y1 = spec["hand_box"]
     box = np.zeros_like(a)
     box[y0:y1, x0:x1] = 1
+    if spec.get("hand_poly"):
+        # a jacket close to her skin (Aria's camel) passes the colour test too: the hand is also kept to its
+        # outline, which ends at the cuff
+        box = box * (g._grow(_poly(spec["hand_poly"]), 2) > 0.5)
     hard = (np.clip((36 - dist) / 12, 0, 1) * a * box) > 0.35
     hard = ndimage.binary_fill_holes(ndimage.binary_closing(hard, iterations=2))
     lab, n = ndimage.label(hard)
@@ -153,12 +177,20 @@ def cut(av: str, explain: Image.Image, base: Image.Image) -> dict:
     best = min(near, key=lambda i: np.min(np.hypot(*(np.argwhere(lab == i)[:, ::-1] - (wx, wy)).T)))
     hand = lab == best
     inner_h = ndimage.binary_erosion(hand, iterations=2)
-    hand_a = a * g._soft(ndimage.binary_erosion(hand, iterations=1).astype(np.float32), 0.7)
+    if spec.get("clean_matte"):
+        # the generated frame's matte is dotted round the hand: its edge from the mask, not from that alpha
+        # and the wrist carries on a few px under the cuff, so no gap opens at the cuff when the hand turns
+        under_cuff = ndimage.binary_dilation(hand, iterations=4) & (_poly(spec["fore"]) > 0.5)
+        hand_a = g._soft((ndimage.binary_erosion(hand & (a > 0.5), iterations=1) | under_cuff).astype(np.float32), 0.8)
+    else:
+        hand_a = a * g._soft(ndimage.binary_erosion(hand, iterations=1).astype(np.float32), 0.7)
 
     # the forearm: the measured outline and a round elbow cap that turns into itself
     sleeve_w = 2 * np.min([math.dist(spec["elbow"], p) for p in spec["fore"][6:]])
     fore_m = np.maximum(_poly(spec["fore"]), _disc(spec["elbow"], 0.48 * sleeve_w))
-    fore_m = g._soft(fore_m, 1.0) * (1 - hand.astype(np.float32) * 0.0)
+    # with clean_matte the forearm leaves the wrist's skin to the hand (it showed as a pale ring round the cuff
+    # once the hand turned against it); Ira's layers were cut without it
+    fore_m = g._soft(fore_m, 1.0) * (1 - g._soft(hand.astype(np.float32), 0.7) * (1.0 if spec.get("clean_matte") else 0.0))
     fore_a = a * fore_m
     inner_f = ndimage.binary_erosion((fore_m > 0.5) & (a > 0.97), iterations=2)
 
@@ -587,6 +619,22 @@ def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
     return out * (fade_at(L["fade"], yy) * stage_fade(yy))[..., None]
 
 
+def fade_ok(fade) -> bool:
+    """The page's own test of a baked fade (fadeOk in web/js/ira_arm.js): f(t) = 1 + c1 t + c2 t^2 + c3 t^3
+    stays in [-0.05, 1.01] and never rises more than 0.005 above the lowest value above it."""
+    y0, c1, c2, c3 = fade
+    if y0 >= 512:
+        return True
+    lo = 1.0
+    for i in range(65):
+        t = i / 64
+        f = 1 + t * (c1 + t * (c2 + t * c3))
+        if not (-0.05 <= f <= 1.01) or f > lo + 0.005:
+            return False
+        lo = min(lo, f)
+    return True
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--assets", default="web/assets/ira")
@@ -602,6 +650,24 @@ def main() -> None:
     gap = clearance(av, layers, offsets=EXTREMES)
     print(f"{av}: fingertip clearance over the lift {clearance(av, layers):.1f} px nominal, {gap:.1f} px at the "
           f"motion's extremes (need {FINGER_GAP})")
+    # every check before anything is written (the preview included), so a refused cut leaves no output that
+    # looks like an accepted one
+    refused = None
+    if gap < FINGER_GAP:
+        refused = f"{av}: the fingertips come within {gap:.1f} px of the edge; move the path's middle points"
+    elif not fade_ok(layers["fade"]):
+        refused = f"{av}: the baked fade {layers['fade']} brightens lower down or leaves [0, 1]; the page would refuse it"
+    C = None
+    if refused is None and a.idle and av in CROSS:
+        C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
+        up = CROSS[av]["upper"]
+        folds = bend_folds(up, math.radians(up["turn"]))
+        holes = sleeve_holes(av, C)
+        print(f"{av}: the shoulder bend folds {folds} px; {holes} px of the crossed sleeve are covered by neither forearm")
+        if folds:
+            refused = f"{av}: the shoulder bend folds the plate onto itself; widen upper.width"
+        elif holes:
+            refused = f"{av}: the plate shows through the crossed sleeve; check rear.tube and the masks"
     if a.preview:
         steps = [0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 1.0]
         tiles = []
@@ -616,22 +682,12 @@ def main() -> None:
         sheet = Image.new("RGB", (320 * len(tiles), 352))
         for i, t in enumerate(tiles):
             sheet.paste(t, (320 * i, 0))
-        sheet.save(a.preview, quality=90)
-        print("preview", a.preview)
-    if gap < FINGER_GAP:
-        raise SystemExit(f"{av}: the fingertips come within {gap:.1f} px of the edge; move the path's middle points")
-    C = None
-    if a.idle and av in CROSS:
-        # every check before anything is written, so a refused cut leaves the assets as they were
-        C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
-        up = CROSS[av]["upper"]
-        folds = bend_folds(up, math.radians(up["turn"]))
-        holes = sleeve_holes(av, C)
-        print(f"{av}: the shoulder bend folds {folds} px; {holes} px of the crossed sleeve are covered by neither forearm")
-        if folds:
-            raise SystemExit(f"{av}: the shoulder bend folds the plate onto itself; widen upper.width")
-        if holes:
-            raise SystemExit(f"{av}: the plate shows through the crossed sleeve; check rear.tube and the masks")
+        # a refused cut's sheet is kept for diagnosis, under a name that says so
+        out = a.preview if refused is None else "{0}.rejected{1}".format(*os.path.splitext(a.preview))
+        sheet.save(out, quality=90)
+        print("preview", out)
+    if refused:
+        raise SystemExit(refused)
     if a.write:
         dst = os.path.join(a.assets, av, "body", "v1")
         os.makedirs(dst, exist_ok=True)

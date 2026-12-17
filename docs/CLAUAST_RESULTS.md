@@ -149,12 +149,34 @@ GPT Astra reviewed the code and the art, not just the plan.
   wide). Two more seams found on the way are gone too: the edge clean-up lightened the shadow round the
   tucked hand into a pale rim, and the front forearm carried a strip of the shadow it casts on her jacket.
 
+- **Third review:** Astra passed the art (one continuous sleeve; a faint highlight and a 1 px edge,
+  neither blocking) and held the release, narrowly, on:
+  - the pen over crossed arms: with the rig 850 ms late the pen came in at 1400 ms (the wait timed out
+    and brought it anyway) with the arms open at 1655 ms; and switching Aria to Ira mid-note showed
+    Ira writing with her arms crossed
+  - two bugs in the browser voice that takes over when a clip fails: clauses already fetched ahead
+    were lost, and a clause pushed during the hand-over was spoken over the audio still playing (the
+    session's end then cut that audio's gain)
+  - smaller ones: a 1 ms floor on the brake still let an arm a hair from the bottom run under it
+    (8 frames "lowering" at 0), the fade check let a slow rise through, and the rig script saved its
+    preview before its checks
+
+  All are fixed, each with a test that fails on the old code. The pen is now asked for before every
+  stroke and when the hand changes. Hands taken back mid-line take the pen with them, and the line
+  waits. A wait that times out completes the line without the pen, so the pen is never drawn over
+  arms that are not free. The speech engine moved to its own module (`web/js/ira_speech.js`). It keeps a
+  cursor of the first clause not yet on the audio clock, and it holds the browser voice, and the
+  session's end, until the audio already scheduled has played. A synthesis call that throws counts as
+  an error, and an utterance that both errors and ends moves on once. The brake has no floor, the fade
+  check compares each sample with the lowest above it (the rig script uses the same rule), and a
+  refused cut's preview is saved as `.rejected`.
+
 ## Art status
 
 | Companion | Body art | State |
 |---|---|---|
 | Ira | rest torso, presenting hand (76°), crossed forearms, pen hand | jointed arm and uncross live |
-| Aria | pen hand | v5 explain painted a bare forearm (her camel jacket is close to her skin); the guide now paints a darker sleeve and a cuff band, and the sleeve comes out continuous |
+| Aria | rest torso, presenting hand, pen hand | jointed arm live. Her v5 explain (seed 7) keeps the camel sleeve continuous; the hand is cut with its own outline (the jacket is close to her skin) and tucked 4 px under the cuff, so the joint shows no pale ring or gap |
 | Meera | pen hand | |
 | Zara | four rest torsos | sleeves come out stiff and boxy; not picked |
 | Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless |
@@ -165,9 +187,12 @@ rest torso per crossed companion, the presenting hand at 72–80° (Astra's rang
 feathered colour matching, the hand repainted alone at four times the resolution. Ira's v5 rest and
 explain frames are the first to keep her shoulders, hair and jacket intact.
 
-The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 26 tests):
+The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 29 tests):
 - **One speed peak:** the forearm's speed has a single broad peak of 429–475°/s across the lift
-  times (ceiling 520), with the wrist at 581–643 px/s (ceiling 800).
+  times (ceiling 520), with the wrist at 581–643 px/s (ceiling 800). Aria's shorter forearm swings
+  through 157°, so her path's middle points are fitted to one whose angle advances evenly: 388–478°/s,
+  wrist 380–420 px/s, fingertips 15 px or more from the edge. Every companion with an arm rig is held
+  to the same limits.
 - **Cut short:** a lift cut short anywhere by writing stays inside both limits and never runs past
   the held pose.
 - **Edge clearance:** the fingertips stay 18.8 px or more from the frame edge, measured with the
@@ -181,6 +206,16 @@ The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 26 test
   already making is never planned past its end).
 - **Speech while held:** in the clearance runs most seeds gesture while she talks and ride stressed
   words with accents, so the speech part is really exercised.
+- **No overrun at the end:** a gesture asked for a hair above the bottom, then writing, across 1,554
+  timings: at most the one closing frame at 0 (Astra's case had 8).
+- **Fades:** every rig's baked fade passes the page's check; one that brightens slowly lower down
+  does not.
+
+The note pad (`tests/ira_body.test.mjs`) checks every 10 ms that a pen is on the pad only while her
+hands are free, on a slow load and through a companion switch mid-note. The speech engine
+(`tests/ira_speech.test.mjs`, 7 tests) runs against a fake audio clock and a fake browser voice. It
+checks the hand-over order with clauses fetched ahead, a push during the hand-over, no audio context
+(none, or autoplay blocked), synthesis errors and stops; the engine before the fix fails 4 of the 7.
 
 ## Checked in a real browser
 
@@ -205,10 +240,22 @@ WebGL on SwiftShader (the CPU); the NVIDIA GPU stayed at 0 % and 0 MiB throughou
   936 ms, after both arms are down (911 ms). Aria, with no arm rig, gets it at 211 ms.
 - **Browser voice after a failed clip:** the first clause plays as audio, the next fails over to the
   browser voice. Before the fix her arm never rose on its word beats; now it rises and holds.
+- **After the third review:**
+  - **Slow load:** with Ira's rig held back 850 ms and a note asked for on the first frame, no pen
+    shows over crossed arms in any sample. Her arms open at about 2.0 s under SwiftShader, and the
+    line is completed without the pen.
+  - **Switch mid-note:** Aria is writing and is switched to Ira. Aria's pen leaves in the same sample
+    Ira appears (4.37 s), and no stroke is written while Ira's arms are crossed. Ira's arms open at
+    6.25 s, her own hand brings the pen back 15 ms later, and the line finishes.
+  - **Clause fails:** with clause 2 failing and one more pushed during the hand-over, the browser
+    voice starts only after the 1.6 s clip has played. It speaks all four remaining clauses in order,
+    and the session then ends.
+  - **Aria's arm:** her arm runs raising, held, lowering, down, and arrives in about 0.85–0.97 s. Read
+    back from the canvas at rest, mid-lift and at the top, her hand comes out of the cuff cleanly.
 
 ## Not done yet (honest list)
 
-- **The jointed arm for the other nine.** See the art status above. Each needs approved frames and
+- **The jointed arm for the other eight.** See the art status above. Each needs approved frames and
   its joints measured; Ira's took one GPU run once the generator was right.
 - **A painted transit hand and lighting on the moving arm** (Astra's spec): today the one hand is
   foreshortened while it travels, and the sleeve keeps its painted light as it turns.

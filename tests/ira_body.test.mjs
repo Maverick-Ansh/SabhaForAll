@@ -1,6 +1,6 @@
 // Writing receipt tests (no browser): node tests/ira_body.test.mjs
 import assert from 'node:assert/strict';
-import { GESTURE_MOODS, createGestures, createNotePad, padText, planStrokes } from '../web/js/ira_body.js';
+import { GESTURE_MOODS, READY_WAIT, createGestures, createNotePad, padText, planStrokes } from '../web/js/ira_body.js';
 
 let failed = 0;
 const queue = [];
@@ -398,13 +398,102 @@ test('the pen waits for her hands to be free: arms uncrossed and the presenting 
   await timers.advance(3200);
   await done;
   assert.equal(el.querySelectorAll('.ira-pad-ink')[0].textContent, 'likes oat milk');
-  // hands never free (a stuck rig): it writes anyway after READY_WAIT
+  // hands never free (a stuck rig): after READY_WAIT the line is completed, without the pen
   const host2 = new Node_('div');
-  const pad2 = createNotePad(host2, { timers, ready: () => false });
+  const beats2 = [];
+  const pad2 = createNotePad(host2, { timers, ready: () => false, onWriting: (s) => beats2.push(s) });
   const done2 = pad2.write('ok then');
-  await timers.advance(1500);
-  assert.equal(host2.children[0].querySelectorAll('.ira-pad-pen').length, 1, 'it does not wait for ever');
-  await timers.advance(3000);
+  await timers.advance(READY_WAIT + 100);
+  assert.equal(host2.children[0].querySelectorAll('.ira-pad-ink')[0].textContent, 'ok then', 'it does not wait for ever');
+  assert.equal(host2.children[0].querySelectorAll('.ira-pad-pen').length, 0, 'and never draws the pen over arms that are not free');
+  assert.equal(beats2.at(-1)?.writing, false);
+  await timers.advance(400);
+  await done2;
+});
+
+const settle = async () => {
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+};
+// Steps the pad 10 ms at a time and checks, on every step, that a pen (or her hand) is on the pad only
+// while her hands are free.
+async function watchPen(timers, el, free, ms, seen = { pen: 0, freeLate: 0 }) {
+  for (let t = 0; t < ms; t += 10) {
+    await timers.advance(10);
+    const pens = el.querySelectorAll('.ira-pad-pen').length; // her hand is a .ira-pad-pen too
+    assert.ok(pens <= 1, 'one pen at most');
+    if (pens) {
+      seen.pen++;
+      assert.ok(free(), 'a pen only while her hands are free');
+    }
+  }
+  return seen;
+}
+
+test('a slow body load: the pen never comes in before her arms are free', async () => {
+  // her rig arrives late, so her crossed arms open late: at 900 ms (inside the wait), or at 1655 ms, after it
+  for (const openAt of [900, 1655]) {
+    const host = new Node_('div');
+    const timers = fakeTimers();
+    let now = 0;
+    const free = () => now >= openAt;
+    const spec = { url: 'assets/ira/ira/body/v1/hand_pen.webp', size: [200, 160], tip: [20, 150] };
+    const pad = createNotePad(host, { timers, ready: free, hand: () => spec });
+    const done = pad.write('likes oat milk');
+    await settle(); // the note starts on the write queue's next turn
+    const el = host.children[0];
+    const ink = () => el.querySelectorAll('.ira-pad-ink')[0].textContent;
+    for (let t = 0; t < 4000; t += 10) {
+      now += 10;
+      await watchPen(timers, el, free, 10);
+      if (!free()) assert.ok(ink() === '' || ink() === 'likes oat milk', `${openAt}: no stroke before her hands are free`);
+    }
+    await done;
+    assert.equal(ink(), 'likes oat milk');
+    assert.equal(el.querySelectorAll('.ira-pad-pen').length, 0, 'the pen is lifted at the end');
+  }
+});
+
+test('switching companion mid-note: the pen leaves with her hands and the new companion picks it up once hers are free', async () => {
+  const host = new Node_('div');
+  const timers = fakeTimers();
+  let free = true,
+    spec = { url: 'assets/ira/aria/body/v1/hand_pen.webp', size: [200, 160], tip: [20, 150] };
+  const pad = createNotePad(host, { timers, ready: () => free, hand: () => spec });
+  const done = pad.write('prefers early morning meetings');
+  await settle();
+  const el = host.children[0];
+  const ink = () => el.querySelectorAll('.ira-pad-ink')[0].textContent;
+  await watchPen(timers, el, () => free, 900);
+  const before = ink();
+  assert.ok(before.length > 0 && before.length < 'prefers early morning meetings'.length, 'part written');
+  // the swap: her hands are not free (the new companion's arms are crossed) and the art changes
+  free = false;
+  spec = { url: 'assets/ira/ira/body/v1/hand_pen.webp', size: [180, 180], tip: [10, 170] };
+  pad.refreshHand();
+  assert.equal(el.querySelectorAll('.ira-pad-hand').length, 0, 'the old hand leaves at once');
+  await watchPen(timers, el, () => free, 700);
+  assert.equal(ink(), before, 'no strokes while her hands are taken');
+  free = true;
+  await watchPen(timers, el, () => free, 300);
+  const hands = el.querySelectorAll('.ira-pad-hand');
+  assert.equal(hands.length, 1, 'the pen is back');
+  assert.equal(hands[0].children[0].src, spec.url, 'in the new companion\'s hand');
+  await watchPen(timers, el, () => free, 3500);
+  await done;
+  assert.equal(ink(), 'prefers early morning meetings');
+  // and if they never come free, the rest of the line is completed without the pen
+  const host2 = new Node_('div');
+  let free2 = true;
+  const pad2 = createNotePad(host2, { timers, ready: () => free2, hand: () => spec });
+  const done2 = pad2.write('prefers early morning meetings');
+  await settle();
+  const el2 = host2.children[0];
+  await watchPen(timers, el2, () => free2, 900);
+  free2 = false;
+  pad2.refreshHand();
+  await watchPen(timers, el2, () => free2, READY_WAIT + 600);
+  assert.equal(el2.querySelectorAll('.ira-pad-ink')[0].textContent, 'prefers early morning meetings');
+  await timers.advance(400);
   await done2;
 });
 

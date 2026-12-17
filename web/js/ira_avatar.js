@@ -9,7 +9,8 @@
 
 import { createDirector } from './ira_director.js';
 import { createGestures, createNotePad, GESTURE_MOODS } from './ira_body.js';
-import { createArm, armPose, stressTimes, createCross, crossPose } from './ira_arm.js';
+import { createArm, armPose, stressTimes, createCross, crossPose, fadeOk } from './ira_arm.js';
+import { createSpeech } from './ira_speech.js';
 
 export const AVATAR_LIST = [
   {
@@ -1232,17 +1233,6 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   }
   // A fade curve the shader can use: from 1 at y0 it only ever falls, and stays within 0..1 (a little either
   // side is clamped away), sampled down to the bottom of the frame.
-  function fadeOk([y0, c1, c2, c3]) {
-    if (y0 >= 512) return true;
-    let prev = 1;
-    for (let i = 0; i <= 32; i++) {
-      const t = i / 32,
-        f = 1 + t * (c1 + t * (c2 + t * c3));
-      if (f < -0.05 || f > 1.01 || f > prev + 0.005) return false;
-      prev = f;
-    }
-    return true;
-  }
   async function armArt(base, a) {
     if (!a || !['plate', 'fore', 'hand'].every((k) => typeof a[k] === 'string' && a[k])) return null;
     if (!pt(a.elbow) || !pt(a.wrist) || !(Array.isArray(a.path) && a.path.length === 4 && a.path.every(pt))) return null;
@@ -1367,7 +1357,6 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   }
 
   let ac,
-    session,
     browser = null,
     captionUntil = 0,
     captionMood;
@@ -1391,197 +1380,23 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       return ts.contextTime + Math.max(0, performance.now() - ts.performanceTime) / 1000;
     return ac.currentTime - (ac.outputLatency || ac.baseLatency || 0);
   }
+  // The speech engine (ira_speech.js): audio clips on the audio clock, the browser voice for whatever
+  // cannot be had. Its live session (clips, analyser) is what the face and the arm read.
+  const speech = createSpeech({
+    audio: unlock,
+    decodeB64: base64ToArrayBuffer,
+    envelope: buildRmsEnvelope,
+    strip: stripEmotionTags,
+    firstTag,
+    onCaption: (clean, tag) => sayCaption(clean, tag),
+    onWord: (word) => pulseBrowserWord(word),
+    onQuiet: () => (browser = null),
+  });
   function stopAudio() {
-    const old = session;
-    session = null;
-    browser = null;
-    if (!old) return;
-    old.abort.abort();
-    if (old.utterance) window.speechSynthesis?.cancel();
-    if (old.gain) {
-      const t = ac.currentTime;
-      old.gain.gain.setValueAtTime(1, t);
-      old.gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.02);
-      for (const clip of old.clips) clip.src.stop(t + 0.021);
-      setTimeout(() => old.gain.disconnect(), 40);
-    }
+    speech.stop();
   }
-  // Incremental speech: clauses are pushed while the answer is still being written. Up to three clauses
-  // are fetched and decoded concurrently, and one ordered cursor schedules them gap-free on the audio
-  // clock (no onended round-trip between clips). At most ~6 s of audio is scheduled ahead.
-  //   const s = beginSpeech({ fetchClause, rate, onDone }); s.push('Hello there.'); ...; s.finish();
-  // If a clip cannot be had, the audio already scheduled finishes and only the unplayed rest switches to
-  // the browser voice, once, for the remainder of the session.
-  function beginSpeech({ fetchClause, rate = '+0%', onDone, onStart } = {}) {
-    stopAudio();
-    const q = (session = { abort: new AbortController(), clips: [], end: 0, texts: [], pending: [], next: 0 });
-    let finished = false,
-      wake = null,
-      browserMode = false,
-      browserQueue = [],
-      browserBusy = false,
-      startedFired = false;
-    const live = () => session === q;
-    const finish = () => {
-      if (!live()) return;
-      q.gain?.disconnect();
-      session = null;
-      onDone?.();
-    };
-    const poke = () => {
-      const w = wake;
-      wake = null;
-      w?.();
-    };
-    async function decode(chunk, index) {
-      try {
-        // index 0 is the clause the listener is waiting on: the voice server serves it first
-        const payload = await fetchClause(chunk, q.abort.signal, { index });
-        if (!live()) return null;
-        const buffer = await ac.decodeAudioData(base64ToArrayBuffer(payload.audio_b64));
-        return { payload, buffer, text: chunk, ...buildRmsEnvelope(buffer) };
-      } catch {
-        return { failed: true, text: chunk };
-      }
-    }
-    // Keep up to three decodes in flight, in clause order.
-    function pump() {
-      while (!browserMode && q.pending.length < 3 && q.next < q.texts.length) q.pending.push(decode(q.texts[q.next], q.next++));
-    }
-    // ---- browser voice for the unplayed remainder
-    function browserSpeak() {
-      if (browserBusy || !live()) return;
-      const text = browserQueue.shift();
-      if (!text) {
-        if (finished) finish();
-        return;
-      }
-      const clean = stripEmotionTags(text);
-      if (!window.speechSynthesis || !clean) return browserSpeak();
-      browserBusy = true;
-      const u = (q.utterance = new SpeechSynthesisUtterance(clean));
-      u.rate = 1 + parseInt(rate, 10) / 100;
-      u.onstart = () => sayCaption(clean, firstTag(text));
-      u.onboundary = (e) => pulseBrowserWord(clean.slice(e.charIndex).split(/\s/)[0]);
-      u.onerror = u.onend = () => {
-        browser = null;
-        browserBusy = false;
-        browserSpeak();
-      };
-      speechSynthesis.speak(u);
-    }
-    function failOver(fromText) {
-      if (browserMode) return;
-      browserMode = true;
-      // the failed clause and everything not yet scheduled
-      browserQueue.push(fromText, ...q.texts.slice(q.next));
-      q.next = q.texts.length;
-      q.pending = [];
-      const go = () => browserSpeak();
-      const last = q.clips.at(-1);
-      if (last) {
-        // after the clip's own clean-up (it leaves q.clips): a clip left there looked like audio still to come,
-        // and the arm, looking ahead in it, never got a browser word's beat
-        const own = last.src.onended;
-        last.src.onended = (e) => {
-          own?.call(last.src, e);
-          go();
-        };
-      } else go();
-    }
-    const ready = (async () => {
-      if (!unlock() || (ac.state !== 'running' && navigator.userActivation?.hasBeenActive === false)) return false;
-      if (ac.state === 'suspended') await ac.resume();
-      if (!live()) return false;
-      q.gain = ac.createGain();
-      q.analyser = ac.createAnalyser();
-      q.analyser.fftSize = 1024;
-      q.analyser.smoothingTimeConstant = 0.6;
-      q.bins = new Uint8Array(512);
-      q.analyser.connect(q.gain).connect(ac.destination);
-      return true;
-    })().catch(() => false);
-    (async () => {
-      if (!(await ready)) {
-        // No audio context (autoplay blocked): browser voice for everything.
-        browserMode = true;
-        browserQueue.push(...q.texts.slice(q.next));
-        q.next = q.texts.length;
-        return browserSpeak();
-      }
-      for (;;) {
-        if (!live()) return;
-        if (browserMode) return;
-        pump();
-        if (!q.pending.length) {
-          if (finished) break;
-          await new Promise((r) => (wake = r));
-          continue;
-        }
-        const clip = await q.pending.shift();
-        if (!live()) return;
-        if (!clip || clip.failed) {
-          failOver(clip?.text || '');
-          return;
-        }
-        pump();
-        // Never schedule more than ~6 s ahead (memory, and a quick stop/barge-in stays cheap).
-        while (live() && q.end - ac.currentTime > 6) await new Promise((r) => setTimeout(r, 200));
-        if (!live()) return;
-        const src = (clip.src = ac.createBufferSource());
-        src.buffer = clip.buffer;
-        src.connect(q.analyser);
-        // Keep short natural pauses, drop encoder padding between requests.
-        const first = clip.env.findIndex((v) => v >= 0.055);
-        let last = clip.env.length - 1;
-        while (last > first && clip.env[last] < 0.055) last--;
-        clip.offset = Math.max(0, (first - 2) / clip.fps);
-        const duration =
-          first < 0 ? src.buffer.duration : Math.min(src.buffer.duration, (last + 8) / clip.fps) - clip.offset;
-        clip.start = Math.max(ac.currentTime + 0.02, q.end);
-        clip.end = q.end = clip.start + duration;
-        q.clips.push(clip);
-        src.onended = () => {
-          q.clips = q.clips.filter((c) => c !== clip);
-          clip.buffer = clip.env = null; // release decoded audio as soon as it has played
-          if (!q.clips.length && q.complete) finish();
-        };
-        src.start(clip.start, clip.offset, duration);
-        if (!startedFired) {
-          startedFired = true;
-          onStart?.(clip.start);
-        }
-      }
-      q.complete = true;
-      if (!q.clips.length) finish();
-    })();
-    return {
-      push(text) {
-        if (!live() || finished || !stripEmotionTags(text)) return;
-        if (browserMode) {
-          browserQueue.push(text);
-          return browserSpeak();
-        }
-        q.texts.push(text);
-        pump();
-        poke();
-      },
-      finish() {
-        if (finished) return;
-        finished = true;
-        if (browserMode) {
-          if (!browserBusy && !browserQueue.length) finish();
-          return;
-        }
-        poke();
-      },
-      abort() {
-        if (live()) stopAudio();
-      },
-      get active() {
-        return live();
-      },
-    };
+  function beginSpeech(opts) {
+    return speech.begin(opts);
   }
   // Whole text at once (previews, the brief, replays): split into clauses and speak through the same engine.
   async function stream(text, fetchClause, rate, done, whole = false) {
@@ -1695,7 +1510,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
   // look ahead in (browser speech, silence)
   const stressBuf = [];
   function stressesAhead() {
-    const clips = session?.clips;
+    const clips = speech.session?.clips;
     if (!clips?.length || !ac || browser) return null; // browser speech: no look-ahead, the arm goes on its beats
     const at = heard();
     if (!clips.some((c) => c.end > at)) return null; // everything scheduled has been heard
@@ -1766,6 +1581,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     follow(look.y, ty, 9, dt);
 
     // Voice: real audio clip, browser speech, or nothing.
+    const session = speech.session;
     const at = session?.clips?.length ? heard() : 0;
     const clip = session?.clips?.find((c) => at >= c.start && at < c.end);
     let voice = { env: 0, emo: null, tagged: false, voiced: false };

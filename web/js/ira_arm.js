@@ -47,11 +47,34 @@ export const still = (x = 0) => plan(x, 0, x, 1, -1e9);
 
 // Same-direction moves: a quintic from (x0, v0) that is already heading for x1 keeps to its own side of x1
 // only while v0 T <= 2.5 (x1 - x0); past that it would run beyond x1 and come back. This is the longest T
-// that stays monotonic (a pure slow-down onto x1, never faster than v0).
+// that stays monotonic (a pure slow-down onto x1, never faster than v0). No floor: a millisecond's floor let
+// an arm a hair from the end of the path run past it (Astra); a sub-millisecond T is a stop on arrival.
 export function monotonicT(x0, v0, x1, T) {
   const d = Math.abs(x1 - x0),
     sp = Math.abs(v0);
-  return sp > 1e-9 && (x1 - x0) * v0 > 0 && sp * T > 2.5 * d ? Math.max(1, (2.5 * d) / sp) : T;
+  return sp > 1e-9 && (x1 - x0) * v0 > 0 && sp * T > 2.5 * d ? Math.max(1e-6, (2.5 * d) / sp) : T;
+}
+
+// The time to brake from speed v (per ms) with `room` left before the end of the path: at most `brake` ms,
+// and short enough to stop 10 % inside the end (a brake covers v Tb / 2). Sub-millisecond when the arm is a
+// hair from the end, never a floor that would carry it past.
+export function brakeT(v, room, brake) {
+  return Math.max(1e-6, Math.min(brake, (1.8 * Math.max(0, room)) / Math.abs(v)));
+}
+
+// A rig's baked fade, f(t) = 1 + c1 t + c2 t^2 + c3 t^3 over the stage's fade (t from y0 to the bottom):
+// within [0, 1] and never brighter lower down. Each sample is held to the lowest one above it, not only to
+// its neighbour: a slow rise of 0.005 a sample passed the neighbour test and brightened 6 % (Astra).
+export function fadeOk([y0, c1, c2, c3]) {
+  if (y0 >= 512) return true;
+  let lo = 1;
+  for (let i = 0; i <= 64; i++) {
+    const t = i / 64,
+      f = 1 + t * (c1 + t * (c2 + t * c3));
+    if (!(f >= -0.05 && f <= 1.01) || f > lo + 0.005) return false;
+    lo = Math.min(lo, f);
+  }
+  return true;
 }
 
 export function planAt(p, now) {
@@ -168,8 +191,7 @@ export function createArm({ rand = Math.random, cfg = ARM } = {}) {
         then = { x1, T };
         return;
       }
-      const room = cur.v > 0 ? 1 - cur.x : cur.x;
-      const Tb = Math.max(1, Math.min(cfg.brake, (1.8 * room) / Math.abs(cur.v)));
+      const Tb = brakeT(cur.v, cur.v > 0 ? 1 - cur.x : cur.x, cfg.brake);
       p = plan(cur.x, cur.v, cur.x + (cur.v * Tb) / 2, Tb, now);
       then = { x1, T };
     } else {
@@ -458,8 +480,7 @@ export function createCross({ rand = Math.random, cfg = CROSS } = {}) {
         a.then = { x1, T, start: Math.max(start, a.p.t0 + a.p.T) };
         return;
       }
-      const room = cur.v > 0 ? 1 - cur.x : cur.x;
-      const Tb = Math.max(1, Math.min(cfg.brake, (1.8 * room) / Math.abs(cur.v)));
+      const Tb = brakeT(cur.v, cur.v > 0 ? 1 - cur.x : cur.x, cfg.brake);
       a.p = plan(cur.x, cur.v, cur.x + (cur.v * Tb) / 2, Tb, now);
       a.then = { x1, T, start: Math.max(start, now + Tb) };
     } else {

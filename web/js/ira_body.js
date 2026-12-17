@@ -70,8 +70,11 @@ function handEl(spec) {
 //              down while writing and nods a little on strokes
 //   hand       () => hand spec or null: her own hand with the pen, in place of the drawn pen
 //   ready      () => boolean, her hands are free to write (arms uncrossed, the presenting arm down): the
-//              pen and the first stroke wait for it (at most READY_WAIT ms), while onWriting has already
-//              told the avatar to free them
+//              pen and the first stroke wait for it, while onWriting has already told the avatar to free
+//              them. It is asked again before every stroke and when the hand changes: hands taken back
+//              mid-line (another companion, whose arms are still crossed) take the pen away and the line
+//              waits. A wait is at most READY_WAIT ms; past that the line is completed without the pen,
+//              never with it drawn over arms that are not free
 export const READY_WAIT = 1400;
 export function createNotePad(host, { reduced = () => false, onWriting, hand = () => null, ready = () => true, timers = globalThis } = {}) {
   let pad = null,
@@ -165,10 +168,18 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const { at, total } = planStrokes(shown, { seed: shown.length * 31 + list.children.length });
       const chars = [...shown];
       onWriting?.({ writing: true, stroke: 0 });
-      let i = 0;
+      let i = 0,
+        waited = 0;
       const step = () => {
         if (closed) return resolve();
         if (reduced()) return atOnce();
+        // her hands were taken back, or the pen with them (refreshHand): the line waits for them again
+        if (!ready() || !current?.pen) {
+          current?.pen?.remove();
+          if (current?.line === line) current.pen = null;
+          waited = 0;
+          return wait();
+        }
         // write every character that is due (timers can fire late on a busy main thread)
         const t0 = at[i];
         let out = '';
@@ -180,18 +191,16 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       };
       // the pen comes in once her hands are free, then finds the line
       const begin = () => {
-        if (closed) return resolve();
-        if (reduced()) return atOnce();
         const pen = penFor(hand());
         line.append(pen);
         if (current?.line === line) current.pen = pen;
         later(step, 220);
       };
-      let waited = 0;
       const wait = () => {
         if (closed) return resolve();
         if (reduced()) return atOnce();
-        if (ready() || waited >= READY_WAIT) return begin();
+        if (ready()) return begin();
+        if (waited >= READY_WAIT) return atOnce();
         waited += 40;
         later(wait, 40);
       };
@@ -216,9 +225,15 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
     get busy() {
       return pending > 0;
     },
-    // The companion changed mid-note: the line being written gets the new hand (or the drawn pen).
+    // The companion changed mid-note: the line being written gets the new hand (or the drawn pen), once her
+    // hands are free; until then the pen leaves the line and the writing waits for them.
     refreshHand() {
       if (!current?.pen) return;
+      if (!ready()) {
+        current.pen.remove();
+        current.pen = null;
+        return;
+      }
       const pen = penFor(hand());
       current.pen.replaceWith(pen);
       current.pen = pen;

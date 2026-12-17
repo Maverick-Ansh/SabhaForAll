@@ -1,8 +1,8 @@
 // The jointed arm's motion (web/js/ira_arm.js): continuous, minimum-jerk, lands on stress, never jumps.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createArm, armPose, handOutline, minJerk, plan, planAt, stressTimes, bezier, ARM, createCross, crossPose, CROSS } from '../web/js/ira_arm.js';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { createArm, armPose, handOutline, minJerk, plan, planAt, brakeT, monotonicT, fadeOk, stressTimes, bezier, ARM, createCross, crossPose, CROSS } from '../web/js/ira_arm.js';
 
 // Ira's rig as scripts/avatar_arm_rig.py wrote it
 const SPEC = JSON.parse(readFileSync(new URL('../web/assets/ira/ira/body/v1/rig.json', import.meta.url), 'utf8'));
@@ -14,11 +14,18 @@ const seq = (vals) => {
   return () => vals[i++ % vals.length];
 };
 
-function run(arm, from, to, input = () => ({}), step = 1000 / 60) {
+// every companion whose rig has a jointed arm
+const ASSETS = new URL('../web/assets/ira/', import.meta.url);
+const RIGS = readdirSync(ASSETS)
+  .filter((id) => existsSync(new URL(`${id}/body/v1/rig.json`, ASSETS)))
+  .map((id) => [id, JSON.parse(readFileSync(new URL(`${id}/body/v1/rig.json`, ASSETS), 'utf8')).arm])
+  .filter(([, arm]) => arm);
+
+function run(arm, from, to, input = () => ({}), step = 1000 / 60, rig = RIG) {
   const out = [];
   for (let t = from; t <= to + 1e-9; t += step) {
     const st = arm.update({ now: t, dt: step / 1000, ...input(t) });
-    out.push({ t, ...st, pose: armPose(RIG, st, {}) });
+    out.push({ t, ...st, pose: armPose(rig, st, {}) });
   }
   return out;
 }
@@ -57,9 +64,9 @@ function speeds(f) {
   return { w: top, v: Math.max(...v), peaks: peaks.map((i) => Math.round(w[i])) };
 }
 // the fingertips' nearest approach to the frame's left edge, counting only what is above the fade
-function clearance(f) {
+function clearance(f, rig = RIG) {
   let worst = Infinity;
-  for (const x of f) for (const [px, py] of handOutline(RIG, x.pose)) if (py < FADE_TOP + 30) worst = Math.min(worst, px);
+  for (const x of f) for (const [px, py] of handOutline(rig, x.pose)) if (py < FADE_TOP + 30) worst = Math.min(worst, px);
   return worst;
 }
 
@@ -97,6 +104,29 @@ test("the forearm's angular speed has one broad peak under Astra's 520 deg/s cei
     assert.ok(sp.w < 520, `peak ${sp.w.toFixed(0)} deg/s`);
     assert.equal(sp.peaks.length, 1, `peaks ${sp.peaks}`);
     assert.ok(sp.v < 800, `wrist ${sp.v.toFixed(0)} px/s`); // and so the fingertips near it
+  }
+});
+
+test("every companion's arm rig keeps the speed limits and the fingertips clear of the edge", () => {
+  assert.ok(RIGS.length >= 2, `rigs: ${RIGS.map(([id]) => id)}`);
+  for (const [id, rig] of RIGS) {
+    assert.ok(rig.hull?.length >= 3, `${id}: rig.json has the hand outline`);
+    let worst = Infinity;
+    for (const r of [0, 0.5, 0.999]) {
+      const arm = createArm({ rand: seq([r]) });
+      arm.force(2500, 0);
+      const f = run(arm, 0, 4000, () => ({}), 1000 / 240, rig);
+      const sp = speeds(f.filter((x) => x.t <= 1000)); // the lift (the lowering is a second motion)
+      assert.ok(sp.w < 520 && sp.v < 800, `${id}, rand ${r}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
+      assert.equal(sp.peaks.length, 1, `${id}, rand ${r}: peaks ${sp.peaks}`);
+      worst = Math.min(worst, clearance(f, rig));
+    }
+    for (let seed = 1; seed <= 20; seed++) {
+      const arm = createArm({ rand: prng(seed) });
+      const stress = (t) => [0, 1, 2].map((k) => 700 * k + 700 - (t % 700) + 30);
+      worst = Math.min(worst, clearance(run(arm, 0, 6000, (t) => ({ talking: t < 4200, engaged: true, stresses: stress(t) }), 1000 / 60, rig), rig));
+    }
+    assert.ok(worst >= FINGER_GAP, `${id}: fingertips ${worst.toFixed(1)} px from the edge`);
   }
 });
 
@@ -179,6 +209,31 @@ test('a second change of course while braking never runs past the end of the pat
       assert.ok(sp.w < 520 && sp.v < 800, `asked at ${ask}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
     }
   assert.ok(checked >= 20, `${checked} cases caught the arm braking`);
+});
+
+test('a gesture asked for a hair above the bottom, then writing: the brake never carries the arm past the end (Astra: 8 frames)', () => {
+  // a millisecond's floor on the brake (and on a same-way slow-down) let an arm that was nearly down run under
+  // 0, where it sat clamped while still 'lowering': rand 0.068, a 250 ms gesture, asked again on frame 113
+  const step = 1000 / 60;
+  let worst = { n: 0 };
+  for (const r of [0.068, 0.3, 0.9])
+    for (const dur of [250, 1500])
+      for (let k = 1; k < 260; k++) {
+        const arm = createArm({ rand: () => r });
+        arm.force(dur, 0);
+        let n = 0;
+        for (let i = 0; i <= 400; i++) {
+          const t = i * step;
+          if (i === k) arm.force(1500, t);
+          const st = arm.update({ now: t, dt: step / 1000, blocked: i >= k + 1 });
+          if (i > k && st.phase === 'lowering' && st.s === 0) n++;
+        }
+        if (n > worst.n) worst = { n, r, dur, k };
+      }
+  assert.ok(worst.n <= 1, `${worst.n} frames lowering at exactly 0 (rand ${worst.r}, ${worst.dur} ms, frame ${worst.k})`);
+  assert.ok(Math.abs(brakeT(0.002, 0.0004, 100) - 0.36) < 1e-9, 'room for 0.36 ms of braking: 0.36 ms, not 1');
+  assert.ok(brakeT(0.002, -1e-9, 100) > 0 && brakeT(0.002, -1e-9, 100) < 1e-5, 'none: a stop on the spot');
+  assert.ok(monotonicT(0.0001, -0.002, 0, 800) < 1, 'a same-way slow-down onto the end has no floor either');
 });
 
 test('writing wins over a requested gesture: the arm goes down once and stays down', () => {
@@ -440,4 +495,13 @@ test('crossPose: the rear elbow rides the upper arm from crossed to hanging', ()
   assert.ok(Math.abs(b.bend) < 1e-12);
   // the elbow ends near where the rest frame's arm hangs (about 150, 450)
   assert.ok(Math.abs(b.rearElbow[0] - 150) < 8 && Math.abs(b.rearElbow[1] - 450) < 8, String(b.rearElbow));
+});
+
+test("a rig's baked fade: every companion's passes; one that brightens slowly lower down does not", () => {
+  for (const [id, arm] of RIGS) assert.ok(fadeOk(arm.fade || [512, 0, 0, 0]), `${id}'s fade`);
+  assert.equal(fadeOk([256, -0.61, 1.17, -0.6]), false, 'falls to 0.90, rises to 0.96 by steps under 0.005 (Astra)');
+  assert.equal(fadeOk([300, 0.2, 0, 0]), false, 'brighter than 1');
+  assert.equal(fadeOk([300, -1.3, 0, 0]), false, 'below 0');
+  assert.equal(fadeOk([300, -1, 0, 0]), true, 'a straight fade to 0');
+  assert.equal(fadeOk([512, 5, 5, 5]), true, 'no fade at all: ignored');
 });
