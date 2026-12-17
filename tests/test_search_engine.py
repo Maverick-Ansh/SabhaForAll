@@ -311,12 +311,88 @@ def run_tests() -> int:
               len(mig_hits) == 1 and "Attention" in mig_hits[0]["title"], str(mig_hits))
         mig_idx.close()
 
-        # 15) Engine status snapshot (v2 telemetry)
+        # 15) v3 Billion-Scale Upgrades: Sharded Index, Canonical Semantic Cache, Negative Cache, Markdown Tables & Retail/Agent
+        from sabha import search_agent as sa
+
+        check("canonical semantic key: collapses word-order & punctuation paraphrases",
+              se.canonical_query_key("cheapest Sony WH-1000XM5 price in India?")
+              == se.canonical_query_key("India price Sony WH-1000XM5 cheapest"))
+
+        sh_idx = se.ShardedSearchIndex(Path(td) / "sharded_test", num_shards=4, max_pages=800, max_db_mb=64.0)
+        for i in range(40):
+            sh_idx.upsert_page({
+                "url": f"https://shard-test.org/item/{i}",
+                "domain": "shard-test.org",
+                "title": f"Sharded Item {i} Qwen3.5",
+                "date": "2026",
+                "text": f"Sharded index entry {i} benchmarking Qwen3.5 quantization latency and throughput across 4 WAL shards. " * 3,
+                "offers": [],
+            }, utility=0.82, simhash_val=1000 + i)
+        sh_hits = sh_idx.search_fts("Qwen3.5 quantization shards", limit=6)
+        sh_st = sh_idx.stats()
+        check("4-shard FTS5 index: routes writes & merges search hits across shards",
+              sh_st["shards"] == 4 and sh_st["indexed_pages"] == 40 and len(sh_hits) == 6, str(sh_st))
+        sh_idx.close()
+
+        nc = se.NegativeURLCache(max_entries=128)
+        nc.mark_blocked("https://blocked.example.com/item", "HTTP 503")
+        check("negative URL cache: remembers blocked URL in O(1)",
+              nc.is_blocked("https://blocked.example.com/item") == "HTTP 503" and nc.stats()["blocked_skips"] == 1)
+
+        tbl_html = "<html><body><main><h1>Specs</h1><table><tr><th>Model</th><th>Tokens/s</th><th>VRAM</th></tr><tr><td>Qwen3.5 9B</td><td>142.5</td><td>6.1 GB</td></tr></table></main></body></html>"
+        ex_tbl = se.extract_main_content(tbl_html, "https://bench.example.org/specs")
+        check("readability v3: converts HTML tables to clean Markdown tables",
+              "| Model | Tokens/s | VRAM |" in ex_tbl["text"] and "| --- | --- | --- |" in ex_tbl["text"], repr(ex_tbl["text"]))
+
+        micro_html = '<html><head><title>Sony WH-1000XM5</title><meta property="product:price:amount" content="23990"><meta property="product:price:currency" content="INR"></head><body><main><p>Sony WH-1000XM5 wireless noise cancelling headphones with 30h battery.</p></main></body></html>'
+        ex_mic = se.extract_main_content(micro_html, "https://store.example.in/xm5")
+        check("microdata extractor: captures product:price:amount offer",
+              len(ex_mic["offers"]) >= 1 and ex_mic["offers"][0]["price"] == 23990.0 and ex_mic["offers"][0]["currency"] == "INR",
+              str(ex_mic["offers"]))
+
+        sn_offs = se.extract_snippet_offers("Sony WH-1000XM5 — Amazon.in", "Buy Sony WH-1000XM5 at ₹24,990 with free delivery.", "https://www.amazon.in/dp/B09XS7JWHH")
+        check("snippet offer harvester: extracts Amazon.in price from search snippet",
+              len(sn_offs) >= 1 and sn_offs[0]["price"] == 24990.0 and sn_offs[0]["verified_via"] == "search_snippet", str(sn_offs))
+
+        # RetailPriceIntelligence: accessory & median-outlier rejection
+        raw_shop_offers = [
+            {"title": "Replacement Ear Pads for Sony WH-1000XM5", "merchant": "amazon.in", "price": 799, "currency": "INR", "verified_via": "json_ld", "url": "https://amazon.in/dp/pad"},
+            {"title": "Sony WH-1000XM5 EMI Monthly", "merchant": "flipkart.com", "price": 2100, "currency": "INR", "verified_via": "page_text", "url": "https://flipkart.com/emi"},
+            {"title": "Sony WH-1000XM5 Wireless Headphones", "merchant": "amazon.in", "price": 24990, "currency": "INR", "verified_via": "json_ld", "url": "https://amazon.in/dp/xm5"},
+            {"title": "Sony WH-1000XM5 Black", "merchant": "croma.com", "price": 26990, "currency": "INR", "verified_via": "hydration_json", "url": "https://croma.com/xm5"},
+            {"title": "Sony WH-1000XM5 Silver", "merchant": "flipkart.com", "price": 25490, "currency": "INR", "verified_via": "search_snippet", "url": "https://flipkart.com/xm5"},
+        ]
+        pi = sa.RetailPriceIntelligence.filter_and_rank("cheapest Sony WH-1000XM5 price in India", raw_shop_offers, region="in")
+        check("retail price intelligence: drops earpads accessory & EMI outlier, ranks lowest verified",
+              pi["dropped_accessories"] == 1 and pi["dropped_outliers"] == 1 and len(pi["offers"]) == 3
+              and pi["summary"]["lowest"] == 24990.0 and pi["summary"]["best_merchant"] == "Amazon India",
+              str(pi))
+
+        # EvidenceGraph consensus & contradiction detector
+        ev = sa.EvidenceGraph.build("Qwen3.5 9B vLLM tokens/s", [
+            {"domain": "huggingface.co", "url": "https://huggingface.co/q", "title": "HF", "utility": 0.9,
+             "text": "| Model | TPS |\n| --- | --- |\n| Qwen3.5 9B | 142.5 |\n\nQwen3.5 9B reaches 142.5 tokens/s on L4 GPU.",
+             "best_excerpt": "Qwen3.5 9B reaches 142.5 tokens/s on L4 GPU."},
+            {"domain": "github.com", "url": "https://github.com/q", "title": "GH", "utility": 0.85,
+             "text": "Qwen3.5 9B hits 145.0 tokens/s on L4 with vLLM AWQ.",
+             "best_excerpt": "Qwen3.5 9B hits 145.0 tokens/s on L4 with vLLM AWQ."},
+        ])
+        check("evidence graph: extracts Markdown tables & detects multi-source consensus",
+              len(ev["tables"]) == 1 and len(ev["consensus"]) >= 1 and len(ev["claims"]) >= 2, str(ev))
+
+        # AutonomousSearchAgent comparison planner
+        agent = sa.AutonomousSearchAgent(eng)
+        cmp_plan = agent.plan_queries("Sony WH-1000XM5 vs Bose QC Ultra price India")
+        check("autonomous agent planner: decomposes X vs Y comparison into orthogonal angles",
+              cmp_plan["is_comparison"] and len(cmp_plan["queries"]) >= 4 and cmp_plan["region"] == "in", str(cmp_plan))
+
+        # 16) Engine status snapshot (v3 telemetry)
         st = eng.status()
-        check("engine status v2: reports cache, single-flight, online head, telemetry & bounded index",
+        check("engine status v3: reports sharded cache, negative_urls, single-flight, online head, telemetry & index",
               st["engine"] == se.ENGINE_VERSION
               and st["zero_key"] is True
-              and "cache" in st and "single_flight" in st and "online_head" in st and "telemetry" in st
+              and "negative_urls" in st["cache"] and st["cache"]["query_l1"]["stripes"] == 16
+              and "single_flight" in st and "online_head" in st and "telemetry" in st
               and st["index"]["indexed_pages"] >= 1 and st["index"]["tracked_domains"] >= 3,
               json.dumps(st)[:300])
 

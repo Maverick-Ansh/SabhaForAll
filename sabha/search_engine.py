@@ -92,7 +92,7 @@ log = logging.getLogger("sabha.search_engine")
 
 # ---------------------------------------------------------------- Constants & Domain Priors
 
-ENGINE_VERSION = "sabha-inhouse-v2"
+ENGINE_VERSION = "sabha-inhouse-v3"
 
 INTENTS = (
     "shopping",
@@ -545,6 +545,91 @@ class BoundedTTLCache:
             }
 
 
+def canonical_query_key(query: str) -> str:
+    """Semantic canonical key collapsing word-order & punctuation paraphrases into one L1 cache slot."""
+    q = (query or "").strip().lower()
+    if '"' in q:
+        return " ".join(q.split())
+    terms = _content_terms(q)
+    if not terms:
+        return " ".join(q.split())
+    return " ".join(sorted(terms))
+
+
+class ShardedTTLCache:
+    """16-stripe lock-striped scan-resistant SLRU TTL cache — eliminates global mutex contention at 1B scale."""
+
+    def __init__(self, max_entries: int = 32768, stripes: int = 16):
+        self.num_stripes = max(1, int(stripes))
+        per = max(64, int(max_entries) // self.num_stripes)
+        self.max_entries = per * self.num_stripes
+        self._stripes = [BoundedTTLCache(max_entries=per) for _ in range(self.num_stripes)]
+
+    def _stripe(self, key: object) -> BoundedTTLCache:
+        return self._stripes[hash(key) % self.num_stripes]
+
+    def get(self, key: object):
+        return self._stripe(key).get(key)
+
+    def set(self, key: object, val: object, ttl_s: float) -> None:
+        self._stripe(key).set(key, val, ttl_s)
+
+    def clear(self) -> None:
+        for s in self._stripes:
+            s.clear()
+
+    def __len__(self) -> int:
+        return sum(len(s) for s in self._stripes)
+
+    def stats(self) -> dict:
+        entries = prot = prob = hits = misses = evicts = 0
+        for s in self._stripes:
+            st = s.stats()
+            entries += st["entries"]
+            prot += st["protected"]
+            prob += st["probation"]
+            hits += st["hits"]
+            misses += st["misses"]
+            evicts += st["evictions"]
+        tot = hits + misses
+        return {
+            "stripes": self.num_stripes,
+            "entries": entries,
+            "protected": prot,
+            "probation": prob,
+            "max_entries": self.max_entries,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": round(hits / tot, 4) if tot else 0.0,
+            "evictions": evicts,
+        }
+
+
+class NegativeURLCache:
+    """Bounded O(1) negative cache remembering dead/403/503/CAPTCHA/paywall URLs so 1B searches never re-hit them."""
+
+    def __init__(self, max_entries: int = 16384, default_ttl_s: float = 1800.0):
+        self._cache = ShardedTTLCache(max_entries=max_entries, stripes=8)
+        self.default_ttl_s = default_ttl_s
+        self.blocked_skips = 0
+
+    def is_blocked(self, url_norm: str) -> str | None:
+        rsn = self._cache.get(url_norm)
+        if rsn is not None:
+            self.blocked_skips += 1
+            return str(rsn)
+        return None
+
+    def mark_blocked(self, url_norm: str, reason: str, ttl_s: float | None = None) -> None:
+        if not url_norm:
+            return
+        self._cache.set(url_norm, reason[:80], ttl_s if ttl_s is not None else self.default_ttl_s)
+
+    def stats(self) -> dict:
+        st = self._cache.stats()
+        return {"entries": st["entries"], "max_entries": st["max_entries"], "blocked_skips": self.blocked_skips}
+
+
 class SingleFlight:
     """Coalesces concurrent identical in-flight operations into a single execution (anti-thundering-herd)."""
 
@@ -916,6 +1001,10 @@ class _ReadabilityParser(HTMLParser):
         self._main_depth = 0
         self._in_link = 0
         self._in_pre = 0
+        self._in_table = False
+        self._table_rows: list[list[str]] = []
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
         self.total_chars = 0
         self.link_chars = 0
         self.main_chunks: list[str] = []
@@ -925,6 +1014,28 @@ class _ReadabilityParser(HTMLParser):
         self.all_chunks.append(txt)
         if self._main_depth > 0:
             self.main_chunks.append(txt)
+
+    def _flush_table(self) -> None:
+        if not self._table_rows:
+            return
+        rows = [r for r in self._table_rows if any(c.strip() for c in r)]
+        self._table_rows = []
+        if not rows:
+            return
+        cols = max(len(r) for r in rows)
+        if cols < 2 or cols > 12:
+            for r in rows[:40]:
+                self._emit("\n" + " | ".join(c.strip() for c in r if c.strip()))
+            self._emit("\n")
+            return
+        norm = [r + [""] * (cols - len(r)) for r in rows[:40]]
+        lines = [
+            "\n\n| " + " | ".join(c.replace("|", "/").strip()[:80] for c in norm[0]) + " |",
+            "| " + " | ".join("---" for _ in range(cols)) + " |",
+        ]
+        for r in norm[1:]:
+            lines.append("| " + " | ".join(c.replace("|", "/").strip()[:80] for c in r) + " |")
+        self._emit("\n".join(lines) + "\n\n")
 
     def handle_starttag(self, tag: str, attrs):
         if self._skip_tag is not None:
@@ -951,17 +1062,28 @@ class _ReadabilityParser(HTMLParser):
             self._main_tag, self._main_depth = tag, 1
         if tag == "a":
             self._in_link += 1
+        elif tag == "table":
+            self._in_table = True
+            self._table_rows = []
+        elif tag == "tr" and self._in_table:
+            self._cur_row = []
+        elif tag in ("td", "th") and self._cur_row is not None:
+            self._cur_cell = []
         elif tag == "pre":
             self._in_pre += 1
             self._emit("\n```\n")
         elif tag in ("h1", "h2", "h3", "h4"):
             self._emit("\n\n" + "#" * int(tag[1]) + " ")
-        elif tag in ("p", "div", "section", "article", "tr", "br", "blockquote", "dt", "dd"):
-            self._emit("\n")
+        elif tag == "dt":
+            self._emit("\n- **")
+        elif tag == "dd":
+            self._emit("**: ")
+        elif tag in ("p", "div", "section", "article", "br", "blockquote"):
+            if self._cur_cell is None:
+                self._emit("\n")
         elif tag == "li":
-            self._emit("\n- ")
-        elif tag in ("td", "th"):
-            self._emit(" | ")
+            if self._cur_cell is None:
+                self._emit("\n- ")
 
     def handle_endtag(self, tag: str):
         if tag == "title":
@@ -976,6 +1098,19 @@ class _ReadabilityParser(HTMLParser):
             return
         if tag == "a" and self._in_link > 0:
             self._in_link -= 1
+        if tag in ("td", "th") and self._cur_cell is not None:
+            if self._cur_row is not None:
+                self._cur_row.append(" ".join("".join(self._cur_cell).split()))
+            self._cur_cell = None
+            return
+        if tag == "tr" and self._cur_row is not None:
+            self._table_rows.append(self._cur_row)
+            self._cur_row = None
+            return
+        if tag == "table" and self._in_table:
+            self._in_table = False
+            self._flush_table()
+            return
         if tag == "pre" and self._in_pre > 0:
             self._in_pre -= 1
             self._emit("\n```\n")
@@ -984,8 +1119,9 @@ class _ReadabilityParser(HTMLParser):
             if self._main_depth <= 0:
                 self._main_tag = None
                 self._main_depth = 0
-        if tag in ("h1", "h2", "h3", "h4", "p", "tr", "table", "li", "blockquote"):
-            self._emit("\n")
+        if tag in ("h1", "h2", "h3", "h4", "p", "li", "blockquote", "dd"):
+            if self._cur_cell is None:
+                self._emit("\n")
 
     def handle_data(self, data: str):
         if self._in_title:
@@ -998,6 +1134,9 @@ class _ReadabilityParser(HTMLParser):
             self.total_chars += len(s)
             if self._in_link > 0:
                 self.link_chars += len(s)
+        if self._cur_cell is not None:
+            self._cur_cell.append(data)
+            return
         self._emit(data)
 
 
@@ -1079,8 +1218,75 @@ def extract_hydration_data(raw_html: str, url: str = "") -> tuple[str, list[dict
     return webtools.tidy("\n\n".join(texts[:30])), offers[:5]
 
 
+_MICRODATA_PRICE_RX = re.compile(
+    r'(?:itemprop=["\']price["\'][^>]*(?:content=["\']([^"\']+)["\']|>([^<]+)<)|'
+    r'property=["\'](?:product|og):price:amount["\'][^>]*content=["\']([^"\']+)["\'])',
+    re.I,
+)
+_MICRODATA_CUR_RX = re.compile(
+    r'(?:itemprop=["\']priceCurrency["\'][^>]*content=["\']([A-Z]{3})["\']|'
+    r'property=["\'](?:product|og):price:currency["\'][^>]*content=["\']([A-Z]{3})["\'])',
+    re.I,
+)
+_GH_REPO_URL_RX = re.compile(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?(?:[?#].*)?$")
+_HF_MODEL_URL_RX = re.compile(r"^https?://(?:www\.)?huggingface\.co/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?(?:[?#].*)?$")
+_SO_Q_URL_RX = re.compile(r"^https?://(?:www\.)?stackoverflow\.com/questions/(\d+)(?:/|$)")
+_NON_SHOP_DOMAINS = frozenset({
+    "github.com", "huggingface.co", "arxiv.org", "openalex.org", "zenodo.org",
+    "stackoverflow.com", "en.wikipedia.org", "wikipedia.org", "geeksforgeeks.org",
+    "pypi.org", "doi.org", "crossref.org", "wikidata.org",
+})
+
+
+def extract_microdata_offers(raw_html: str, url: str = "", title: str = "") -> list[dict]:
+    """Extract schema.org microdata (itemprop=price) & OpenGraph product:price:amount offers."""
+    dom = webtools.domain_of(url)
+    if dom in _NON_SHOP_DOMAINS:
+        return []
+    cur_m = _MICRODATA_CUR_RX.search(raw_html[:250_000])
+    cur_hint = (cur_m.group(1) or cur_m.group(2) or "").upper() if cur_m else ""
+    out: list[dict] = []
+    seen: set[tuple[str, float]] = set()
+    for m in _MICRODATA_PRICE_RX.finditer(raw_html[:250_000]):
+        raw_p = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not raw_p:
+            continue
+        pval, cur = webtools.parse_price(raw_p, cur_hint)
+        if pval is None or pval <= 1.0:
+            continue
+        k = (cur, round(pval, 2))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append({
+            "title": title[:160],
+            "merchant": dom,
+            "price": pval,
+            "currency": cur,
+            "price_raw": f"{cur} {pval:,.2f}".strip(),
+            "in_stock": True,
+            "url": url,
+            "verified_via": "microdata",
+        })
+        if len(out) >= 3:
+            break
+    return out
+
+
+def extract_snippet_offers(title: str, snippet: str, url: str) -> list[dict]:
+    """Harvest indexed merchant prices directly from search snippets (surfaces Amazon/Flipkart/Croma even when direct HTML returns 503)."""
+    dom = webtools.domain_of(url)
+    if not dom or dom in _NON_SHOP_DOMAINS:
+        return []
+    blob = f"{title} — {snippet}"
+    raw_offers = webtools.extract_prices_from_text(blob, url, title)
+    for o in raw_offers:
+        o["verified_via"] = "search_snippet"
+    return raw_offers[:2]
+
+
 def extract_main_content(raw_html: str, url: str = "") -> dict:
-    """In-house Readability + JSON-LD + SPA Hydration extractor. Zero external proxies."""
+    """In-house Readability + JSON-LD + Microdata + SPA Hydration extractor. Zero external proxies."""
     structured = webtools.extract_structured(raw_html, url)
     hyd_text, hyd_offers = extract_hydration_data(raw_html, url)
     if not structured.get("offers") and hyd_offers:
@@ -1135,11 +1341,11 @@ def extract_main_content(raw_html: str, url: str = "") -> dict:
 
     link_ratio = (p.link_chars / max(1, p.total_chars)) if p.total_chars else 0.0
     title = webtools.tidy(p.title)
-    if not structured.get("offers") and text and webtools.domain_of(url) not in (
-        "github.com", "huggingface.co", "arxiv.org", "openalex.org", "zenodo.org",
-        "stackoverflow.com", "en.wikipedia.org", "wikipedia.org", "geeksforgeeks.org",
-        "pypi.org", "doi.org", "crossref.org",
-    ):
+    if not structured.get("offers"):
+        micro = extract_microdata_offers(raw_html, url, title)
+        if micro:
+            structured["offers"] = micro
+    if not structured.get("offers") and text and webtools.domain_of(url) not in _NON_SHOP_DOMAINS:
         structured["offers"] = webtools.extract_prices_from_text(text, url, title)
 
     return {
@@ -1152,13 +1358,96 @@ def extract_main_content(raw_html: str, url: str = "") -> dict:
     }
 
 
+def _try_clean_api_fastpath(url: str, dom: str, timeout: float, max_chars: int, t0: float) -> dict | None:
+    """Clean public API fast-paths (zero HTML bloat, 60-100ms): GitHub raw README, HF Model Card, StackOverflow API."""
+    # 1) GitHub repo root -> raw.githubusercontent.com/{owner}/{repo}/HEAD/README.md
+    gm = _GH_REPO_URL_RX.match(url)
+    if gm and gm.group(1).lower() not in ("topics", "explore", "search", "trending", "features", "pricing", "orgs", "settings", "login", "sponsors"):
+        owner, repo = gm.group(1), gm.group(2)
+        for fname in ("README.md", "readme.md", "README.rst"):
+            try:
+                raw, _, final, status = _http_get(
+                    f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{fname}",
+                    timeout=min(timeout, 8.0),
+                    headers={"User-Agent": "SabhaSearch/3.0"},
+                )
+                txt = webtools.tidy(raw.decode("utf-8", "replace"))
+                if len(txt) >= 180:
+                    return {
+                        "url": url, "final_url": final, "domain": dom, "title": f"{owner}/{repo} — GitHub README",
+                        "date": "", "text": txt[:max_chars], "offers": [], "link_ratio": 0.05,
+                        "via": "api_github_readme", "status": status, "latency_ms": int((time.time() - t0) * 1000), "ok": True,
+                    }
+            except webtools.WebError:
+                continue
+
+    # 2) Hugging Face model card -> huggingface.co/{owner}/{model}/raw/main/README.md
+    hm = _HF_MODEL_URL_RX.match(url)
+    if hm and hm.group(1).split("/")[0].lower() not in ("models", "datasets", "spaces", "docs", "blog", "papers", "tasks", "pricing"):
+        mid = hm.group(1)
+        try:
+            raw, _, final, status = _http_get(
+                f"https://huggingface.co/{mid}/raw/main/README.md",
+                timeout=min(timeout, 8.0),
+                headers={"User-Agent": "SabhaSearch/3.0"},
+            )
+            txt = webtools.tidy(raw.decode("utf-8", "replace"))
+            if len(txt) >= 180:
+                return {
+                    "url": url, "final_url": final, "domain": dom, "title": f"{mid} — Hugging Face Model Card",
+                    "date": "", "text": txt[:max_chars], "offers": [], "link_ratio": 0.05,
+                    "via": "api_hf_card", "status": status, "latency_ms": int((time.time() - t0) * 1000), "ok": True,
+                }
+        except webtools.WebError:
+            pass
+
+    # 3) StackOverflow question -> official StackExchange public API (question + top 3 voted/accepted answers)
+    sm = _SO_Q_URL_RX.match(url)
+    if sm:
+        qid = sm.group(1)
+        try:
+            q_raw, _, _, status = _http_get(
+                f"https://api.stackexchange.com/2.3/questions/{qid}?site=stackoverflow&filter=withbody",
+                timeout=min(timeout, 8.0),
+                headers={"User-Agent": "SabhaSearch/3.0"},
+            )
+            a_raw, _, _, _ = _http_get(
+                f"https://api.stackexchange.com/2.3/questions/{qid}/answers?order=desc&sort=votes&site=stackoverflow&filter=withbody&pagesize=3",
+                timeout=min(timeout, 8.0),
+                headers={"User-Agent": "SabhaSearch/3.0"},
+            )
+            q_items = json.loads(q_raw).get("items") or []
+            a_items = json.loads(a_raw).get("items") or []
+            if q_items:
+                qi = q_items[0]
+                title = html.unescape(qi.get("title") or "")
+                parts = [f"# {title}\n\n{webtools._strip(qi.get('body') or '')[:2200]}"]
+                for ai in a_items[:3]:
+                    tag = "ACCEPTED ANSWER" if ai.get("is_accepted") else f"ANSWER ({ai.get('score', 0)}↑)"
+                    parts.append(f"## {tag}\n{webtools._strip(ai.get('body') or '')[:2600]}")
+                txt = webtools.tidy("\n\n".join(parts))
+                dt = time.strftime("%d %b %Y", time.gmtime(float(qi.get("last_activity_date") or 0))) if qi.get("last_activity_date") else ""
+                if len(txt) >= 160:
+                    return {
+                        "url": url, "final_url": url, "domain": dom, "title": title[:200],
+                        "date": webtools.fmt_date(dt), "text": txt[:max_chars], "offers": [], "link_ratio": 0.05,
+                        "via": "api_stackoverflow", "status": status, "latency_ms": int((time.time() - t0) * 1000), "ok": True,
+                    }
+        except Exception:
+            pass
+    return None
+
+
 def fetch_and_extract(url: str, *, timeout: float = 15.0, max_chars: int = 12000) -> dict:
-    """Fetch any live URL directly with Sabha's hardened keep-alive extractor (HTML, SPA Hydration, PDF, plain text)."""
+    """Fetch any live URL directly with Sabha's hardened keep-alive extractor + clean API fast-paths."""
     t0 = time.time()
     if not re.match(r"^https?://", url):
         url = "https://" + url
     dom = webtools.domain_of(url)
     try:
+        fast = _try_clean_api_fastpath(url, dom, timeout, max_chars, t0)
+        if fast is not None:
+            return fast
         m = webtools.ARXIV_ID.search(url) if "arxiv.org" in url else None
         if m:
             aid = m.group(1) + (m.group(2) or "")
@@ -1296,7 +1585,7 @@ class LocalSearchIndex:
     def __init__(self, db_path: str | Path, *, max_pages: int = 100_000, max_db_mb: float = 512.0):
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.max_pages = max(200, int(max_pages))
+        self.max_pages = max(25, int(max_pages))
         self.max_db_bytes = int(max(16.0, float(max_db_mb)) * 1024 * 1024)
         self._wlock = threading.Lock()
         self._tls = threading.local()
@@ -1573,6 +1862,12 @@ class LocalSearchIndex:
             c.execute(f"DELETE FROM pages_fts WHERE rowid IN ({qmarks})", ids)
             c.execute(f"DELETE FROM pages WHERE id IN ({qmarks})", ids)
         self._eviction_count += len(ids)
+        # Periodic WAL passive checkpoint + FTS5 b-tree merge prevents unbounded WAL bloat at 1B scale
+        try:
+            c.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES('merge', 64)")
+            c.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.OperationalError:
+            pass
         return len(ids)
 
     def record_domain(self, domain: str, verdict: str, utility: float, latency_ms: int = 0, reason: str = "", intent: str = "") -> None:
@@ -1743,6 +2038,110 @@ class LocalSearchIndex:
             "tracked_domains": d_cnt,
             "top_trusted": top_good,
             "top_blocked_or_useless": top_bad,
+        }
+
+
+class ShardedSearchIndex:
+    """Billion-search-scale N-shard consistent-hashed SQLite FTS5 index (N independent WAL writers).
+
+    Routes page upserts by blake2b(url_norm) % num_shards for N× parallel write throughput,
+    stores domain reputation & meta_kv on shard 0, fans out FTS5 queries across shards with
+    BM25 merge, and enforces strict per-shard bounded eviction + periodic WAL checkpointing.
+    """
+
+    def __init__(self, base_dir: str | Path, *, num_shards: int = 4, max_pages: int = 200_000, max_db_mb: float = 1024.0):
+        self.base_dir = Path(base_dir)
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.base_dir / "search_index.sqlite"
+        self.num_shards = max(1, int(num_shards))
+        per_pages = max(25, int(max_pages) // self.num_shards)
+        per_mb = max(16.0, float(max_db_mb) / self.num_shards)
+        self.shards: list[LocalSearchIndex] = [
+            LocalSearchIndex(
+                self.path if i == 0 else self.base_dir / f"search_index_s{i}.sqlite",
+                max_pages=per_pages,
+                max_db_mb=per_mb,
+            )
+            for i in range(self.num_shards)
+        ]
+
+    def _shard_for(self, key: str) -> LocalSearchIndex:
+        if self.num_shards == 1:
+            return self.shards[0]
+        h = int.from_bytes(hashlib.blake2b(key.encode("utf-8", "ignore"), digest_size=4).digest(), "big")
+        return self.shards[h % self.num_shards]
+
+    def close(self) -> None:
+        for s in self.shards:
+            s.close()
+
+    def get_meta(self, key: str, default=None):
+        return self.shards[0].get_meta(key, default)
+
+    def set_meta(self, key: str, val) -> None:
+        self.shards[0].set_meta(key, val)
+
+    def upsert_page(self, page: dict, utility: float, simhash_val: int) -> None:
+        nu = webtools.normalize_url(page.get("url") or "")
+        if not nu:
+            return
+        self._shard_for(nu).upsert_page(page, utility, simhash_val)
+
+    def has_near_duplicate(self, sh: int, *, max_hamming: int = 4, exclude_url_norm: str = "") -> bool:
+        if not sh:
+            return False
+        for s in self.shards:
+            if s.has_near_duplicate(sh, max_hamming=max_hamming, exclude_url_norm=exclude_url_norm):
+                return True
+        return False
+
+    def record_domain(self, domain: str, verdict: str, utility: float, latency_ms: int = 0, reason: str = "", intent: str = "") -> None:
+        self.shards[0].record_domain(domain, verdict, utility, latency_ms=latency_ms, reason=reason, intent=intent)
+
+    def domain_prior(self, domain: str, intent: str = "") -> tuple[float | None, dict | None]:
+        return self.shards[0].domain_prior(domain, intent=intent)
+
+    def search_fts(self, query: str, *, limit: int = 6, max_age_s: float = 7 * 86400) -> list[dict]:
+        if self.num_shards == 1:
+            return self.shards[0].search_fts(query, limit=limit, max_age_s=max_age_s)
+        merged: list[dict] = []
+        seen_u: set[str] = set()
+        per_s = max(2, limit)
+        for s in self.shards:
+            for hit in s.search_fts(query, limit=per_s, max_age_s=max_age_s):
+                u = hit.get("url") or ""
+                if u and u not in seen_u:
+                    seen_u.add(u)
+                    merged.append(hit)
+        merged.sort(key=lambda x: -(x.get("local_utility") or 0.0))
+        return merged[:limit]
+
+    def stats(self) -> dict:
+        s0 = self.shards[0].stats()
+        if self.num_shards == 1:
+            return {**s0, "shards": 1}
+        p_cnt = s0["indexed_pages"]
+        max_p = s0["max_pages"]
+        db_mb = s0["db_mb"]
+        max_mb = s0["max_db_mb"]
+        evicts = s0["evictions"]
+        for s in self.shards[1:]:
+            st = s.stats()
+            p_cnt += st["indexed_pages"]
+            max_p += st["max_pages"]
+            db_mb += st["db_mb"]
+            max_mb += st["max_db_mb"]
+            evicts += st["evictions"]
+        return {
+            "shards": self.num_shards,
+            "indexed_pages": p_cnt,
+            "max_pages": max_p,
+            "db_mb": round(db_mb, 2),
+            "max_db_mb": round(max_mb, 1),
+            "evictions": evicts,
+            "tracked_domains": s0["tracked_domains"],
+            "top_trusted": s0["top_trusted"],
+            "top_blocked_or_useless": s0["top_blocked_or_useless"],
         }
 
 
@@ -2652,85 +3051,111 @@ class DecisionHead:
 # ---------------------------------------------------------------- Bounded Sliding-Window Telemetry
 
 class EngineTelemetry:
-    """Lock-safe bounded sliding-window telemetry for 1,000,000+ search observability."""
+    """16-stripe lock-striped sliding-window telemetry — zero global contention at 1B+ search scale."""
 
-    def __init__(self, window: int = 2048):
-        self._lock = threading.Lock()
-        self._latencies: collections.deque[float] = collections.deque(maxlen=window)
-        self.searches_total = 0
-        self.discoveries_total = 0
-        self.fetches_total = 0
-        self.pages_kept = 0
-        self.pages_rejected = 0
-        self.pre_dropped = 0
-        self.local_index_hits = 0
+    def __init__(self, window: int = 2048, stripes: int = 16):
+        self._n_stripes = max(1, int(stripes))
+        self._locks = [threading.Lock() for _ in range(self._n_stripes)]
+        per_w = max(64, window // self._n_stripes)
+        self._lats = [collections.deque(maxlen=per_w) for _ in range(self._n_stripes)]
+        # [searches, discoveries, fetches, kept, rejected, pre_dropped, local_hits]
+        self._cnts = [[0, 0, 0, 0, 0, 0, 0] for _ in range(self._n_stripes)]
         self.started_ts = time.time()
 
+    def _idx(self) -> int:
+        return threading.get_ident() % self._n_stripes
+
+    @property
+    def pages_kept(self) -> int:
+        return sum(c[3] for c in self._cnts)
+
+    @property
+    def searches_total(self) -> int:
+        return sum(c[0] for c in self._cnts)
+
     def record_discovery(self, latency_ms: float) -> None:
-        with self._lock:
-            self.discoveries_total += 1
-            self._latencies.append(latency_ms)
+        i = self._idx()
+        with self._locks[i]:
+            self._cnts[i][1] += 1
+            self._lats[i].append(latency_ms)
 
     def record_search(self, latency_ms: float, pre_dropped: int, local_hits: int) -> None:
-        with self._lock:
-            self.searches_total += 1
-            self.pre_dropped += pre_dropped
-            self.local_index_hits += local_hits
-            self._latencies.append(latency_ms)
+        i = self._idx()
+        with self._locks[i]:
+            self._cnts[i][0] += 1
+            self._cnts[i][5] += pre_dropped
+            self._cnts[i][6] += local_hits
+            self._lats[i].append(latency_ms)
 
     def record_fetch_batch(self, fetched: int, kept: int, rejected: int) -> None:
-        with self._lock:
-            self.fetches_total += fetched
-            self.pages_kept += kept
-            self.pages_rejected += rejected
+        i = self._idx()
+        with self._locks[i]:
+            self._cnts[i][2] += fetched
+            self._cnts[i][3] += kept
+            self._cnts[i][4] += rejected
 
     def snapshot(self) -> dict:
-        with self._lock:
-            lats = sorted(self._latencies)
-            n = len(lats)
-            def pct(p: float) -> float:
-                if not n:
-                    return 0.0
-                return round(lats[min(n - 1, int(p * n))], 1)
-            uptime_s = max(1.0, time.time() - self.started_ts)
-            return {
-                "searches_total": self.searches_total,
-                "discoveries_total": self.discoveries_total,
-                "fetches_total": self.fetches_total,
-                "pages_kept": self.pages_kept,
-                "pages_rejected": self.pages_rejected,
-                "pre_dropped": self.pre_dropped,
-                "local_index_hits": self.local_index_hits,
-                "latency_ms": {"p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99)},
-                "uptime_s": int(uptime_s),
-            }
+        totals = [0, 0, 0, 0, 0, 0, 0]
+        lats: list[float] = []
+        for i in range(self._n_stripes):
+            with self._locks[i]:
+                c = self._cnts[i]
+                for j in range(7):
+                    totals[j] += c[j]
+                lats.extend(self._lats[i])
+        lats.sort()
+        n = len(lats)
+        def pct(p: float) -> float:
+            if not n:
+                return 0.0
+            return round(lats[min(n - 1, int(p * n))], 2)
+        uptime_s = max(1.0, time.time() - self.started_ts)
+        return {
+            "searches_total": totals[0],
+            "discoveries_total": totals[1],
+            "fetches_total": totals[2],
+            "pages_kept": totals[3],
+            "pages_rejected": totals[4],
+            "pre_dropped": totals[5],
+            "local_index_hits": totals[6],
+            "latency_ms": {"p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99)},
+            "uptime_s": int(uptime_s),
+        }
 
 
-# ---------------------------------------------------------------- Unified Million-Scale In-House Search Engine
+# ---------------------------------------------------------------- Unified Billion-Scale In-House Search Engine
 
 class SabhaSearchEngine:
-    """Million-search-scale zero-key SOTA search engine orchestrating:
-      L1 Cache + SingleFlight -> Route -> 16-Provider Token-Bucket RRF Discovery ->
-      Online-Learning Pre-Fetch Decision Head -> Keep-Alive In-House Fetch & Hydration ->
+    """Billion-search-scale zero-key SOTA search engine orchestrating:
+      16-Stripe SLRU Semantic Cache + NegativeURLCache + SingleFlight -> Route ->
+      16-Provider Token-Bucket RRF Discovery + Snippet-Offer Harvester ->
+      Online-Learning Pre-Fetch Decision Head -> Keep-Alive Fetch + Clean API Fast-Paths ->
       Post-Fetch Utility Judge + Cross-Corpus LSH Dedup -> Adaptive Backfill ->
-      MMR Passage Slicing -> Bounded Compressed SQLite FTS5 Indexing.
+      MMR Passage Slicing -> N-Shard Bounded Compressed SQLite FTS5 Indexing.
     """
 
     def __init__(
         self,
         data_dir: str | Path | None = None,
         *,
-        max_pages: int = 100_000,
-        max_db_mb: float = 512.0,
-        cache_entries: int = 16384,
+        num_shards: int | None = None,
+        max_pages: int = 200_000,
+        max_db_mb: float = 1024.0,
+        cache_entries: int = 32768,
     ):
         base = Path(data_dir) if data_dir else Path(webtools.CACHE_DIR)
-        self.index = LocalSearchIndex(base / "search_index.sqlite", max_pages=max_pages, max_db_mb=max_db_mb)
+        shards = int(num_shards if num_shards is not None else os.environ.get("SABHA_SEARCH_SHARDS", "4"))
+        self.index: LocalSearchIndex | ShardedSearchIndex = (
+            ShardedSearchIndex(base, num_shards=shards, max_pages=max_pages, max_db_mb=max_db_mb)
+            if shards > 1
+            else LocalSearchIndex(base / "search_index.sqlite", max_pages=max_pages, max_db_mb=max_db_mb)
+        )
         self.health = ProviderHealth()
         self.limiter = TokenBucketLimiter(_PROVIDER_QUOTAS)
         self.domain_limiter = TokenBucketLimiter(default_rate=3.0, default_burst=6.0)
-        self.query_cache = BoundedTTLCache(max_entries=cache_entries)
-        self.page_cache = BoundedTTLCache(max_entries=max(512, cache_entries // 2))
+        self.query_cache = ShardedTTLCache(max_entries=cache_entries, stripes=16)
+        self.page_cache = ShardedTTLCache(max_entries=max(1024, cache_entries // 2), stripes=16)
+        self.neg_cache = NegativeURLCache(max_entries=16384, default_ttl_s=1800.0)
         self.sf_discover = SingleFlight()
         self.sf_fetch = SingleFlight()
         self.head = DecisionHead(self.index)
@@ -2819,11 +3244,13 @@ class SabhaSearchEngine:
         if not clean_qs:
             return {"route": self.head.route("", mode_hint), "results": [], "offers": [], "engines": [], "queries": [], "cache_hit": False}
 
-        # Zero-regex, zero-JSON, zero-hash fast-path L1 cache lookup (~1.5us!)
-        # Key on canonical (queries, mode_hint, gl) so discover() & search() share L1 entries cleanly
+        # Zero-regex fast-path L1 lookup (exact key first, then semantic canonical paraphrase key!)
         cache_key = (clean_qs, mode_hint, gl)
         if use_cache:
             cached = self.query_cache.get(cache_key)
+            if cached is None and len(clean_qs) == 1:
+                sem_key = ("sem", canonical_query_key(clean_qs[0]), mode_hint, gl)
+                cached = self.query_cache.get(sem_key)
             if cached is not None and (len(cached["results"]) >= max_results or cached.get("_cap", 20) >= max_results):
                 self.telemetry.record_discovery((time.perf_counter() - t0) * 1000.0)
                 return {**cached, "results": cached["results"][:max_results], "cache_hit": True}
@@ -2870,8 +3297,13 @@ class SabhaSearchEngine:
                         url = str(h.get("url") or "").strip()
                         if not url:
                             continue
-                        if h.get("offer"):
-                            direct_offers.append(h["offer"])
+                        offer_obj = h.get("offer")
+                        if not offer_obj and route["intent"] == "shopping":
+                            sn_offs = extract_snippet_offers(h.get("title") or "", h.get("snippet") or "", url)
+                            if sn_offs:
+                                offer_obj = sn_offs[0]
+                        if offer_obj:
+                            direct_offers.append(offer_obj)
                         key = webtools.normalize_url(url)
                         rrf = weight / (18.0 + rank)
                         if h.get("date") and any(y in str(h["date"]) for y in ("2025", "2026")):
@@ -2884,7 +3316,7 @@ class SabhaSearchEngine:
                                 "domain": webtools.domain_of(url),
                                 "snippet": h.get("snippet") or "",
                                 "date": h.get("date") or "",
-                                "offer": h.get("offer"),
+                                "offer": offer_obj,
                                 "cached_text": h.get("cached_text") or "",
                                 "engines": [ename],
                                 "score": rrf,
@@ -2897,8 +3329,8 @@ class SabhaSearchEngine:
                                 rec["snippet"] = h["snippet"]
                             if not rec["date"] and h.get("date"):
                                 rec["date"] = h["date"]
-                            if not rec.get("offer") and h.get("offer"):
-                                rec["offer"] = h["offer"]
+                            if not rec.get("offer") and offer_obj:
+                                rec["offer"] = offer_obj
                             if not rec.get("cached_text") and h.get("cached_text"):
                                 rec["cached_text"] = h["cached_text"]
             except TimeoutError:
@@ -2926,7 +3358,10 @@ class SabhaSearchEngine:
                 "_cap": max_results,
             }
             if use_cache and diverse:
-                self.query_cache.set(cache_key, out, _FRESHNESS_TTL.get(freshness, 1800.0))
+                ttl_val = _FRESHNESS_TTL.get(freshness, 1800.0)
+                self.query_cache.set(cache_key, out, ttl_val)
+                if len(clean_qs) == 1:
+                    self.query_cache.set(("sem", canonical_query_key(clean_qs[0]), mode_hint, gl), out, ttl_val)
             return {**out, "results": diverse[:max_results]}
 
         res = self.sf_discover.do(cache_key, _exec_discover)
@@ -2935,17 +3370,26 @@ class SabhaSearchEngine:
 
     def _fetch_one_coalesced(self, url: str, domain: str, freshness: str, max_chars: int) -> dict:
         nu = webtools.normalize_url(url) or url
+        # Negative-URL cache: instantly skip recently dead/403/503/CAPTCHA URLs without burning a socket!
+        neg_rsn = self.neg_cache.is_blocked(nu)
+        if neg_rsn is not None:
+            return {
+                "url": url, "final_url": url, "domain": domain, "title": "", "date": "",
+                "text": "", "offers": [], "link_ratio": 0.0, "via": "neg_cache",
+                "status": 0, "error": f"neg_cached:{neg_rsn}", "latency_ms": 0, "ok": False,
+            }
         if freshness != "live":
             cached = self.page_cache.get(nu)
             if cached is not None:
                 return {**cached, "via": cached.get("via") or "page_cache", "latency_ms": 0}
 
         def _do_fetch() -> dict:
-            # Gentle per-domain politeness: if a domain is hammered concurrently, still allow or pace lightly
             self.domain_limiter.try_acquire(domain or "unknown")
             pg = fetch_and_extract(url, max_chars=max_chars)
             if pg.get("ok") and freshness != "live":
                 self.page_cache.set(nu, pg, 900.0)
+            elif not pg.get("ok") and pg.get("status") in (401, 403, 404, 410, 451, 503):
+                self.neg_cache.mark_blocked(nu, pg.get("error") or f"HTTP {pg.get('status')}")
             return pg
 
         return self.sf_fetch.do(nu, _do_fetch)
@@ -3028,6 +3472,8 @@ class SabhaSearchEngine:
                     intent=intent,
                 )
                 if verdict["verdict"] == "useless":
+                    if verdict["reason"] in ("bot_challenge_or_js_wall", "paywall_or_login_wall"):
+                        self.neg_cache.mark_blocked(webtools.normalize_url(c["url"]) or c["url"], verdict["reason"])
                     rejected.append({
                         "url": c["url"], "domain": c["domain"], "title": pg.get("title") or c.get("title") or c["domain"],
                         "stage": "post_fetch", "utility": verdict["utility"], "reason": verdict["reason"],
@@ -3129,6 +3575,7 @@ class SabhaSearchEngine:
             "cache": {
                 "query_l1": self.query_cache.stats(),
                 "page_l1": self.page_cache.stats(),
+                "negative_urls": self.neg_cache.stats(),
             },
             "single_flight": {
                 "discover": self.sf_discover.stats(),

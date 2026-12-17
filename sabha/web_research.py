@@ -26,6 +26,7 @@ from aiohttp import web
 
 from . import webtools
 from .codex import _parse_json_obj, _pick_model
+from .search_agent import AutonomousSearchAgent, RetailPriceIntelligence
 from .search_engine import ENGINE_VERSION, NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
 from .talk import ChatError, stream_chat, strip_think
 from .util import ApiError, new_id, now, short
@@ -130,11 +131,15 @@ def _fallback_queries(query: str, mode: str, region: str) -> list[str]:
     return [query.strip()[:100], f"{base} 2025 2026", f"{base} comparison review"]
 
 
-_CONF_RANK = {"serper_shopping": 0, "json_ld": 1, "hydration_json": 2, "meta_og": 3, "page_text": 4}
+_CONF_RANK = {"serper_shopping": 0, "json_ld": 1, "hydration_json": 2, "microdata": 3, "meta_og": 4, "page_text": 5, "search_snippet": 6}
 
 
-def merge_offers(offers: list[dict]) -> list[dict]:
-    """Deduplicate verified offers per (merchant, rounded price, currency), preferring JSON-LD/Shopping over regex."""
+def merge_offers(offers: list[dict], *, query: str = "", region: str = "") -> list[dict]:
+    """Deduplicate verified offers per (merchant, rounded price, currency) with accessory & outlier protection."""
+    if query:
+        filtered = RetailPriceIntelligence.filter_and_rank(query, offers, region=region)
+        if filtered["offers"]:
+            return filtered["offers"]
     best: dict[tuple[str, str, int], dict] = {}
     for o in offers:
         p = o.get("price")
@@ -143,15 +148,15 @@ def merge_offers(offers: list[dict]) -> list[dict]:
         merch = (o.get("merchant") or webtools.domain_of(o.get("url") or "") or "unknown").lower().strip()
         cur = (o.get("currency") or "").upper()
         key = (merch, cur, int(round(p)))
-        rank = _CONF_RANK.get(o.get("verified_via") or "page_text", 4)
+        rank = _CONF_RANK.get(o.get("verified_via") or "page_text", 5)
         cur_best = best.get(key)
-        if cur_best is None or rank < _CONF_RANK.get(cur_best.get("verified_via") or "page_text", 4):
+        if cur_best is None or rank < _CONF_RANK.get(cur_best.get("verified_via") or "page_text", 5):
             best[key] = o
     out = sorted(
         best.values(),
         key=lambda x: (
             0 if x.get("in_stock") is not False else 1,
-            _CONF_RANK.get(x.get("verified_via") or "page_text", 4) if x.get("price") is None else 0,
+            _CONF_RANK.get(x.get("verified_via") or "page_text", 5) if x.get("price") is None else 0,
             float(x.get("price") or 1e18),
         ),
     )
@@ -564,7 +569,7 @@ class WebResearchManager:
                 break
 
             # Critic pass: check gaps before deciding whether to run Round 2
-            merged_now = merge_offers(all_offers)
+            merged_now = merge_offers(all_offers, query=q, region=region)
             ev_summary = "\n".join(
                 f"- [{pg.get('verdict')}, {int(round((pg.get('utility') or 0)*100))}%] {pg.get('title')} ({pg.get('domain')}, {pg.get('date') or 'undated'}): {short(pg.get('best_excerpt') or pg.get('snippet') or '', 160)}"
                 for pg in list(kept_pages.values())[:8]
@@ -591,7 +596,7 @@ class WebResearchManager:
                 break
             cur_queries = fqs
 
-        merged_offers = merge_offers(all_offers)
+        merged_offers = merge_offers(all_offers, query=q, region=region)
 
         # Rank verified high-value/usable pages first (by utility score), then top snippet_only if needed
         verified_list = sorted(kept_pages.values(), key=lambda x: -float(x.get("utility") or 0.0))
@@ -794,10 +799,23 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         out = await asyncio.to_thread(eng.search_batch, qs, max_concurrency=conc, mode_hint=mode_h)
         return web.json_response({"count": len(out), "results": out, "telemetry": eng.telemetry.snapshot()})
 
+    async def agent_research(request):
+        b = await body_of(request)
+        goal = str(b.get("query") or b.get("goal") or "").strip()
+        if not goal:
+            raise ApiError(400, "query must be non-empty")
+        mode_h = str(b.get("mode") or "")
+        max_hops = max(1, min(2, int(b.get("max_hops") or 2)))
+        target_sources = max(2, min(14, int(b.get("target_sources") or 8)))
+        agent = AutonomousSearchAgent(mgr(request).engine)
+        out = await asyncio.to_thread(agent.research, goal, mode_hint=mode_h, max_hops=max_hops, target_sources=target_sources)
+        return web.json_response(out)
+
     router.add_get("/api/web-research", list_)
     router.add_get("/api/web-research/engine", engine_status)
     router.add_post("/api/web-research/triage", triage_dryrun)
     router.add_post("/api/web-research/batch", batch_search)
+    router.add_post("/api/web-research/agent", agent_research)
     router.add_post("/api/web-research/sync", sync_)
     router.add_post("/api/web-research", create)
     router.add_get("/api/web-research/{id}", get_)
