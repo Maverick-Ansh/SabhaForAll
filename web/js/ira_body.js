@@ -63,9 +63,10 @@ function handEl(spec) {
   return anchor;
 }
 
-// Companions painted with their hands busy: arms crossed (Ira, Zara, Tara), holding a folder (Chloe) or a
-// tablet (Sora), hands clasped (Maya). Their pen shows only once a rig has freed those hands on screen.
-export const BUSY_HANDS = new Set(['ira', 'zara', 'tara', 'chloe', 'sora', 'maya']);
+// Companions painted with their hands busy: arms crossed (Ira, Zara, Tara; Elena partly, her fingertips on the
+// other sleeve), holding a folder (Chloe) or a tablet (Sora), hands clasped (Maya). Their pen shows only once a
+// rig has freed those hands on screen. Aria, Diya and Meera are painted with their hands out of the way.
+export const BUSY_HANDS = new Set(['ira', 'zara', 'tara', 'elena', 'chloe', 'sora', 'maya']);
 
 // Whether her pen can show now (free), or never will for this body on this screen (penless).
 //   known    her body art, or that she has none, is known for the companion on screen
@@ -102,6 +103,14 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
   const clock = typeof timers.now === 'function' ? () => timers.now() : () => performance.now();
   // the pen may be shown: her hands are free, and they can be
   const free = () => !penless() && ready() === true;
+  // the line in progress settles through `active` (also during its closing pause), so destroy can settle it;
+  // `writingOn`: what the avatar was last told, so destroy tells it writing is over only if it was not
+  let active = null,
+    writingOn = false;
+  const tell = (st) => {
+    writingOn = st.writing;
+    onWriting?.(st);
+  };
   let pad = null,
     list = null,
     leaveTimer = 0,
@@ -148,6 +157,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
   }
 
   function scheduleLeave() {
+    if (closed) return; // writes still queued at destroy drain without new timers
     timers.clearTimeout(leaveTimer);
     leaveTimer = later(() => {
       if (pending || !pad) return;
@@ -163,8 +173,16 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
   }
 
   function writeOne(text) {
-    return new Promise((resolve) => {
-      if (closed) return resolve();
+    return new Promise((done) => {
+      if (closed) return done();
+      let settled = false;
+      const resolve = () => {
+        if (settled) return;
+        settled = true;
+        if (active === resolve) active = null;
+        done();
+      };
+      active = resolve;
       ensurePad();
       timers.clearTimeout(leaveTimer);
       const line = document.createElement('li');
@@ -172,7 +190,8 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const ink = document.createElement('span');
       ink.className = 'ira-pad-ink';
       line.append(ink);
-      current = { line, pen: null, atOnce: null };
+      // deadline: when a wait for her hands gives up, set when they were lost (recheck) or first waited for
+      const me = (current = { line, pen: null, atOnce: null, deadline: null });
       list.append(line);
       while (list.children.length > 3) list.firstElementChild.remove(); // the pad holds the last three
 
@@ -188,7 +207,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
           current = null;
         }
         line.classList.add('is-done'); // draws the tick
-        onWriting?.({ writing: false, stroke: 0 });
+        tell({ writing: false, stroke: 0 });
         later(resolve, 260);
       };
       // reduced motion or hands that cannot be freed, from the start or part way: the rest at once, no pen
@@ -205,18 +224,17 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       if (reduced() || penless()) return atOnce();
       const { at, total } = planStrokes(shown, { seed: shown.length * 31 + list.children.length });
       const chars = [...shown];
-      onWriting?.({ writing: true, stroke: 0 });
-      let i = 0,
-        deadline = null;
+      tell({ writing: true, stroke: 0 });
+      let i = 0;
       const step = () => {
         if (over) return;
         if (closed) return quit();
         if (reduced() || penless()) return atOnce();
         // her hands were taken back, or the pen with them (recheck): the line waits for them again
-        if (!free() || !current?.pen) {
-          current?.pen?.remove();
-          if (current?.line === line) current.pen = null;
-          deadline = null;
+        if (!free() || !me.pen) {
+          me.pen?.remove();
+          me.pen = null;
+          me.deadline ??= clock() + READY_WAIT;
           return wait();
         }
         // write every character that is due (timers can fire late on a busy main thread)
@@ -224,7 +242,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         let out = '';
         while (i < chars.length && at[i] <= t0 + 12) out += chars[i++];
         ink.append(document.createTextNode(out));
-        if (/\S/.test(out)) onWriting?.({ writing: true, stroke: i / chars.length });
+        if (/\S/.test(out)) tell({ writing: true, stroke: i / chars.length });
         if (i >= chars.length) later(finish, 140);
         else later(step, at[i] - t0);
       };
@@ -232,7 +250,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       const begin = () => {
         const pen = penFor(hand());
         line.append(pen);
-        if (current?.line === line) current.pen = pen;
+        me.pen = pen;
         later(step, 220);
       };
       // Free hands first: a timer that fires late (a busy main thread) and finds them free may still bring
@@ -241,12 +259,12 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
         if (over) return;
         if (closed) return quit();
         if (reduced() || penless()) return atOnce();
-        deadline ??= clock() + READY_WAIT;
+        me.deadline ??= clock() + READY_WAIT;
         if (free()) {
-          deadline = null;
+          me.deadline = null;
           return begin();
         }
-        if (clock() >= deadline) return atOnce();
+        if (clock() >= me.deadline) return atOnce();
         later(wait, 40);
       };
       wait();
@@ -263,6 +281,7 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
     if (current.pen && !free()) {
       current.pen.remove();
       current.pen = null;
+      current.deadline ??= clock() + READY_WAIT; // the wait for her hands counts from now
     }
   }
 
@@ -293,12 +312,15 @@ export function createNotePad(host, { reduced = () => false, onWriting, hand = (
       current.pen = pen;
     },
     destroy() {
+      if (closed) return;
       closed = true;
       for (const id of live) timers.clearTimeout(id);
       live.clear();
       pad?.remove();
       pad = list = current = null;
-      onWriting?.({ writing: false, stroke: 0 });
+      // the line in progress (or in its closing pause) settles now; queued ones then settle at once
+      active?.();
+      if (writingOn) tell({ writing: false, stroke: 0 });
     },
   };
 }

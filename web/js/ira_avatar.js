@@ -1327,14 +1327,11 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         bodyArt(want).then((b) => {
           if (ticket !== loading || shown !== want) return;
           bodyFor = want;
-          // no body art: her hands are free now; with it, only once a frame has posed the rig (crossed arms
-          // installed on a frame where handsFree was still true let the pen in 7 ms after the note began)
-          if (!b) {
-            // none (or her rig failed to load): free, or, painted with busy hands, never on this screen
-            ({ free: handsFree, penless } = handsState({ known: true, busy: BUSY_HANDS.has(want), uncross: false, armDown: true }));
-            notes.recheck();
-            return;
-          }
+          // Whether her hands are free is said by the next frame drawn with her (handsState in tick), never
+          // here: with body art, crossed arms installed on a frame where handsFree was still true let the pen
+          // in 7 ms after the note began; with none (or a rig that failed to load) and the stage paused, the
+          // canvas still showed the old companion and a pen granted here wrote over her (Astra).
+          if (!b) return;
           renderer.setPoses(b.poses);
           body = b;
           notes.refreshHand();
@@ -1714,12 +1711,14 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     let armSt = body?.arm
       ? arm.update({ now, dt, talking: talking && speakingNow, engaged: GESTURE_MOODS.has(mood), still, blocked: writing.on || (crossSt ? !crossSt.open : false), range: cue.intensity, stresses: stressesAhead(), beat })
       : null;
+    if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
+    // from the pose this frame draws (a hold() included: a held presenting arm is not down)
     const hs = handsState({
       known: bodyFor === shown,
       busy: BUSY_HANDS.has(shown),
       uncross: Boolean(crossSt) && renderer.kind === 'gpu',
       open: Boolean(crossSt?.open),
-      armDown: !armSt || arm.phase === 'down',
+      armDown: !armSt || (typeof hold?.arm === 'number' ? hold.arm <= 1e-3 : arm.phase === 'down'),
     });
     if (hs.free !== handsFree || hs.penless !== penless || still !== wasStill) {
       // on this frame, not at the next stroke: hands taken back (reduced motion recrosses them at once, say)
@@ -1729,7 +1728,6 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       wasStill = still;
       notes.recheck();
     }
-    if (armSt && typeof hold?.arm === 'number') armSt = { s: hold.arm, hand: hold.arm, ox: 0, oy: 0, dpsi: 0, couple: 0, elbowDy: 0 };
     if (g.started && !still) S.nod.v += 10;
     // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,
     // must not linger long enough to read as a second pair of arms

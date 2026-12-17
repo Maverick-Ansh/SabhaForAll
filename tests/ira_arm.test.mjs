@@ -128,15 +128,36 @@ test("every companion's arm rig keeps the speed limits and the fingertips clear 
       assert.equal(sp.peaks.length, 1, `${id}, draws ${m}: peaks ${sp.peaks}`);
       if (m % 16 === 0) worst = Math.min(worst, clearance(f, rig));
     }
-    // asked again while a short gesture lowers (or still rises): turned round, within the same limits
-    for (let m = 0; m < 4096; m += 129)
-      for (let ask = 300; ask <= 3200; ask += 100) {
-        const arm = createArm({ rand: draws(m, 12) });
-        arm.force(250, 0);
-        const f = run(arm, 0, ask + 1500, (t) => (Math.abs(t - ask) < 1000 / 480 && arm.force(1500, t), {}), 1000 / 240, rig);
-        const sp = speeds(f);
-        assert.ok(sp.w < 520 && sp.v < 800, `${id}, draws ${m}, asked again at ${ask}: ${sp.w.toFixed(0)} deg/s, ${sp.v.toFixed(0)} px/s`);
+    // Asked again while a short gesture lowers (or still rises): turned round, within the same limits. A
+    // re-raise uses some 20 draws by then (the held frames draw accent timing too; up to 356 by the end), so
+    // every draw is set: all at one end, or all at one end but one at the other (Astra: only draw 4 at its
+    // top, asked at 1,462.5 ms, turns Aria's forearm at 517.9 deg/s). A full sweep of every frame takes 40 s
+    // a rig; this one asks every 17th frame, plus Astra's case itself.
+    const N = 40,
+      step = 1000 / 240,
+      patterns = [];
+    for (const base of [0, 0.999]) {
+      patterns.push({ base, k: -1 });
+      for (let k = 0; k < N; k++) patterns.push({ base, k });
+    }
+    const patRand = ({ base, k }) => {
+      let n = 0;
+      return () => (n++ === k ? 0.999 - base : base);
+    };
+    const reraise = (pat, fi) => {
+      const arm = createArm({ rand: patRand(pat) });
+      arm.force(250, 0);
+      const f = run(arm, 0, fi * step + 1400, (t) => (Math.abs(t - fi * step) < step / 2 && arm.force(1500, t), {}), step, rig);
+      return speeds(f);
+    };
+    let fastest = 0;
+    for (const pat of patterns)
+      for (const fi of [...Array(37)].map((_, j) => 72 + 17 * j).concat(pat.base === 0 && pat.k === 3 ? [351] : [])) {
+        const sp = reraise(pat, fi);
+        fastest = Math.max(fastest, sp.w);
+        assert.ok(sp.w < 520 && sp.v < 800, `${id}, draws ${pat.base}/${pat.k}, asked again at ${(fi * step).toFixed(1)}: ${sp.w.toFixed(1)} deg/s, ${sp.v.toFixed(0)} px/s`);
       }
+    if (id === 'aria') assert.ok(fastest > 515, `Astra's case is in the sweep (${fastest.toFixed(1)} deg/s)`);
     for (let seed = 1; seed <= 20; seed++) {
       const arm = createArm({ rand: prng(seed) });
       const stress = (t) => [0, 1, 2].map((k) => 700 * k + 700 - (t % 700) + 30);

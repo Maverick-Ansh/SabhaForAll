@@ -195,10 +195,39 @@ GPT Astra reviewed the code and the art, not just the plan.
   - **Speech:** a superseded utterance no longer touches the live one.
   - **Wait:** the wait runs on a clock.
   - **Cuff seam:** at the cuff, the hand now fills whatever the forearm's soft edge leaves. The rig
-    script measures see-through pixels inside the moving arm along the lift and refuses any (0 for
-    Ira and Aria).
+    script measures see-through pixels inside the moving arm along the lift and refuses a seam.
   - **Speeds:** the speed test sets each random draw at either end of its range on its own, and adds
     gestures asked for again mid-flight.
+
+- **Fifth review:** Astra confirmed the fourth review's cases (zero pen frames where the old code had
+  51–77) and held the release, narrowly, on:
+  - **Elena:** her fingertips rest on her other sleeve, a partly crossed pose, and she still got a pen
+    (31 frames).
+  - **Destroy:** destroying the pad mid-wait or in a line's closing pause left its notes unsettled
+    for good, and could tell the avatar twice that writing was over. This predates this branch.
+  - **Re-raise:** a re-raise reached 517.9°/s for Aria, not 492. Only the fourth draw sat at its top,
+    and the test fell back to 0.5 after twelve draws, while a re-raise uses about twenty.
+  - **Late deadline:** hands taken back mid-line started the 1.4 s wait at the next stroke, not when
+    they were taken (1,800 ms).
+  - **hold() and paused swaps:** a `hold()` of the presenting arm left the pen in, and a switch made
+    while the stage was paused granted the pen before the new companion was drawn.
+  - **Between checked poses:** 1–2 px under 75 % opacity remained at lift positions the seven checked
+    poses missed.
+
+  All fixed:
+  - **Elena** is in `BUSY_HANDS`.
+  - **Destroy** settles the line in progress, including its closing pause, exactly once. Queued notes
+    then settle at once without new timers, and the avatar is told writing is over only if it was not
+    already.
+  - **The wait** counts from the moment her hands were taken.
+  - **Readiness** is worked out from the pose the frame draws, `hold()` included, and only by a frame
+    drawn with the new companion.
+  - **The speed test** sets every draw: all at one end, or all but one. It asks again every 17th frame
+    plus Astra's own case. The true worst case, found by a 40 s search of every frame, is 517.9°/s for
+    Aria and 497.9°/s for Ira, inside the 520 ceiling.
+  - **The seam check** samples 41 points of the lift. It tolerates at most 3 px no lower than 50 %
+    opacity, which is what a notch in the outline leaves as it closes while the hand foreshortens:
+    1 px at 60–75 % at a few points. The old cut's seam (5–31 px at 42–53 %) fails it on both counts.
 
 ## Art status
 
@@ -208,7 +237,7 @@ GPT Astra reviewed the code and the art, not just the plan.
 | Aria | rest torso, presenting hand, pen hand | jointed arm live. Her v5 explain (seed 7) keeps the camel sleeve continuous. The hand is cut with its own outline (the jacket is close to her skin), tucked 4 px under the cuff, and fills whatever the forearm's soft edge leaves there, so the joint shows no pale ring, gap or see-through seam |
 | Meera | pen hand | |
 | Zara | four rest torsos | sleeves come out stiff and boxy; not picked. Painted with crossed arms and no rig to open them: her notes are completed without the pen |
-| Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless. Tara (crossed arms), Chloe, Sora and Maya are painted with busy hands, so their notes are completed without the pen |
+| Diya, Chloe, Sora, Maya, Elena, Tara | none yet | Maya, Chloe and Sora need their own guides (clasped hands, a folder, a tablet); the other pen hands came out flat or sleeveless. Tara (crossed arms), Elena (partly crossed), Chloe, Sora and Maya are painted with busy hands, so their notes are completed without the pen |
 
 How the frames got here: Astra's review of v3 passed none of 13 frames (shoulders moved, gold
 hardware appeared, a seam where the arms began, the hand read as a wave). v5 answers it: one neutral
@@ -223,8 +252,9 @@ The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 29 test
 - **Aria's path:** her shorter forearm swings through 157°, so her path's middle points are fitted to
   one whose angle advances evenly. That gives 388–489°/s, the wrist at 380–421 px/s, and fingertips
   15 px or more from the edge.
-- **Asked again mid-flight:** a gesture asked for again while the last one lowers peaks at 483°/s for
-  Ira and 492°/s for Aria.
+- **Asked again mid-flight:** a gesture asked for again while the last one lowers peaks at 497.9°/s
+  for Ira and 517.9°/s for Aria, the worst found by searching every frame with every draw at either
+  end. It is inside the 520 ceiling, but only just for Aria.
 - **Every rig:** every companion with an arm rig is held to the same limits.
 - **Cut short:** a lift cut short anywhere by writing stays inside both limits and never runs past
   the held pose.
@@ -244,16 +274,17 @@ The motion checks from Astra's spec are tests (`tests/ira_arm.test.mjs`, 29 test
 - **Fades:** every rig's baked fade passes the page's check; one that brightens slowly lower down
   does not.
 
-The note pad (`tests/ira_body.test.mjs`, 23 tests) checks every 10 ms that a pen is on the pad only
+The note pad (`tests/ira_body.test.mjs`, 25 tests) checks every 10 ms that a pen is on the pad only
 while her hands are free. It covers:
 - a slow load
 - a companion switch mid-note
-- readiness lost mid-line, acted on in the same call
+- readiness lost mid-line, acted on in the same call, with the wait counted from then
 - penless companions
 - a wait under timers that fire three times late
+- destroy while waiting, writing or in the closing pause
 
-The stage's readiness (`handsState`) is checked against a table covering Zara, Tara, a failed rig and
-the 2D fallback. The speech engine
+The stage's readiness (`handsState`) is checked against a table covering Zara, Tara, Elena, a failed
+rig and the 2D fallback. The speech engine
 (`tests/ira_speech.test.mjs`, 8 tests) runs against a fake audio clock and a fake browser voice. It
 checks the hand-over order with clauses fetched ahead, a push during the hand-over, no audio context
 (none, or autoplay blocked), synthesis errors, stops, and a cancelled utterance's late error. The
@@ -305,6 +336,15 @@ WebGL on SwiftShader (the CPU); the NVIDIA GPU stayed at 0 % and 0 MiB throughou
     pass.
   - **Aria's cuff:** in the shader at the top of the lift, her cuff has 1 px under 75 % opacity,
     down from 20.
+- **After the fifth review:**
+  - **Elena:** no pen in any frame; her note completes at 1.6 s, once her art is known. Zara, Tara,
+    Chloe, Sora and Maya still show none.
+  - **hold():** Aria's presenting arm held up mid-note: the pen is off for all 40 held frames and
+    returns on release.
+  - **Paused switch:** Ira paused, switched to Diya, then a note: no pen while the canvas still shows
+    Ira, and the line completes at the deadline.
+  - **Earlier checks:** reduced motion, the 2D fallback, a 503 rig, the slow load, the switch mid-note
+    and the failed clause all still pass.
 
 ## Not done yet (honest list)
 

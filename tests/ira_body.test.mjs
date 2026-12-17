@@ -522,12 +522,13 @@ test('reduced motion switched on while a note waits or is being written: the res
 
 test("the stage's readiness: painted busy hands with nothing to free them on screen are penless (Astra: Zara, Tara, a failed rig, the 2D fallback)", () => {
   const at = (id, o) => handsState({ known: true, busy: BUSY_HANDS.has(id), uncross: false, open: false, armDown: true, ...o });
-  for (const id of ['zara', 'tara', 'chloe', 'sora', 'maya']) assert.deepEqual(at(id, {}), { free: false, penless: true }, `${id}: no rig frees her hands`);
+  for (const id of ['zara', 'tara', 'elena', 'chloe', 'sora', 'maya']) assert.deepEqual(at(id, {}), { free: false, penless: true }, `${id}: no rig frees her hands`);
   assert.deepEqual(at('ira', {}), { free: false, penless: true }, 'Ira whose rig failed to load (a 503), or on the 2D fallback: penless');
   assert.deepEqual(at('ira', { uncross: true }), { free: false, penless: false }, 'Ira posed crossed by her rig: wait');
   assert.deepEqual(at('ira', { uncross: true, open: true }), { free: true, penless: false }, 'arms open: free');
   assert.deepEqual(at('ira', { uncross: true, open: true, armDown: false }), { free: false, penless: false }, 'presenting: wait');
-  for (const id of ['aria', 'diya', 'meera', 'elena']) assert.deepEqual(at(id, {}), { free: true, penless: false }, `${id}: hands free in her painting`);
+  // Elena's fingertips rest on her other sleeve (a partly crossed pose): busy, not free (Astra: 31 pen frames)
+  for (const id of ['aria', 'diya', 'meera']) assert.deepEqual(at(id, {}), { free: true, penless: false }, `${id}: hands free in her painting`);
   assert.deepEqual(handsState({ known: false, busy: true }), { free: false, penless: false }, 'body not known yet: wait, never penless');
 });
 
@@ -596,6 +597,58 @@ test('the wait for free hands is timed by the clock, not by counting timer callb
   assert.ok(doneAt >= READY_WAIT && doneAt <= READY_WAIT + 130, `completed at ${doneAt} ms`);
   await base.advance(1000);
   await done;
+});
+
+test('the wait after her hands are taken back mid-line counts from when they were taken (Astra: 1,800 ms)', async () => {
+  const host = new Node_('div');
+  const timers = fakeTimers();
+  let free = true;
+  const pad = createNotePad(host, { timers, ready: () => free });
+  const done = pad.write('ok');
+  await timers.advance(221);
+  const el = host.children[0];
+  assert.equal(el.querySelectorAll('.ira-pad-pen').length, 1);
+  free = false;
+  pad.recheck();
+  const lostAt = timers.now();
+  let doneAt = null;
+  for (let t = 0; t < 3000 && doneAt === null; t += 10) {
+    await timers.advance(10);
+    if (el.querySelectorAll('.ira-pad-ink')[0].textContent === 'ok') doneAt = timers.now();
+  }
+  assert.ok(doneAt - lostAt >= READY_WAIT && doneAt - lostAt <= READY_WAIT + 50, `completed ${doneAt - lostAt} ms after her hands were taken`);
+  await timers.advance(400);
+  await done;
+});
+
+test('destroyed mid-wait, mid-line or in the closing pause: every queued note settles, once told writing is over', async () => {
+  for (const when of ['waiting', 'writing', 'closing']) {
+    const host = new Node_('div');
+    const timers = fakeTimers();
+    const beats = [];
+    const pad = createNotePad(host, { timers, ready: () => when !== 'waiting', onWriting: (s) => beats.push(s.writing) });
+    let settled = 0;
+    const a = pad.write('likes oat milk').then(() => settled++);
+    const b = pad.write('and early starts').then(() => settled++);
+    await settle();
+    if (when === 'closing') {
+      // through the first line, into its 260 ms pause before the next begins
+      for (let t = 0; t < 6000 && !host.children[0].querySelectorAll('.ira-pad-line')[0].classList.contains('is-done'); t += 10) await timers.advance(10);
+      await timers.advance(100);
+    } else await timers.advance(when === 'waiting' ? 100 : 700);
+    assert.equal(pad.busy, true, `${when}: busy before destroy`);
+    pad.destroy();
+    await timers.advance(10000);
+    await Promise.all([a, b]);
+    assert.equal(settled, 2, `${when}: both notes settled`);
+    assert.equal(pad.busy, false, `${when}: not busy`);
+    const offs = beats.filter((w, i) => !w && (i === 0 || beats[i - 1])).length;
+    const ons = beats.filter((w, i) => w && (i === 0 || !beats[i - 1])).length;
+    assert.equal(offs, ons, `${when}: writing told over once per time it began (${beats})`);
+    assert.equal(beats.at(-1), false, `${when}: ends with writing over`);
+    pad.destroy(); // twice: nothing more
+    assert.equal(beats.at(-1), false);
+  }
 });
 
 test('empty notes are ignored', async () => {

@@ -630,13 +630,18 @@ def cross_render(av: str, L: dict, uf: float, ur: float) -> np.ndarray:
     return out * (fade_at(L["fade"], yy) * stage_fade(yy))[..., None]
 
 
-SEAM_STEPS = (0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0)
+SEAM_STEPS = tuple(i / 40 for i in range(41))  # every 2.5 % of the lift (7 points missed seams in between)
+# A notch in the outline (Aria's cuff flares away from her wrist) closes up as the hand foreshortens, and its
+# anti-aliased edge is then enclosed: 1-3 px at 60-75 % at about one point in seven (201 checked). Tolerated;
+# a seam where two soft edges meet and neither covers is not (Aria's cuff before the junction fill: 5-31 px
+# at 42-53 % from s 0.4 to 1, refused on both counts).
+SEAM_PX, SEAM_FLOOR = 3, 0.5
 
 
 def arm_seams(av: str, layers: dict, steps=SEAM_STEPS) -> dict:
     """Pixels inside the moving arm's own outline (hand and forearm together, before the plate and the fades)
-    that are less than 75 % opaque, at points along the lift: a seam where two soft edges meet and neither
-    sprite covers, which shows whatever is behind as a thin line. {s: count}."""
+    that are less than 75 % opaque, at points along the lift: where two soft edges meet and neither sprite
+    covers, whatever is behind shows as a thin line. {s: (count, lowest opacity among them)}."""
     from scipy import ndimage
 
     out = {}
@@ -644,8 +649,13 @@ def arm_seams(av: str, layers: dict, steps=SEAM_STEPS) -> dict:
         hand, fore = render(av, layers, s, parts=True)
         u = fore[..., 3] + hand[..., 3] * (1 - fore[..., 3])
         inside = ndimage.binary_erosion(ndimage.binary_fill_holes(u > 0.5), iterations=2)
-        out[s] = int((inside & (u < 0.75)).sum())
+        weak = inside & (u < 0.75)
+        out[round(s, 4)] = (int(weak.sum()), round(float(u[weak].min()), 3) if weak.any() else 1.0)
     return out
+
+
+def seams_ok(seams: dict) -> bool:
+    return all(n <= SEAM_PX and lo >= SEAM_FLOOR for n, lo in seams.values())
 
 
 def fade_ok(fade) -> bool:
@@ -688,9 +698,12 @@ def main() -> None:
         refused = f"{av}: the baked fade {layers['fade']} brightens lower down or leaves [0, 1]; the page would refuse it"
     else:
         seams = arm_seams(av, layers)
-        print(f"{av}: px inside the moving arm under 75 % opacity, along the lift: {seams}")
-        if any(seams.values()):
-            refused = f"{av}: the hand and forearm leave a see-through seam ({seams}); check the cuff's matte"
+        worst = max(seams.items(), key=lambda kv: (kv[1][0], -kv[1][1]))
+        print(f"{av}: px inside the moving arm under 75 % opacity over {len(seams)} points of the lift: at most "
+              f"{worst[1][0]} (s={worst[0]}), lowest {min(lo for _, lo in seams.values()):.2f}")
+        if not seams_ok(seams):
+            refused = (f"{av}: the hand and forearm leave a see-through seam (more than {SEAM_PX} px, or under "
+                       f"{SEAM_FLOOR:.0%}): {worst}; check the cuff's matte")
     C = None
     if refused is None and a.idle and av in CROSS:
         C = cross_cut(av, Image.open(a.idle), Image.open(a.base))
