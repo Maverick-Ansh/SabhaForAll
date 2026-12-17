@@ -33,6 +33,17 @@ log = logging.getLogger("sabha.web_research")
 
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
+# Search profiles. Extended keeps going wave after wave while each wave still finds something new, inside
+# hard budgets, and says why it stopped (docs/CLAUAST_PLAN.md section 5).
+EXTENDED = {"waves": 6, "max_waves": 8, "queries_per_wave": 3, "pages_per_wave": 5, "time_s": 600, "max_time_s": 900,
+            "max_queries": 18, "max_pages": 30, "stale_waves": 2, "sources": 14}
+STOP_REASONS = ("single_pass", "max_waves", "sufficient", "no_followups", "saturated", "budget_time",
+                "budget_queries", "budget_pages", "cancelled")
+
+
+def _norm_q(q: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", q.lower()).split())
+
 SHOPPING_RX = re.compile(
     r"\b(price|prices|cheapest|best\s+deal|deals?|buy|discount|coupon|offer|offers|cost|budget|"
     r"under\s*(?:₹|\$|rs\.?|inr|usd)?\s*\d|amazon|flipkart|croma|bestbuy|walmart|macbook|iphone|"
@@ -375,28 +386,46 @@ class WebResearchManager:
         *,
         mode: str = "",
         depth: str = "deep",
-        max_rounds: int = 2,
+        max_rounds: int | None = None,
         owner_context: str = "",
         seed_queries: list[str] | None = None,
         save: bool = True,
         step_cb=None,
+        progress_cb=None,
+        cancel=None,
+        time_budget_s: float | None = None,
     ) -> dict:
+        """depth quick: one wave. deep: up to 3 (default 2). extended: up to 8 (default 6) inside the
+        EXTENDED budgets, stopping early once the critic is satisfied or two waves in a row find nothing
+        new. `cancel()` -> True stops at the next wave boundary and seals what was found."""
         t0 = time.time()
         q = " ".join((query or "").split())[:500]
         if not q:
             raise ApiError(400, "query must be non-empty")
-        depth = "quick" if str(depth).lower() == "quick" else "deep"
-        max_rounds = 1 if depth == "quick" else max(1, min(3, int(max_rounds or 2)))
+        dl = str(depth).lower()
+        depth = dl if dl in ("quick", "extended") else "deep"
+        if depth == "quick":
+            max_rounds = 1
+        elif depth == "extended":
+            max_rounds = max(1, min(EXTENDED["max_waves"], int(max_rounds or 0) or EXTENDED["waves"]))
+        else:
+            max_rounds = max(1, min(3, int(max_rounds or 2)))
+        ext = depth == "extended"
+        budget_s = min(float(time_budget_s or EXTENDED["time_s"]), EXTENDED["max_time_s"]) if ext else None
+        cancelled = (lambda: bool(cancel())) if callable(cancel) else (lambda: False)
         mode_in = str(mode or "").strip().lower()
         inferred_mode = mode_in if mode_in in ("shopping", "tech", "news", "general") else detect_mode(q)
         region = detect_region(q)
 
-        def step(msg: str) -> None:
-            if step_cb:
-                try:
-                    step_cb(msg)
-                except Exception:
-                    pass
+        def step(msg: str, **detail) -> None:
+            # step_cb gets the plain line (watches, logs); progress_cb also gets the structure the
+            # live walk-through draws: the angles searched, the sites read, the gap being chased.
+            for cb, args in ((step_cb, (msg,)), (progress_cb, (msg, detail))):
+                if cb:
+                    try:
+                        cb(*args)
+                    except Exception:
+                        pass
 
         # Demo mode: deterministic mock evidence so unit tests & --demo work offline
         if getattr(self.hub.cfg, "demo", False):
@@ -455,14 +484,34 @@ class WebResearchManager:
         all_offers: list[dict] = []
         engines_used: set[str] = set()
         gaps_checked: list[str] = []
+        waves: list[dict] = []
+        stop_reason = "single_pass" if max_rounds == 1 else "max_waves"
+        stale = 0
+        seen_q = {_norm_q(x) for x in queries}
 
         # Iterative search -> parallel live fetch -> critic gap-fill
         cur_queries = queries
         rounds_done = 0
         for rd in range(1, max_rounds + 1):
+            if cancelled():
+                stop_reason = "cancelled"
+                break
+            if ext:
+                if rd > 1 and time.time() - t0 > budget_s:  # the first wave always runs
+                    stop_reason = "budget_time"
+                    break
+                room = EXTENDED["max_queries"] - len(all_queries)
+                if room <= 0:
+                    stop_reason = "budget_queries"
+                    break
+                cur_queries = cur_queries[:room]
             rounds_done = rd
+            before_urls = len(all_results)
+            before_pages = sum(1 for p in fetched_pages.values() if p.get("ok"))
+            before_domains = {r["domain"] for r in all_results.values()}
             all_queries.extend(cur_queries)
-            step(f"Round {rd}/{max_rounds}: searching {len(cur_queries)} angles in parallel…")
+            step(f"Round {rd}/{max_rounds}: searching {len(cur_queries)} angles in parallel…",
+                 phase="search", round=rd, queries=list(cur_queries))
             sr = await asyncio.to_thread(
                 webtools.multi_search, cur_queries, mode=inferred_mode,
                 max_results=14 if rd == 1 else 8, per_engine=6, max_per_domain=2, gl=region,
@@ -479,8 +528,12 @@ class WebResearchManager:
 
             # Parallel live page reading (bypassing 6h cache, extracting JSON-LD prices + Jina JS fallback)
             fetch_n = (6 if depth == "deep" else 4) if rd == 1 else 4
-            if new_urls:
-                step(f"Round {rd}/{max_rounds}: reading {min(fetch_n, len(new_urls))} live pages & extracting prices/facts…")
+            if ext:
+                fetch_n = min(EXTENDED["pages_per_wave"] + (1 if rd == 1 else 0), EXTENDED["max_pages"] - len(fetched_pages))
+            if new_urls and fetch_n > 0:
+                step(f"Round {rd}/{max_rounds}: reading {min(fetch_n, len(new_urls))} live pages & extracting prices/facts…",
+                     phase="read", round=rd, domains=[webtools.domain_of(u) for u in new_urls[:fetch_n]],
+                     found=len(all_results))
                 pages = await asyncio.to_thread(
                     webtools.fetch_pages_parallel, new_urls, fresh=True, max_pages=fetch_n, max_chars=5200,
                 )
@@ -489,7 +542,25 @@ class WebResearchManager:
                     fetched_pages[nu] = pg
                     all_offers.extend(pg.get("offers") or [])
 
+            read_now = sum(1 for p in fetched_pages.values() if p.get("ok"))
+            new_domains = {r["domain"] for r in all_results.values()} - before_domains
+            wave = {"wave": rd, "queries": list(cur_queries), "new_urls": len(all_results) - before_urls,
+                    "new_pages": read_now - before_pages, "new_domains": sorted(new_domains)[:8],
+                    "elapsed_s": round(time.time() - t0, 1)}
+            waves.append(wave)
             if rd >= max_rounds:
+                break
+            if ext:
+                # nothing new read and no new site: a stale wave; two in a row means the web is saturated
+                stale = stale + 1 if (wave["new_pages"] == 0 and not new_domains) else 0
+                if stale >= EXTENDED["stale_waves"]:
+                    stop_reason = "saturated"
+                    break
+                if len(fetched_pages) >= EXTENDED["max_pages"]:
+                    stop_reason = "budget_pages"
+                    break
+            if cancelled():
+                stop_reason = "cancelled"
                 break
 
             # Critic pass: check gaps before deciding whether to run Round 2
@@ -511,16 +582,28 @@ class WebResearchManager:
                 max_tokens=300,
             )
             if not isinstance(crit, dict) or crit.get("sufficient"):
+                stop_reason = "sufficient" if isinstance(crit, dict) else "no_followups"
                 break
             gap = str(crit.get("gap_reason") or "").strip()
             if gap:
                 gaps_checked.append(gap[:200])
-            fqs = [str(x).strip()[:150] for x in (crit.get("follow_up_queries") or []) if str(x or "").strip()][:3]
+            fqs = []
+            for x in crit.get("follow_up_queries") or []:
+                fq = str(x or "").strip()[:150]
+                if fq and _norm_q(fq) not in seen_q:  # never search the same thing twice
+                    seen_q.add(_norm_q(fq))
+                    fqs.append(fq)
+            fqs = fqs[:EXTENDED["queries_per_wave"] if ext else 3]
             if not fqs:
+                stop_reason = "no_followups"
                 break
+            wave["gap"] = gap[:200]
+            step(f"Not enough yet: {short(gap, 90) or 'chasing what is missing'}", phase="gap", round=rd, gap=gap[:200],
+                 queries=fqs)
             cur_queries = fqs
 
         merged_offers = merge_offers(all_offers)
+        n_sources = EXTENDED["sources"] if ext else 12
         # Build numbered source list (prioritizing pages we actually read & verified)
         ranked_sources = sorted(
             all_results.values(),
@@ -528,7 +611,7 @@ class WebResearchManager:
                 0 if (webtools.normalize_url(r["url"]) in fetched_pages and fetched_pages[webtools.normalize_url(r["url"])].get("ok")) else 1,
                 -(r.get("score") or 0),
             ),
-        )[:12]
+        )[:n_sources]
         sources = []
         evidence_blocks = []
         for idx, r in enumerate(ranked_sources, 1):
@@ -555,7 +638,9 @@ class WebResearchManager:
             for o in merged_offers[:12]
         )
 
-        step(f"Synthesizing verified report from {len(sources)} sources & {len(merged_offers)} offers…")
+        step(f"Synthesizing verified report from {len(sources)} sources & {len(merged_offers)} offers…",
+             phase="write", sources=len(sources), pages=sum(1 for p in fetched_pages.values() if p.get("ok")),
+             domains=list(dict.fromkeys(s["domain"] for s in sources))[:8])
         sys_p = SYNTH_SHOPPING if inferred_mode == "shopping" else SYNTH_GENERAL
         usr_p = (
             f"USER GOAL: {q}\n"
@@ -563,9 +648,14 @@ class WebResearchManager:
             + f"VERIFIED STRUCTURED OFFERS ({len(merged_offers)}):\n{offers_block or '(none extracted)'}\n\n"
             + f"FETCHED SOURCES ({len(sources)}):\n\n" + "\n\n---\n\n".join(evidence_blocks[:10])
         )
-        report = await self._llm_text(sys_p, usr_p, seat="deep", max_tokens=1600, timeout_s=210)
-        if not report:
+        if stop_reason == "cancelled":  # sealed as found: no more model time once the owner said stop
             report = self._deterministic_report(q, inferred_mode, merged_offers, sources)
+        else:
+            report = await self._llm_text(sys_p, usr_p.replace("\n\n---\n\n".join(evidence_blocks[:10]),
+                                                               "\n\n---\n\n".join(evidence_blocks[:14 if ext else 10])),
+                                          seat="deep", max_tokens=2200 if ext else 1600, timeout_s=240 if ext else 210)
+            if not report:
+                report = self._deterministic_report(q, inferred_mode, merged_offers, sources)
 
         rec = {
             "id": new_id("wr"),
@@ -579,6 +669,9 @@ class WebResearchManager:
             "offers": merged_offers,
             "sources": sources,
             "report": report,
+            "status": "cancelled" if stop_reason == "cancelled" else "complete",
+            "stop_reason": stop_reason,
+            "waves": waves,
             "stats": {
                 "rounds": rounds_done,
                 "queries_run": len(all_queries),
@@ -639,7 +732,7 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
             str(b.get("query") or ""),
             mode=str(b.get("mode") or ""),
             depth=str(b.get("depth") or "deep"),
-            max_rounds=int(b.get("max_rounds") or 2),
+            max_rounds=int(b.get("max_rounds") or 0) or None,
         )
         return web.json_response(out, status=201)
 

@@ -23,6 +23,7 @@ import importlib.util
 import json
 import logging
 import os
+import random
 import re
 import subprocess
 import threading
@@ -38,6 +39,9 @@ from . import webtools
 from .ira_lipsync import build_timeline, parse_acted_text
 from .ira_memory import IraMemory, _extract_json
 from .ira_tools import run_ira_agent_loop
+from .ira_poll import PagePoller
+from .ira_turns import TurnRegistry, choose_lane
+from .talk import ChatError, stream_chat, strip_think
 from .codex import _parse_json_obj
 from .models import auth_headers
 from .personal import agenda as cal_agenda
@@ -139,7 +143,10 @@ IRA_CHAT_SYSTEM = (
     "Personality: {companion_vibe} "
     "You have real native TOOLS for the owner's whole life and Sabha workspace:\n"
     "- Personal life: check_email, read_email, send_email, agenda, add_event, call_phone, contacts, save_contact, approvals, message_me\n"
-    "- Live Web & Autonomous Polling: web_scout (multi-engine verified prices & deep search), list_web_scouts, start_watch\n"
+    "- Live Web & Autonomous Polling: web_scout (multi-engine verified prices & deep search; depth extended for a long "
+    "search that reports back), list_web_scouts, start_watch\n"
+    "- Running work across Sabha: studio_list, studio_start, studio_status, studio_stop (long searches, page watches, "
+    "research runs). Start or stop only what the owner asked for, then say what is running\n"
     "- Cross-Sabha Omniscience: search_codex (analyzed repos & code blocks), list_codex_ideas (inline Code Ideas), search_studies (saved research papers)\n"
     "- Self-Editing Memory & Open Loops: memory_upsert (save preferences/people/projects/rules.md live), memory_search, commitment_add, commitment_list, commitment_done, schedule_task\n"
     "OPERATING RULES:\n"
@@ -151,6 +158,34 @@ IRA_CHAT_SYSTEM = (
     "6. ACTING CUES: Sprinkle 1 to 3 subtle inline emotion tags right before sentences when mood shifts: "
     "[warm], [happy], [excited], [laugh], [think], [curious], [focused], [surprised], [concerned], [sad], [playful], [proud], or [shy]. "
     "Never explain the tags; keep answers crisp and high-signal."
+)
+
+# Added to the system prompt when the answer is streamed to speech as it is written.
+# Said the instant a tool turn starts, while the model is still deciding what to look up: on a T4 the
+# first hop takes ~1.7 s, and silence that long reads as "did she hear me?". Short, in her voice,
+# never the same twice in a row; the model is told it already said it, so it does not say it again.
+ACKS = {
+    "default": ("On it.", "Sure, one sec.", "Okay, let me check.", "Got it, looking now."),
+    "diya": ("Haan, one sec.", "Okay, checking.", "Got it, looking now."),
+    "chloe": ("Right, one moment.", "Let me look.", "On it."),
+    "sora": ("On it!", "Checking now.", "Okay, one sec."),
+    "meera": ("Understood, checking.", "One moment.", "On it."),  # one sentence each: the cache key is the clause
+    "tara": ("On it.", "Give me a sec.", "Let me pull that up."),
+}
+
+LIVE_RULES = (
+    "\nLIVE VOICE: Your words are spoken aloud as you write them. Open with the key point in a short first "
+    "sentence. If you need a tool, call it FIRST with no lead-in text, and never say something is done, saved, "
+    "sent or found before the tool result confirms it. No markdown tables unless asked; keep it conversational."
+)
+
+# Lean prompt for conversational turns that need no tools (see ira_turns.choose_lane).
+FAST_SYSTEM = (
+    "You are {companion_name}, the owner's personal Chief-of-Staff companion inside Sabha. Personality: {companion_vibe} "
+    "This turn is conversation: answer from the chat and your own knowledge, warmly and briefly (1-4 sentences "
+    "unless asked for more). You cannot see the owner's calendar, mail or files in this turn, so never claim to "
+    "have checked them; offer to look if it helps. Open with the point. You may use at most one inline acting tag "
+    "such as [warm], [happy], [think], [curious], [focused], [concerned], [playful] right before a sentence."
 )
 
 ERRAND_SYSTEM = (
@@ -522,6 +557,9 @@ class IraManager:
         self.active_session_id: str = ""
         self.chat: list[dict] = []
         self._speech_cache = OrderedDict()
+        # Local GPU voice (sabha/tts_kokoro.py) when SABHA_TTS_URL is set; edge-tts is the fallback.
+        self._tts_http = None
+        self._tts_local_down_until = 0.0
         self.cfg: dict = self._load_cfg()
         self.state_mood: str = "idle"  # idle | listening | thinking | speaking | dreaming
         self.last_interaction_ts: float = now()
@@ -533,6 +571,8 @@ class IraManager:
         self._stt_model = None
         self._stt_error = ""
         self._stt_model_name = os.environ.get("SABHA_IRA_STT_MODEL", "base.en")
+        self.turns = TurnRegistry(self)
+        self.polls = PagePoller(self)  # page watches: real-time, no model calls per check
 
     # ------------------------------------------------------------ persistence
 
@@ -962,6 +1002,9 @@ class IraManager:
         if self._sched_task is None or self._sched_task.done():
             self._sched_task = asyncio.create_task(self._scheduler_loop())
         if not self.hub.cfg.demo:
+            self.polls.start()
+            if getattr(self, "_warm_task", None) is None or self._warm_task.done():
+                self._warm_task = asyncio.create_task(self._warm_acks())
             self._restore_colab_vault()
             asyncio.create_task(asyncio.to_thread(self.restore_from_cloud))
 
@@ -975,6 +1018,18 @@ class IraManager:
                 await self._sched_task
             except asyncio.CancelledError:
                 pass
+        await self.turns.close()
+        await self.polls.close()
+        warm = getattr(self, "_warm_task", None)
+        if warm is not None and not warm.done():
+            warm.cancel()
+            try:
+                await warm
+            except (asyncio.CancelledError, Exception):
+                pass
+        if self._tts_http is not None:
+            await self._tts_http.close()
+            self._tts_http = None
         for t in list(self._running.values()):
             t.cancel()
         if self._running:
@@ -1423,11 +1478,18 @@ class IraManager:
         ps = self.hub.personal.cfg
         return "\nOwner preferences: " + ps.get("rules", "") + "\nContacts: " + json.dumps(ps["contacts"])[:3000]
 
-    async def talk(self, text: str, *, source: str = "web") -> dict:
-        """Direct chat with Ira powered by her multi-step ReAct tool-calling brain (20+ tools)."""
+    async def talk(self, text: str, *, source: str = "web", turn=None) -> dict:
+        """Direct chat with Ira powered by her multi-step ReAct tool-calling brain (20+ tools).
+
+        With `turn` (sabha/ira_turns.py) every step and the answer text are published live as they happen;
+        without it the behaviour is the classic one-shot reply."""
         raw = str(text or "").strip()
         if not raw:
             raise ApiError(400, "message is empty")
+        if turn is not None:
+            turn.mark("admitted")
+            turn.lane = choose_lane(raw)
+            turn.set_state("working")
         self.last_interaction_ts = now()
         self.state_mood = "thinking"
         self.memory.record_episode(f"chat:{source}", raw)
@@ -1439,23 +1501,46 @@ class IraManager:
         if re.search(r"\b(?:remember(?:\s+that)?|forget(?:\s+that)?)\b", raw, re.I):
             _, ops = self.memory._heuristic_ops([{"text": raw}])
             changed = []
+            saved_ops = []
             for op in ops:
                 if op["op"] == "add" and self.memory.add_line(op["file"], op["line"]):
                     changed.append(f"saved to `{op['file']}`")
+                    saved_ops.append(op)
                 elif op["op"] == "prune" and self.memory.prune_matching(op["file"], op["match"]):
                     changed.append(f"pruned from `{op['file']}`")
             if changed:
                 mem_note = f" *(Memory updated: {', '.join(changed)}.)*"
+                if turn is not None:
+                    turn.lane = "agent"
+                    for op in saved_ops:
+                        if op["op"] == "add":
+                            turn.emit("ira.note", {"op_id": new_id("op"), "status": "saved", "file": op["file"],
+                                                   "text": short(str(op["line"]).lstrip("-* ").strip(), 240)})
+                    turn.step("memory", "Saved to memory: " + ", ".join(changed), "succeeded", kind="memory")
 
         # Check if owner directly asked Ira to orchestrate compute, worker cells, models, or agent configs!
         action = await self._maybe_direct_action(raw)
         if action is not None:
+            if turn is not None:
+                turn.lane = "action"
+                turn.step("action", short(action.get("reply") or "Direct action", 110), "succeeded", kind="action")
+                turn.publish(action["reply"])
             reply = action["reply"] + mem_note
             self.memory.record_episode("ira_action", short(reply, 400))
-            msg = {"id": new_id("im"), "role": "ira", "text": reply, "kind": "action", "action": action, "ts": now()}
+            msg = {"id": turn.reply_id if turn is not None else new_id("im"), "role": "ira", "text": reply,
+                   "kind": "action", "action": action, "ts": now()}
             self._append_chat(msg)
             self.state_mood = "idle"
             return {"ok": True, "message": msg, "action": action, "memory": self.memory.summary()}
+
+        if turn is not None and turn.lane == "fast" and not mem_note:
+            fast = await self._fast_reply(raw, turn)
+            if fast is not None:
+                return fast
+
+        ack = self._ack_line() if turn is not None else ""
+        if ack:
+            turn.acknowledge(ack)
 
         mem_ctx = self.memory.context_for(raw, max_chars=2200)
         active = [t for t in self.tasks.values() if t.get("status") in ("running", "queued", "scheduled")][:8]
@@ -1481,7 +1566,12 @@ class IraManager:
         ch_status = self.channels_status()
         asks_cal = any(k in low_raw for k in ("calendar", "schedule", "agenda", "today", "tomorrow", "event", "meeting", "free", "busy", "plan", "day"))
         if ch_status.get("calendar", {}).get("ok"):
+            if turn is not None:
+                turn.step("ctx_calendar", "Reading your calendar", kind="context")
             cal_feed = await self.feed("agenda", fresh=asks_cal)
+            if turn is not None:
+                turn.step("ctx_calendar", "Read your calendar" if cal_feed.get("ok") else "Calendar unavailable",
+                          "succeeded" if cal_feed.get("ok") else "failed")
             if cal_feed.get("ok"):
                 evs = cal_feed.get("events") or []
                 if evs:
@@ -1503,7 +1593,12 @@ class IraManager:
 
         inbox_block = ""
         if ch_status.get("email", {}).get("ok") and any(k in low_raw for k in ("email", "mail", "inbox", "unread")):
+            if turn is not None:
+                turn.step("ctx_inbox", "Reading your inbox headers", kind="context")
             in_feed = await self.feed("inbox")
+            if turn is not None:
+                turn.step("ctx_inbox", "Read your inbox headers" if in_feed.get("ok") else "Inbox unavailable",
+                          "succeeded" if in_feed.get("ok") else "failed")
             if in_feed.get("ok"):
                 msgs = in_feed.get("messages") or []
                 lines = [f"- {'[UNREAD] ' if m.get('unread') else ''}{short(m.get('subject', ''), 100)} — {m.get('from', '')}" for m in msgs[:8]]
@@ -1522,11 +1617,23 @@ class IraManager:
         )
         av_meta = next((a for a in IRA_AVATARS if a["id"] == self.cfg.get("avatar")), IRA_AVATARS[0])
         sys_p = IRA_CHAT_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + persona + self.owner_guidance()
+        if turn is not None:
+            sys_p += LIVE_RULES
+            if ack:
+                sys_p += f'\nYou have already said aloud: "{ack}" Continue straight on from it; do not acknowledge again.'
+            turn.mark("context_ready")
         reply, tool_trace = await run_ira_agent_loop(
-            self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4,
+            self, sys_p, prompt, max_tokens=1050, temperature=0.3 if asks_cal else 0.4, turn=turn,
         )
+        if turn is not None and turn.model_text():
+            # What the owner saw and heard is the reply (acknowledgement and lead-ins before tools included).
+            reply = turn.answer_text()
         if not reply and not tool_trace:
             reply = await self._llm(sys_p, prompt, max_tokens=900, temperature=0.3 if asks_cal else 0.45)
+            if turn is not None and reply:
+                turn.publish(reply)
+                turn.end_hop()
+                reply = turn.answer_text() or reply
         if not reply:
             if tool_trace:
                 reply = "Done — here is what I executed:\n" + "\n".join(
@@ -1543,10 +1650,16 @@ class IraManager:
                 )
         elif mem_note and "memory" not in reply.lower():
             reply += mem_note
+        if turn is not None and not turn.model_text():
+            turn.publish(reply.replace(mem_note, "") if mem_note else reply)
+            turn.end_hop()
+            said = turn.answer_text()  # what she actually said: the acknowledgement, then this
+            if said:
+                reply = said + (mem_note if mem_note and mem_note not in said else "")
 
         self.memory.record_episode("ira_reply", short(reply, 400))
         msg = {
-            "id": new_id("im"),
+            "id": turn.reply_id if turn is not None else new_id("im"),
             "role": "ira",
             "text": reply,
             "kind": "chat",
@@ -1565,6 +1678,98 @@ class IraManager:
             "approvals": pending_appr,
             "memory": self.memory.summary(),
         }
+
+    def _ack_line(self) -> str:
+        options = ACKS.get(self.cfg.get("avatar") or "", ACKS["default"])
+        pick = [a for a in options if a != getattr(self, "_last_ack", "")] or list(options)
+        self._last_ack = random.choice(pick)
+        return self._last_ack
+
+    def _speech_rate_key(self) -> str:
+        r = self.cfg.get("speech_rate") or "+2%"
+        return "+0%" if r == "+2%" else r  # what the page sends (web/js/ira.js maps +2% to +0%)
+
+    async def _warm_acks(self, delay: float = 5.0, every: float = 15.0, tries: int = 80) -> None:
+        """Put the acknowledgements in the speech cache through the GPU voice, so the first thing she says costs
+        no synthesis. The GPU voice starts only after the model is up (box.py), so wait for it to answer its
+        health check (up to ~20 min) and never warm through the cloud voice: a cloud clip cached now would be
+        what she says all session, in a different voice from the rest of the answer."""
+        url = (os.environ.get("SABHA_TTS_URL") or "").strip().rstrip("/")
+        if not url:
+            return  # the cloud voice is too slow to spend on warming; it fills on first use instead
+        import aiohttp
+
+        await asyncio.sleep(delay)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as http:
+            for _ in range(tries):
+                try:
+                    async with http.get(url + "/health") as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(every)
+            else:
+                return
+        voice = self.cfg.get("voice") or ""
+        for ack in ACKS.get(self.cfg.get("avatar") or "", ACKS["default"]):
+            try:
+                await self.synthesize_speech_sync(ack, voice, self._speech_rate_key(), priority=3, local_only=True)
+            except Exception:
+                return
+
+    async def _fast_reply(self, raw: str, turn) -> dict | None:
+        """Conversational turn without tools: lean, cache-friendly prompt, streamed from the first token.
+        Returns None to fall back to the full agent (no model, or the model reached for a tool)."""
+        m = self._pick_model()
+        if not m or m.get("kind") == "mock" or self.hub.cfg.demo or not self.hub.http:
+            return None
+        av_meta = next((a for a in IRA_AVATARS if a["id"] == self.cfg.get("avatar")), IRA_AVATARS[0])
+        persona = f"\nOwner persona note: {self.cfg.get('persona_note')}" if self.cfg.get("persona_note") else ""
+        owner = (self.hub.personal.owner().get("name") if getattr(self.hub, "personal", None) else "") or "the owner"
+        system = FAST_SYSTEM.format(companion_name=av_meta["name"], companion_vibe=av_meta["vibe"]) + persona + LIVE_RULES
+        history = [{"role": "user" if x["role"] == "user" else "assistant", "content": short(x["text"], 600)}
+                   for x in self.chat[-7:-1] if x.get("text")]
+        feel = getattr(turn, "feel", None) or {}
+        max_tokens = {"brief": 160, "detailed": 900}.get(feel.get("depth"), 384)
+        msgs = [{"role": "system", "content": system}, *history,
+                {"role": "user", "content": f"({owner}, {time.strftime('%a %H:%M')}) {raw}"}]
+        req = {**m, "extra_body": {**(m.get("extra_body") or {}), "chat_template_kwargs": {"enable_thinking": False},
+                                   "temperature": 0.5}}
+        turn.step("hop0", "Answering", kind="model")
+
+        def on_piece(kind: str, piece: str) -> None:
+            if kind == "text" and piece:
+                turn.mark("first_token")
+                turn.publish(piece)
+
+        try:
+            text, _, _ = await stream_chat(self.hub.http, req, msgs, on_piece=on_piece, max_tokens=max_tokens, timeout_s=90)
+        except ChatError as e:
+            log.info("ira fast lane failed, using the agent: %s", e)
+            turn.step("hop0", "Answering", "failed")
+            if turn.answer_text():
+                raise ApiError(502, "the model stopped mid-answer") from None
+            return None
+        turn.end_hop()
+        turn.step("hop0", "Answered", "succeeded")
+        reply = turn.answer_text() or strip_think(text).strip()
+        if not reply:
+            return None
+        self.memory.record_episode("ira_reply", short(reply, 400))
+        msg = {"id": turn.reply_id, "role": "ira", "text": reply, "kind": "chat", "source": turn.source,
+               "tool_trace": [], "lane": "fast", "ts": now()}
+        self._append_chat(msg)
+        self.state_mood = "idle"
+        return {"ok": True, "message": msg, "tool_trace": [], "approvals": [], "memory": self.memory.summary()}
+
+    def on_turn_cancelled(self, turn) -> None:
+        """A live turn was stopped: keep what was already said, mark it, and free the mood."""
+        said = turn.answer_text()
+        if said and not any(x.get("id") == turn.reply_id for x in self.chat):
+            self._append_chat({"id": turn.reply_id, "role": "ira", "text": said, "kind": "chat", "source": turn.source,
+                               "tool_trace": [], "stopped": True, "ts": now()})
+        self.state_mood = "idle"
 
     async def run_playbook(self, pid: str) -> dict:
         pb = self.memory.get_playbook(pid)
@@ -2925,8 +3130,13 @@ class IraManager:
         self.backup_soon(3.0)
         return self.snapshot()
 
-    async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%") -> dict:
-        """Synthesize free neural TTS (edge-tts) WITH exact millisecond WordBoundary visemes & emotions."""
+    def _local_voice_ready(self) -> bool:
+        return bool((os.environ.get("SABHA_TTS_URL") or "").strip()) and time.monotonic() >= self._tts_local_down_until
+
+    async def synthesize_speech_sync(self, text: str, voice: str = "", rate: str = "+2%", *, priority: int = 1,
+                                     local_only: bool = False) -> dict:
+        """Synthesize free neural TTS (edge-tts) WITH exact millisecond WordBoundary visemes & emotions.
+        The GPU voice (SABHA_TTS_URL) is used first when it answers; `local_only` never falls back to edge-tts."""
         clean, cues = parse_acted_text(text)
         if not clean:
             raise ApiError(400, "nothing to speak")
@@ -2934,9 +3144,26 @@ class IraManager:
         if not re.fullmatch(r"[+-]\d{1,2}%", rate):
             raise ApiError(400, "Invalid speech rate")
         key = (v, rate, clean)
-        if key in self._speech_cache:
+        cached = self._speech_cache.get(key)
+        # A cloud clip cached while the GPU voice was down gives way once it is back, so one answer never mixes
+        # two voices; a GPU clip is always reused.
+        if cached is not None and (cached[0].get("engine") == "kokoro" or not self._local_voice_ready()):
             self._speech_cache.move_to_end(key)
-            audio, words, sentences = self._speech_cache[key]
+            audio, words, sentences = cached
+            return {**audio, **build_timeline(clean, cues, words, sentences)}
+        local = await self._local_speech(clean, v, rate, priority)
+        if local is not None:
+            audio, word_bounds = local
+            self._speech_cache[key] = (audio, word_bounds, [])
+            self._speech_cache.move_to_end(key)
+            if len(self._speech_cache) > 64:
+                self._speech_cache.popitem(last=False)
+            return {**audio, **build_timeline(clean, cues, word_bounds, [])}
+        if local_only:
+            raise ApiError(503, "the GPU voice did not answer")
+        if cached is not None:
+            self._speech_cache.move_to_end(key)
+            audio, words, sentences = cached
             return {**audio, **build_timeline(clean, cues, words, sentences)}
         try:
             import edge_tts  # type: ignore
@@ -2980,11 +3207,45 @@ class IraManager:
             log.warning("ira voice %s failed after 3 tries: %s", v, failure)
             raise ApiError(503, "The neural voice did not answer. Try again in a moment.")
         audio = {"ok": True, "voice": v, "mime": "audio/mpeg", "rate": rate, "text": clean,
-                 "audio_b64": base64.b64encode(buf).decode("ascii")}
+                 "audio_b64": base64.b64encode(buf).decode("ascii"), "engine": "edge"}
         self._speech_cache[key] = (audio, word_bounds, sent_bounds)
         if len(self._speech_cache) > 64:
             self._speech_cache.popitem(last=False)
         return {**audio, **build_timeline(clean, cues, word_bounds, sent_bounds)}
+
+    async def _local_speech(self, clean: str, voice: str, rate: str, priority: int = 1) -> tuple[dict, list[dict]] | None:
+        """The GPU voice next to the model, or None (not configured, down, slow): the caller uses edge-tts.
+
+        A failure parks the local voice for 30 s so a dead sidecar never adds a timeout to every clause.
+        """
+        url = (os.environ.get("SABHA_TTS_URL") or "").strip().rstrip("/")
+        if not url or time.monotonic() < self._tts_local_down_until:
+            return None
+        import aiohttp
+
+        if self._tts_http is None or self._tts_http.closed:
+            self._tts_http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, sock_connect=1.5))
+        try:
+            speed = 1.0 + int(rate.rstrip("%")) / 100.0
+            body = {"text": clean, "voice": voice, "speed": speed, "priority": priority}
+            async with self._tts_http.post(url + "/tts", json=body) as r:
+                body = await r.json()
+                if r.status != 200 or not body.get("audio_b64"):
+                    raise RuntimeError(f"HTTP {r.status}: {short(str(body.get('error') or ''), 80)}")
+        except Exception as e:  # sidecar down, timed out, or bad reply
+            self._tts_local_down_until = time.monotonic() + 30.0
+            if not getattr(self, "_tts_local_warned", False):  # once per outage, not every 30 s
+                self._tts_local_warned = True
+                log.warning("local voice unavailable (%s); using edge-tts until it answers", short(f"{type(e).__name__}: {e}", 160))
+            return None
+        if getattr(self, "_tts_local_warned", False):
+            self._tts_local_warned = False
+            log.info("local voice is answering again")
+        words = [{"t": int(w.get("t") or 0), "d": max(40, int(w.get("d") or 0)), "text": str(w.get("text") or "")}
+                 for w in body.get("words") or [] if isinstance(w, dict)]
+        audio = {"ok": True, "voice": voice, "mime": str(body.get("mime") or "audio/wav"), "rate": rate,
+                 "text": clean, "audio_b64": body["audio_b64"], "engine": "kokoro"}
+        return audio, words
 
     async def synthesize_speech(self, text: str, voice: str = "", rate: str = "+2%") -> tuple[bytes, str]:
         """Backward-compatible raw MP3 synthesis."""
@@ -3184,7 +3445,11 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         b = await body_of(request)
         args = (str(b.get("text") or ""), str(b.get("voice") or ""), str(b.get("rate") or "+2%"))
         if b.get("sync") or "application/json" in (request.headers.get("Accept") or ""):
-            out = await ira(request).synthesize_speech_sync(*args)
+            try:
+                prio = max(0, min(3, int(b.get("priority", 1))))
+            except (TypeError, ValueError):
+                prio = 1
+            out = await ira(request).synthesize_speech_sync(*args, priority=prio)
             return web.json_response(out, headers={"Cache-Control": "no-store"})
         audio, ctype = await ira(request).synthesize_speech(*args)
         return web.Response(body=audio, content_type=ctype, headers={"Cache-Control": "no-store"})

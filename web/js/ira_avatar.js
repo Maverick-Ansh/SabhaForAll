@@ -4,6 +4,11 @@
 // the jaw drops, brows lift and knit, lids squint, eyes look around, cheeks blush.
 // Every channel runs through a critically damped spring, so speech and moods stay smooth at any
 // frame rate. Speech timing comes from the audio clock as it is actually heard.
+// Which mood is shown, and when, is decided by the emotion director (ira_director.js) so a
+// companion stays in character through a whole reply.
+
+import { createDirector } from './ira_director.js';
+import { createGestures, createNotePad } from './ira_body.js';
 
 export const AVATAR_LIST = [
   {
@@ -355,11 +360,20 @@ uniform vec4 brow;               // lift left, lift right, inner (+ lifts, - kni
 uniform vec4 eyeFx;              // widen, squint, gaze x, gaze y
 uniform vec4 fx;                 // blush
 uniform vec3 rim;
+uniform sampler2DArray poses;    // body poses painted below the chin: 0 explain, 1 write (body/v1)
+uniform vec2 poseW;              // how much of each pose shows
 out vec4 color;
 
 float bell(vec2 q) { return exp(-dot(q, q)); }
 float seamAt(float dx) { return seam.y + seam.z * dx + seam.w * dx * dx; }
 vec4 layer(vec2 uv, float i) { return texture(frames, vec3(uv, i)); }
+// The soft silhouette the rim light follows: her resting body, or the pose she is in.
+float silhouette(vec2 uv, float bodyK) {
+  float a = textureLod(frames, vec3(uv, 0.), 1.6).a;
+  if (poseW.x > 0.001) a = mix(a, textureLod(poses, vec3(uv, 0.), 1.6).a, poseW.x * bodyK);
+  if (poseW.y > 0.001) a = mix(a, textureLod(poses, vec3(uv, 1.), 1.6).a, poseW.y * bodyK);
+  return a;
+}
 
 vec2 eyeRig(vec2 q, vec4 e, float side, float lift, float lid) {
   float s = motion.w;
@@ -506,12 +520,22 @@ void main() {
     }
   }
 
+  // Body pose: below the chin the posed body replaces the resting one. The pose frames are the idle
+  // frame repainted from just under the chin down (identical above it), and they are sampled through
+  // the same warp, so the neck moves with the head and there is no seam.
+  float bodyK = 0.;
+  if (poseW.x + poseW.y > 0.001) {
+    bodyK = smoothstep(geo.y + 4. * s, geo.y + 16. * s, d.y);
+    if (poseW.x > 0.001) c = mix(c, texture(poses, vec3(uv, 0.)), poseW.x * bodyK);
+    if (poseW.y > 0.001) c = mix(c, texture(poses, vec3(uv, 1.)), poseW.y * bodyK);
+  }
+
   // Rim light from a softened silhouette (a coarse mip level), so wisps of hair glow as one smooth
   // edge instead of sparkling pixel by pixel; it also lifts dark hair off a dark stage.
   float off = pose.x > 0. ? -0.006 : 0.006;
-  float a0 = textureLod(frames, vec3(uv, 0.), 1.6).a;
-  float rimA = max(0., a0 - textureLod(frames, vec3(uv + vec2(off, 0.), 0.), 1.6).a) * c.a;
-  float rimB = max(0., a0 - textureLod(frames, vec3(uv + vec2(-off * 0.8, -0.006), 0.), 1.6).a) * c.a;
+  float a0 = silhouette(uv, bodyK);
+  float rimA = max(0., a0 - silhouette(uv + vec2(off, 0.), bodyK)) * c.a;
+  float rimB = max(0., a0 - silhouette(uv + vec2(-off * 0.8, -0.006), bodyK)) * c.a;
   // A cool light with a hint of the companion's colour, kept soft: a saturated, strong rim drew a
   // magenta line round black hair and a dark jacket that read as a cutout fringe.
   vec3 rc = mix(rim, vec3(0.85, 0.9, 1.), 0.45);
@@ -709,6 +733,16 @@ function gpuRenderer(canvas) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // Body poses: two 512 layers on unit 2, empty (transparent) until a companion with body art loads.
+  gl.uniform1i(gl.getUniformLocation(program, 'poses'), 2);
+  const poseTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, poseTex);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 10, gl.RGBA8, 512, 512, 2);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.activeTexture(gl.TEXTURE0);
   const scratch = document.createElement('canvas');
   scratch.width = scratch.height = 512;
@@ -729,7 +763,7 @@ function gpuRenderer(canvas) {
     return px;
   }
   const U = {};
-  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim'])
+  for (const k of ['px', 'pose', 'motion', 'emo', 'own', 'lids', 'seam', 'geo', 'shape', 'mood', 'eyeL', 'eyeR', 'brow', 'eyeFx', 'fx', 'rim', 'poseW'])
     U[k] = gl.getUniformLocation(program, k);
   let lost = false;
   canvas.addEventListener('webglcontextlost', (e) => {
@@ -770,6 +804,19 @@ function gpuRenderer(canvas) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RG, gl.UNSIGNED_BYTE, rg);
       gl.activeTexture(gl.TEXTURE0);
     },
+    // Body pose frames [explain, write] (an image or null each), premultiplied like the face frames.
+    setPoses(list) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, poseTex);
+      const empty = new Uint8Array(512 * 512 * 4);
+      for (let i = 0; i < 2; i++) {
+        const img = list?.[i];
+        const px = img ? pixels(sctx, img, 512) : empty;
+        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      }
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      gl.activeTexture(gl.TEXTURE0);
+    },
     draw(f, r) {
       if (lost) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -789,6 +836,7 @@ function gpuRenderer(canvas) {
       gl.uniform4fv(U.eyeFx, f.eyeFx);
       gl.uniform4f(U.fx, f.blush, 0, 0, 0);
       gl.uniform3fv(U.rim, r.rim);
+      gl.uniform2fv(U.poseW, f.poseW);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   };
@@ -821,6 +869,7 @@ function flatRenderer(canvas) {
     upload(next) {
       images = next;
     },
+    setPoses() {}, // the 2D fallback keeps her resting body
     draw(f, r, id) {
       const k = canvas.width / 512;
       ctx.setTransform(k, 0, 0, k, 0, 0);
@@ -1027,7 +1076,46 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     shownHd = false,
     rig = faceRig(id),
     images = {},
-    loading = 0;
+    loading = 0,
+    body = null; // body art for the shown companion: { poses: [explain, write], has, hand }
+  // Body art is optional (web/assets/ira/<id>/body/v1): without it she keeps her painted resting body.
+  const bodyCache = new Map();
+  // Her hand with the pen, checked before use: it must load, and its pen tip must be inside the
+  // sprite; anything else and the pad keeps its drawn pen.
+  async function handArt(base, h) {
+    const num = (v) => typeof v === 'number' && Number.isFinite(v);
+    if (!h?.src || !Array.isArray(h.size) || !Array.isArray(h.tip)) return null;
+    const [w, hh] = h.size,
+      [x, y] = h.tip;
+    if (![w, hh, x, y].every(num) || w < 8 || hh < 8 || x < 0 || y < 0 || x >= w || y >= hh) return null;
+    const im = loadImg(base + h.src);
+    if (!(await im.done)) return null;
+    const nw = im.img.naturalWidth || im.img.width,
+      nh = im.img.naturalHeight || im.img.height;
+    if (nw && nh && (Math.abs(nw - w) > 1 || Math.abs(nh - hh) > 1)) return null; // rig.json is for another sprite
+    return { url: base + h.src, size: [w, hh], tip: [x, y] };
+  }
+  function bodyArt(av) {
+    if (!bodyCache.has(av)) {
+      const base = `assets/ira/${av}/body/v1/`;
+      const job = fetch(base + 'rig.json')
+        .then((r) => (r.ok ? r.json() : null))
+        .then(async (spec) => {
+          if (!spec || spec.version !== 1) return null;
+          const poses = await Promise.all(
+            ['explain', 'write'].map(async (k) => {
+              if (!spec.poses?.[k]) return null;
+              const im = loadImg(base + spec.poses[k]);
+              return (await im.done) ? im.img : null;
+            }),
+          );
+          return { poses, hand: await handArt(base, spec.hand), has: { explain: Boolean(poses[0]), write: Boolean(poses[1]) } };
+        })
+        .catch(() => null);
+      bodyCache.set(av, job);
+    }
+    return bodyCache.get(av);
+  }
   const noHd = new Set();
   const wantHd = () => renderer.kind === 'gpu' && canvas.width > 640 && !noHd.has(id);
   function load(hd = wantHd()) {
@@ -1046,12 +1134,27 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       }
       const swap = () => {
         if (ticket !== loading) return;
+        const same = shown === want; // the HD set of the same companion: her body and gesture carry on
         images = next;
         rig = faceRig(want);
         renderer.upload(images, rig);
+        if (!same) {
+          if (body) renderer.setPoses(null);
+          body = null;
+          S.body.x = S.body.v = 0;
+          gestures.reset();
+          notes.refreshHand();
+        }
         shown = want;
         shownHd = hd;
         canvas.classList.remove('is-swapping');
+        if (same && body) return;
+        bodyArt(want).then((b) => {
+          if (ticket !== loading || shown !== want || !b) return;
+          renderer.setPoses(b.poses);
+          body = b;
+          notes.refreshHand();
+        });
       };
       if (shown && shown !== want) {
         canvas.classList.add('is-swapping');
@@ -1065,6 +1168,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     stopAudio();
     id = next;
     root.dataset.avatar = id;
+    director.setPersona(id);
     load();
     try {
       localStorage.setItem('sabha.ira.avatar', id);
@@ -1112,45 +1216,120 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       setTimeout(() => old.gain.disconnect(), 40);
     }
   }
-  // Three concurrent decoders, one ordered scheduling cursor. No onended round-trip between clips.
-  async function stream(text, fetchClause, rate, done, whole = false) {
+  // Incremental speech: clauses are pushed while the answer is still being written. Up to three clauses
+  // are fetched and decoded concurrently, and one ordered cursor schedules them gap-free on the audio
+  // clock (no onended round-trip between clips). At most ~6 s of audio is scheduled ahead.
+  //   const s = beginSpeech({ fetchClause, rate, onDone }); s.push('Hello there.'); ...; s.finish();
+  // If a clip cannot be had, the audio already scheduled finishes and only the unplayed rest switches to
+  // the browser voice, once, for the remainder of the session.
+  function beginSpeech({ fetchClause, rate = '+0%', onDone, onStart } = {}) {
     stopAudio();
-    const q = (session = { abort: new AbortController(), clips: [], end: 0 });
-    const chunks = whole ? [text] : clauses(text);
-    let index = 0;
+    const q = (session = { abort: new AbortController(), clips: [], end: 0, texts: [], pending: [], next: 0 });
+    let finished = false,
+      wake = null,
+      browserMode = false,
+      browserQueue = [],
+      browserBusy = false,
+      startedFired = false;
+    const live = () => session === q;
     const finish = () => {
-      if (session !== q) return;
+      if (!live()) return;
       q.gain?.disconnect();
       session = null;
-      done?.();
+      onDone?.();
     };
-    try {
-      if (!unlock() || (ac.state !== 'running' && navigator.userActivation?.hasBeenActive === false))
-        throw Error();
+    const poke = () => {
+      const w = wake;
+      wake = null;
+      w?.();
+    };
+    async function decode(chunk, index) {
+      try {
+        // index 0 is the clause the listener is waiting on: the voice server serves it first
+        const payload = await fetchClause(chunk, q.abort.signal, { index });
+        if (!live()) return null;
+        const buffer = await ac.decodeAudioData(base64ToArrayBuffer(payload.audio_b64));
+        return { payload, buffer, text: chunk, ...buildRmsEnvelope(buffer) };
+      } catch {
+        return { failed: true, text: chunk };
+      }
+    }
+    // Keep up to three decodes in flight, in clause order.
+    function pump() {
+      while (!browserMode && q.pending.length < 3 && q.next < q.texts.length) q.pending.push(decode(q.texts[q.next], q.next++));
+    }
+    // ---- browser voice for the unplayed remainder
+    function browserSpeak() {
+      if (browserBusy || !live()) return;
+      const text = browserQueue.shift();
+      if (!text) {
+        if (finished) finish();
+        return;
+      }
+      const clean = stripEmotionTags(text);
+      if (!window.speechSynthesis || !clean) return browserSpeak();
+      browserBusy = true;
+      const u = (q.utterance = new SpeechSynthesisUtterance(clean));
+      u.rate = 1 + parseInt(rate, 10) / 100;
+      u.onstart = () => sayCaption(clean, firstTag(text));
+      u.onboundary = (e) => pulseBrowserWord(clean.slice(e.charIndex).split(/\s/)[0]);
+      u.onerror = u.onend = () => {
+        browser = null;
+        browserBusy = false;
+        browserSpeak();
+      };
+      speechSynthesis.speak(u);
+    }
+    function failOver(fromText) {
+      if (browserMode) return;
+      browserMode = true;
+      // the failed clause and everything not yet scheduled
+      browserQueue.push(fromText, ...q.texts.slice(q.next));
+      q.next = q.texts.length;
+      q.pending = [];
+      const go = () => browserSpeak();
+      if (q.clips.length) q.clips.at(-1).src.onended = go;
+      else go();
+    }
+    const ready = (async () => {
+      if (!unlock() || (ac.state !== 'running' && navigator.userActivation?.hasBeenActive === false)) return false;
       if (ac.state === 'suspended') await ac.resume();
-      if (session !== q) return;
+      if (!live()) return false;
       q.gain = ac.createGain();
       q.analyser = ac.createAnalyser();
       q.analyser.fftSize = 1024;
       q.analyser.smoothingTimeConstant = 0.6;
       q.bins = new Uint8Array(512);
       q.analyser.connect(q.gain).connect(ac.destination);
-      async function decode(chunk) {
-        try {
-          const payload = await fetchClause(chunk, q.abort.signal);
-          if (session !== q) return null;
-          const buffer = await ac.decodeAudioData(base64ToArrayBuffer(payload.audio_b64));
-          return { payload, buffer, ...buildRmsEnvelope(buffer) };
-        } catch {
-          return null;
-        }
+      return true;
+    })().catch(() => false);
+    (async () => {
+      if (!(await ready)) {
+        // No audio context (autoplay blocked): browser voice for everything.
+        browserMode = true;
+        browserQueue.push(...q.texts.slice(q.next));
+        q.next = q.texts.length;
+        return browserSpeak();
       }
-      const pending = chunks.slice(0, 3).map(decode);
-      for (; index < chunks.length; index++) {
-        const clip = await pending.shift();
-        if (session !== q) return;
-        if (!clip) throw Error();
-        if (index + 3 < chunks.length) pending.push(decode(chunks[index + 3]));
+      for (;;) {
+        if (!live()) return;
+        if (browserMode) return;
+        pump();
+        if (!q.pending.length) {
+          if (finished) break;
+          await new Promise((r) => (wake = r));
+          continue;
+        }
+        const clip = await q.pending.shift();
+        if (!live()) return;
+        if (!clip || clip.failed) {
+          failOver(clip?.text || '');
+          return;
+        }
+        pump();
+        // Never schedule more than ~6 s ahead (memory, and a quick stop/barge-in stays cheap).
+        while (live() && q.end - ac.currentTime > 6) await new Promise((r) => setTimeout(r, 200));
+        if (!live()) return;
         const src = (clip.src = ac.createBufferSource());
         src.buffer = clip.buffer;
         src.connect(q.analyser);
@@ -1166,32 +1345,51 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
         q.clips.push(clip);
         src.onended = () => {
           q.clips = q.clips.filter((c) => c !== clip);
+          clip.buffer = clip.env = null; // release decoded audio as soon as it has played
           if (!q.clips.length && q.complete) finish();
         };
         src.start(clip.start, clip.offset, duration);
+        if (!startedFired) {
+          startedFired = true;
+          onStart?.(clip.start);
+        }
       }
       q.complete = true;
       if (!q.clips.length) finish();
-    } catch {
-      if (session !== q) return;
-      q.abort.abort();
-      const rest = stripEmotionTags(chunks.slice(index).join(' '));
-      const fallback = () => {
-        if (session !== q) return;
-        if (!window.speechSynthesis || !rest) return finish();
-        const u = (q.utterance = new SpeechSynthesisUtterance(rest));
-        u.rate = 1 + parseInt(rate, 10) / 100;
-        u.onstart = () => sayCaption(rest, firstTag(chunks.slice(index).join(' ')));
-        u.onboundary = (e) => pulseBrowserWord(rest.slice(e.charIndex).split(/\s/)[0]);
-        u.onerror = u.onend = () => {
-          browser = null;
-          finish();
-        };
-        speechSynthesis.speak(u);
-      };
-      if (q.clips.length) q.clips.at(-1).src.onended = fallback;
-      else fallback();
-    }
+    })();
+    return {
+      push(text) {
+        if (!live() || finished || !stripEmotionTags(text)) return;
+        if (browserMode) {
+          browserQueue.push(text);
+          return browserSpeak();
+        }
+        q.texts.push(text);
+        pump();
+        poke();
+      },
+      finish() {
+        if (finished) return;
+        finished = true;
+        if (browserMode) {
+          if (!browserBusy && !browserQueue.length) finish();
+          return;
+        }
+        poke();
+      },
+      abort() {
+        if (live()) stopAudio();
+      },
+      get active() {
+        return live();
+      },
+    };
+  }
+  // Whole text at once (previews, the brief, replays): split into clauses and speak through the same engine.
+  async function stream(text, fetchClause, rate, done, whole = false) {
+    const s = beginSpeech({ fetchClause, rate, onDone: done });
+    for (const chunk of whole ? [text] : clauses(text)) s.push(chunk);
+    s.finish();
   }
   function pulseBrowserWord(word) {
     const now = performance.now();
@@ -1242,7 +1440,9 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       SHAPES[env > 0.06 ? guess : 'closed'].forEach((v, k) => (visShape[k] = v));
     }
     const hit = clip.payload.emotions?.find((v) => v.t <= time * 1000 && time * 1000 < v.t + v.d);
-    return { env, emo: hit ? normEmotion(hit.emo) : null, voiced: env > 0.05 };
+    // Old boxes send no `src`: a span that starts a clip at t=0 with no src may be a guess, so treat
+    // unknown as auto (the director then applies the full dwell).
+    return { env, emo: hit ? normEmotion(hit.emo) : null, tagged: hit?.src === 'tag', voiced: env > 0.05 };
   }
 
   // ---- parallax (disabled: cursor-driven head/neck shear felt unnatural across companions)
@@ -1260,8 +1460,10 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     smile: spring(), smirk: spring(), browL: spring(), browR: spring(), inner: spring(),
     widen: spring(), squint: spring(), blush: spring(), roll: spring(), lean: spring(),
     gazeX: spring(), gazeY: spring(), nod: spring(), flash: spring(), talk: spring(), level: spring(),
+    write: spring(), body: spring(),
   };
   const weights = Object.fromEntries(Object.keys(MOODS).map((k) => [k, k === 'idle' ? 1 : 0]));
+  const director = createDirector(id, { hasGesture: (m) => Boolean(MOODS[m]?.once) });
   let prev = performance.now(),
     blinkAt = prev + 1800,
     blinkDouble = false,
@@ -1282,10 +1484,22 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     cssPulse = -1;
   const cssBands = [-1, -1, -1];
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-  const frameOut = { pose: [0, 0, 0, 0], emo: [0, 0, 0, 0], lids: [0, 0], shape: [0, 0, 0, 0], mood: [0, 0, 0, 0], brow: [0, 0, 0, 0], eyeFx: [0, 0, 0, 0], own: 1, nod: 0, lean: 0, glow: 0, blush: 0 };
+  // Writing a note: eyes drop to the pad, come back up to you now and then, a small nod per stroke.
+  const writing = { on: false, since: 0, strokes: 0, seen: 0, nodAt: 0 };
+  const gestures = createGestures();
+  const notes = createNotePad(root, {
+    reduced: () => reduced.matches,
+    hand: () => body?.hand || null,
+    onWriting(s) {
+      if (s.writing && !writing.on) writing.since = performance.now();
+      writing.on = s.writing;
+      if (s.writing && s.stroke > 0) writing.strokes++;
+    },
+  });
+  const frameOut = { poseW: [0, 0], pose: [0, 0, 0, 0], emo: [0, 0, 0, 0], lids: [0, 0], shape: [0, 0, 0, 0], mood: [0, 0, 0, 0], brow: [0, 0, 0, 0], eyeFx: [0, 0, 0, 0], own: 1, nod: 0, lean: 0, glow: 0, blush: 0 };
 
-  function startMood(next, now) {
-    const once = MOODS[next].once;
+  function startMood(next, now, gesture) {
+    const once = gesture ? MOODS[next].once : null;
     if (once === 'pop') S.nod.v -= 60;
     else if (once === 'jolt') {
       S.nod.v -= 80;
@@ -1321,13 +1535,13 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // Voice: real audio clip, browser speech, or nothing.
     const at = session?.clips?.length ? heard() : 0;
     const clip = session?.clips?.find((c) => at >= c.start && at < c.end);
-    let voice = { env: 0, emo: null, voiced: false };
+    let voice = { env: 0, emo: null, tagged: false, voiced: false };
     if (clip) voice = listen(session, clip);
     else {
       bands.fill(0);
       if (browser && now < browser.until) {
         shapeAt(browser.track, now, visShape);
-        voice = { env: 0.7, emo: null, voiced: true };
+        voice = { env: 0.7, emo: null, tagged: false, voiced: true };
       } else SHAPES.closed.forEach((v, k) => (visShape[k] = v));
     }
     if (voice.voiced) lastVoiced = now;
@@ -1335,24 +1549,28 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     follow(S.talk, talking ? 1 : 0, talking ? 22 : 7, dt);
     follow(S.level, voice.env, 18, dt);
 
-    // Mood: explicit preview > acting cue in the audio > app state > caption > calm.
+    // Mood: explicit preview > acting cue in the audio > app state > caption > calm, filtered by the
+    // director (persona range, minimum dwell, hold through pauses, rationed gestures).
     const preview = acting && now < acting.until ? acting.emo : null;
-    const mood =
-      preview ||
-      voice.emo ||
-      (state === 'thinking' ? 'think' : state === 'listening' ? 'warm' : now < captionUntil ? captionMood : 'idle');
+    const ambient = state === 'thinking' ? 'think' : state === 'listening' ? 'warm' : now < captionUntil ? captionMood : 'idle';
+    const speakingNow = Boolean(session) || Boolean(browser && now < browser.until) || state === 'speaking';
+    const cue = director.update({ now, preview, voice: voice.emo, tagged: voice.tagged, speaking: speakingNow, ambient });
+    const mood = cue.mood;
     if (emotion !== mood) {
       emotion = mood;
       root.dataset.emotion = mood;
-      startMood(mood, now);
+      startMood(mood, now, cue.gesture === mood);
       onEmotion?.(mood);
     }
-    const tau = MOODS[mood].slow ? 0.5 : 0.24;
+    // Slower blends read as feeling; quick ones as twitching. Persona range scales how far a mood plays.
+    const tau = MOODS[mood].slow ? 0.6 : 0.38;
+    const reach = cue.intensity;
     const p = { smile: 0, smirk: 0, browL: 0, browR: 0, inner: 0, widen: 0, squint: 0, blush: 0, roll: 0, lean: 0, gx: 0, gy: 0, chin: 0, open: 0, round: 0 };
     const fw = { warm: 0, focused: 0, think: 0, excited: 0 };
     let restW = 0;
     for (const key in weights) {
-      weights[key] += ((key === mood ? 1 : 0) - weights[key]) * (1 - Math.exp(-dt / tau));
+      const target = key === mood ? reach : key === 'idle' ? 1 - reach : 0;
+      weights[key] += (target - weights[key]) * (1 - Math.exp(-dt / tau));
       const w = weights[key];
       if (w < 0.001) continue;
       const m = MOODS[key];
@@ -1376,20 +1594,52 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       }
       for (const f in m.frames || {}) fw[f] += w * m.frames[f];
     }
+    // Writing: look down at the pad most of the time and back up at the listener between phrases
+    // (more often while talking, as people do when they note something mid-sentence).
+    let down = 0;
+    if (writing.on) {
+      const cycle = talking ? 1700 : 2100,
+        up = talking ? 560 : 380;
+      const ph = (now - writing.since) % cycle;
+      down = ph < cycle - up ? 1 : 0;
+      if (writing.strokes !== writing.seen && now - writing.nodAt > 240) {
+        writing.seen = writing.strokes;
+        writing.nodAt = now;
+        if (!still) S.nod.v += 5 + 4 * Math.random();
+      }
+    }
+    follow(S.write, down, down ? 9 : 12, dt);
+    const wd = S.write.x;
+    p.gx += 0.42 * wd;
+    p.gy += 0.85 * wd;
+    p.chin -= 0.4 * wd;
+    p.inner -= 0.18 * wd;
+    p.squint += 0.12 * wd;
     const fsum = fw.warm + fw.focused + fw.think + fw.excited;
     const fk = fsum > 1 ? 1 / fsum : 1;
 
     // Speech prosody: stressed syllables nod the head and now and then flash the brows.
     envSlow += (voice.env - envSlow) * (1 - Math.exp(-dt / 0.28));
     const onset = voice.env - envSlow;
+    let beat = false;
     if (clip && onset > 0.26 && now - lastBeat > 360) {
       lastBeat = now;
+      beat = true;
       if (!still) S.nod.v += 18 + 30 * onset;
       if (onset > 0.36 && now - lastFlash > 1700) {
         lastFlash = now;
         S.flash.v += 20;
       }
     }
+
+    // Body: a pose blended in below the chin, the writing arm while she notes something down and an
+    // open hand now and then on a stressed word. Changing pose always passes through her resting body.
+    const g = gestures.update({ now, writing: writing.on, talking: talking && speakingNow, beat, mood, reduced: still, has: body?.has || {}, range: cue.intensity, weight: S.body.x });
+    if (g.started && !still) S.nod.v += 10;
+    // quick in and out (about 85 ms and 100 ms from 10 to 90 %): the half-way frame, where both bodies show,
+    // must not linger long enough to read as a second pair of arms
+    follow(S.body, g.on ? 1 : 0, g.on ? 50 : 42, dt);
+    const bodyW = g.kind ? clamp(S.body.x, 0, 1) : 0;
 
     // Mouth: the viseme shape while talking, the mood's resting shape while silent.
     const talk = S.talk.x;
@@ -1419,8 +1669,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       sacX = (Math.random() * 2 - 1) * r;
       sacY = (Math.random() * 2 - 1) * r * 0.6;
     }
-    follow(S.gazeX, clamp(p.gx + sacX, -1, 1), 46, dt);
-    follow(S.gazeY, clamp(p.gy + sacY, -1, 1), 46, dt);
+    follow(S.gazeX, clamp(p.gx + sacX * (1 - 0.8 * wd), -1, 1), 46, dt);
+    follow(S.gazeY, clamp(p.gy + sacY * (1 - 0.8 * wd), -1, 1), 46, dt);
     follow(S.roll, p.roll + (still ? 0 : 0.25 * Math.sin(t * 0.77) + 0.35 * talk * Math.sin(t * 1.13)), MOODS[mood].slow ? 2.4 : 4, dt);
     follow(S.lean, p.lean + (state === 'listening' ? 0.7 + mic : 0), 6, dt);
     const laugh = now < laughUntil ? smooth(0, 300, laughUntil - now) : 0;
@@ -1448,6 +1698,8 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     // Pack the frame (no horizontal neck shear or radial face expansion; subtle breathing & speech nod only).
     const breath = still ? 0 : Math.sin(t * 1.47);
     const f = frameOut;
+    f.poseW[0] = g.kind === 'explain' && body?.has.explain ? bodyW : 0;
+    f.poseW[1] = g.kind === 'write' && body?.has.write ? bodyW : 0;
     f.pose[0] = 0;
     f.pose[1] = still ? 0 : -0.20 * breath;
     f.pose[2] = still ? 0 : S.roll.x * 0.022;
@@ -1522,6 +1774,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     unlock,
     stopAudio,
     stream,
+    beginSpeech,
     attachParallax,
     setState(next) {
       root.dataset.state = state = next || 'idle';
@@ -1532,15 +1785,28 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
       mic = clamp(v);
     },
     sayCaption,
+    // Write a committed memory note on the pad (resolves when the line is written).
+    writeNote: (text) => notes.write(text),
     // Act a mood for `ms` (expression previews, tests).
     act(emo, ms = 3200) {
       acting = { emo: normEmotion(emo), until: performance.now() + ms };
+    },
+    // Show a body pose for `ms` ('explain' or 'write'; needs the companion's body art).
+    gesture(kind, ms = 2400) {
+      gestures.force(kind, ms, performance.now());
     },
     // Freeze rig channels for inspection: { shape:[open,wide,round,teeth,press], lids:[l,r] }.
     hold(spec) {
       hold = spec || null;
     },
-    debug: () => ({ renderer: renderer.kind, shown, frame: lastFrame && JSON.parse(JSON.stringify(lastFrame)) }),
+    debug: () => ({
+      renderer: renderer.kind,
+      shown,
+      body: body ? Object.keys(body.has).filter((k) => body.has[k]) : [],
+      hand: Boolean(body?.hand),
+      gesture: { kind: gestures.kind, w: Math.round(S.body.x * 100) / 100 },
+      frame: lastFrame && JSON.parse(JSON.stringify(lastFrame)),
+    }),
     async playSyncPayload(payload, done) {
       if (!payload?.audio_b64) return false;
       // One ready-made payload is one clip: never split it into clauses (that replays the audio).
@@ -1554,6 +1820,7 @@ export function createIraStage({ avatarId, onPoke, onCaption, onEmotion } = {}) 
     },
     destroy() {
       setActive(false);
+      notes.destroy();
       resize.disconnect();
       for (const event of ['pointerdown', 'keydown']) window.removeEventListener(event, unlock);
       ac?.close();

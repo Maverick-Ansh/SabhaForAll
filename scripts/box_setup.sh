@@ -86,6 +86,19 @@ if [ "$WANT_VLLM" = 1 ]; then
   fi
   ln -sf "$VLLM_DIR/bin/vllm" /usr/local/bin/vllm 2>/dev/null || true
   say "vllm $($VLLM_DIR/bin/python -c 'import vllm;print(vllm.__version__)' 2>/dev/null)"
+  # The GPU voice (sabha/tts_kokoro.py): ~0.25 s a clause next to the model instead of ~4 s to the cloud
+  # voice from a Colab/Kaggle box. Pinned to what the venv already has, so it can never move a package
+  # vLLM needs; if that is impossible it is skipped and edge-tts stays the voice. SABHA_GPU_VOICE=0 opts out.
+  if [ "$WORKER" != 1 ] && [ "${SABHA_GPU_VOICE:-1}" = 1 ] \
+      && ! "$VLLM_DIR/bin/python" -c "import kokoro, soundfile, en_core_web_sm" 2>/dev/null; then
+    say "installing the GPU voice (Kokoro) beside vLLM"
+    command -v espeak-ng >/dev/null 2>&1 || (apt-get -qq install -y espeak-ng >/dev/null 2>&1) || say "espeak-ng skipped"
+    uv pip freeze --python "$VLLM_DIR/bin/python" 2>/dev/null | grep -v '^-e ' > "$TMPD/vllm_pins.txt"
+    uv pip install --python "$VLLM_DIR/bin/python" -c "$TMPD/vllm_pins.txt" "kokoro>=0.9.4" soundfile \
+      "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" \
+      >"$TMPD/voice_install.log" 2>&1 && say "GPU voice installed" \
+      || say "GPU voice skipped (would change vLLM's packages or failed); edge-tts stays the voice"
+  fi
 fi
 
 if [ "$WORKER" != 1 ]; then

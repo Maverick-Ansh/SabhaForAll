@@ -17,6 +17,7 @@ from typing import Any
 from .personal import NAMES as PERSONAL_NAMES, TOOLS as PERSONAL_TOOLS
 from .talk import ChatError, stream_chat, strip_think
 from .util import now, short
+from .ira_actions import STUDIO_NAMES, STUDIO_TOOLS, STUDIO_VERBS, run_studio_tool
 
 log = logging.getLogger("sabha.ira_tools")
 
@@ -27,18 +28,43 @@ IRA_EXTRA_TOOLS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "watch_page",
+            "description": (
+                "Watch ONE web page in near real time (every 30 s to 24 h) and tell the owner the moment it changes. "
+                "No model calls per check. Use match to focus on part of the page (a keyword, or /regex/), and "
+                "notify_on='appear'/'disappear' for 'tell me when In stock appears' or 'when Sold out goes away'. "
+                "For 'cheapest anywhere' style tracking use the adaptive watch task instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The exact page to watch (http/https)"},
+                    "every_s": {"type": "integer", "description": "Seconds between checks, 30..86400 (default 120)"},
+                    "match": {"type": "string", "description": "Optional keyword or /regex/ to focus on"},
+                    "notify_on": {"type": "string", "enum": ["change", "appear", "disappear"]},
+                    "label": {"type": "string", "description": "Short name for alerts"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_scout",
             "description": (
                 "Run SOTA live web research & verified price comparison (multi-engine RRF + live page JSON-LD price extraction). "
                 "Automatically saves the full report, prices, and See Map into Sabha's Web Scout sidebar. "
-                "Use depth='quick' for fast answers (~10s) or 'deep' for 2-round gap-checked comparisons."
+                "Use depth='quick' for fast answers (~10s) or 'deep' for 2-round gap-checked comparisons. "
+                "depth='extended' is a long search (up to 8 waves, ~10 min) that runs on its own: you get a receipt "
+                "at once and the owner is told when it is done; use it when they ask for a thorough or long search."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "What to search or compare live on the web"},
                     "mode": {"type": "string", "enum": ["", "shopping", "tech", "news", "general"]},
-                    "depth": {"type": "string", "enum": ["quick", "deep"]},
+                    "depth": {"type": "string", "enum": ["quick", "deep", "extended"]},
                 },
                 "required": ["query"],
             },
@@ -220,7 +246,52 @@ IRA_EXTRA_TOOLS: list[dict] = [
     },
 ]
 
-ALL_IRA_TOOLS: list[dict] = list(PERSONAL_TOOLS) + IRA_EXTRA_TOOLS
+ALL_IRA_TOOLS: list[dict] = list(PERSONAL_TOOLS) + IRA_EXTRA_TOOLS + STUDIO_TOOLS
+
+
+# What each tool is doing, in words the owner reads in the live walk-through (running / done).
+TOOL_VERBS: dict[str, tuple[str, str]] = {
+    "check_email": ("Checking your inbox", "Checked your inbox"),
+    "read_email": ("Reading an email", "Read the email"),
+    "send_email": ("Drafting the email", "Email staged"),
+    "agenda": ("Reading your calendar", "Read your calendar"),
+    "add_event": ("Adding the event", "Event handled"),
+    "call_phone": ("Placing the call", "Call handled"),
+    "contacts": ("Looking up contacts", "Looked up contacts"),
+    "save_contact": ("Saving the contact", "Contact saved"),
+    "approvals": ("Checking approvals", "Checked approvals"),
+    "message_me": ("Messaging you", "Message sent to you"),
+    "web_scout": ("Searching the web", "Searched the web"),
+    "watch_page": ("Setting up a page watch", "Watching the page"),
+    "list_web_scouts": ("Listing saved searches", "Listed saved searches"),
+    "start_watch": ("Setting up a watch", "Watch scheduled"),
+    "search_codex": ("Searching your code", "Searched your code"),
+    "list_codex_ideas": ("Listing code ideas", "Listed code ideas"),
+    "search_studies": ("Searching your papers", "Searched your papers"),
+    "memory_upsert": ("Writing to memory", "Saved to memory"),
+    "memory_search": ("Searching memory", "Searched memory"),
+    "commitment_add": ("Recording the commitment", "Commitment recorded"),
+    "commitment_list": ("Listing open loops", "Listed open loops"),
+    "commitment_done": ("Closing the loop", "Loop closed"),
+    "schedule_task": ("Scheduling the task", "Task scheduled"),
+    **STUDIO_VERBS,
+}
+
+
+def tool_label(name: str, raw_args: Any = None, *, done: bool = False, ok: bool = True) -> str:
+    """Short public label for a tool step: the verb plus the obvious argument (query, title), never secrets."""
+    verbs = TOOL_VERBS.get(name, (f"Running {name}", f"Ran {name}"))
+    label = verbs[1] if done and ok else (f"{verbs[0]} failed" if done else verbs[0])
+    args = _parse_args(raw_args) if raw_args is not None else {}
+    hint = ""
+    for key in ("query", "goal", "title", "name", "file"):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            hint = v.strip()
+            break
+    if hint and name not in ("send_email", "call_phone", "read_email"):  # never echo message content or numbers
+        label += f" · {short(hint, 60)}"
+    return label
 
 
 def _parse_args(raw_args: Any) -> dict:
@@ -343,7 +414,33 @@ def _search_studies_sync(hub, query: str = "") -> tuple[str, dict]:
     return f"Saved Research Paper Studies ({len(matched)}):\n" + "\n".join(lines), {"count": len(matched)}
 
 
-async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict]:
+class _SubSteps:
+    """Progress inside one tool call, drawn as indented rows under it: each new phase finishes the last."""
+
+    def __init__(self, turn, parent: str):
+        self.turn, self.parent, self.n, self.cur = turn, parent, 0, None
+
+    def __call__(self, label: str, detail: dict | None = None) -> None:
+        self.close(True)
+        self.n += 1
+        self.cur = f"{self.parent}.{self.n}"
+        d = {k: v for k, v in (detail or {}).items() if k in ("phase", "round", "queries", "domains", "gap", "sources", "pages", "found")}
+        self.turn.step(self.cur, label, "running", kind="sub", parent=self.parent, detail=d or None)
+
+    def close(self, ok: bool) -> None:
+        if self.cur:
+            self.turn.step(self.cur, "", "succeeded" if ok else "failed")
+            self.cur = None
+
+
+def _sub_steps(turn, parent: str) -> _SubSteps:
+    reg = turn.__dict__.setdefault("_sub_steps", {})
+    if parent not in reg:
+        reg[parent] = _SubSteps(turn, parent)
+    return reg[parent]
+
+
+async def execute_ira_tool(ira_mgr, name: str, raw_args: Any, progress=None) -> tuple[str, dict]:
     """Execute one Ira tool safely and return (tool_output_text, trace_entry)."""
     args = _parse_args(raw_args)
     hub = ira_mgr.hub
@@ -373,13 +470,27 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
             trace["summary"] = short(str(out).replace("\n", " "), 140)
             return str(out)[:4500], trace
 
-        # 2) SOTA Web Scout & Watches
+        # 2) Work in the other parts of Sabha (a closed list: sabha/ira_actions.py)
+        if name in STUDIO_NAMES:
+            out, extra = await run_studio_tool(ira_mgr, name, args)
+            trace.update(extra)
+            return out[:4500], trace
+
+        # 3) SOTA Web Scout & Watches
         if name == "web_scout":
             q = str(args.get("query") or "").strip()
             if not q:
                 trace["ok"] = False
                 return "web_scout requires a non-empty query.", trace
-            depth = "deep" if str(args.get("depth") or "").lower() == "deep" else "quick"
+            depth = str(args.get("depth") or "").lower()
+            if depth == "extended" and getattr(hub, "scout_jobs", None) is not None:
+                job = hub.scout_jobs.start(q, mode=str(args.get("mode") or ""), source="ira")
+                trace["ref"] = {"tab": "ira", "scout_job_id": job["id"]}
+                trace["summary"] = f"Long search started ({job['id']}): up to 8 waves, ~10 min"
+                return (f"Started a long search `{job['id']}` on '{q}': it searches wave after wave until the web has "
+                        "nothing new, for up to about 10 minutes, and the owner is told here and on their phone when it "
+                        "is done. Tell them it is running; do not wait for it."), trace
+            depth = "deep" if depth in ("deep", "extended") else "quick"
             rec = await hub.web_research.run(
                 q,
                 mode=str(args.get("mode") or ""),
@@ -387,6 +498,7 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
                 max_rounds=2 if depth == "deep" else 1,
                 owner_context=ira_mgr.memory.context_for(q, max_chars=700),
                 save=True,
+                progress_cb=progress,
             )
             st = rec.get("stats") or {}
             offers = rec.get("offers") or []
@@ -402,6 +514,18 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
                 + str(rec.get("report") or "")
             )
             return out[:4800], trace
+
+        if name == "watch_page":
+            p = ira_mgr.polls.create(args if isinstance(args, dict) else {})
+            first = await ira_mgr.polls.poll(ira_mgr.polls.get(p["id"]))
+            seen = ("found the match" if first.get("present") else "match not on the page yet") if p["match"] else "baseline saved"
+            if first.get("status") == "error":
+                seen = f"first check failed ({first.get('error')}); will retry with backoff"
+            trace["ref"] = {"tab": "ira", "page_watch_id": p["id"]}
+            trace["summary"] = f"Watching {p['label']} every {p['every_s']} s · {seen}"
+            return (f"Page watch `{p['id']}` set on {p['url']} every {p['every_s']} s"
+                    + (f", focused on '{p['match']}' (notify on {p['notify_on']})" if p["match"] else "")
+                    + f". First check: {seen}. The owner is told the moment it changes."), trace
 
         if name == "list_web_scouts":
             runs = hub.web_research.list()
@@ -464,9 +588,13 @@ async def execute_ira_tool(ira_mgr, name: str, raw_args: Any) -> tuple[str, dict
             if act == "prune":
                 n = ira_mgr.memory.prune_matching(fn, line)
                 out = f"Pruned {n} line(s) matching '{line}' from {fn}."
+                trace["note"] = {"status": "removed" if n else "unchanged", "file": fn}
             else:
                 changed = ira_mgr.memory.add_line(fn, line)
                 out = f"Saved to {fn}: {line}" if changed else f"Already present in {fn}."
+                # The receipt for the writing animation: only a committed write is ever drawn as ink.
+                trace["note"] = {"status": "saved" if changed else "duplicate", "file": fn,
+                                 "text": short(line.lstrip("-* ").strip(), 240)}
             ira_mgr.backup_soon()
             trace["summary"] = short(out, 100)
             return out, trace
@@ -553,13 +681,23 @@ async def run_ira_agent_loop(
     max_hops: int = MAX_TOOL_HOPS,
     max_tokens: int = 1100,
     temperature: float = 0.35,
+    turn=None,
 ) -> tuple[str, list[dict]]:
-    """Bounded ReAct tool-calling loop for Ira using Sabha's live LLM (vLLM/OpenAI/Anthropic)."""
+    """Bounded ReAct tool-calling loop for Ira using Sabha's live LLM (vLLM/OpenAI/Anthropic).
+
+    With a live `turn`, answer text is published as it streams (through ira_turns.SafeText, which never lets
+    hidden reasoning or tool markup out) and each model hop and tool call is a visible step."""
     model = ira_mgr._pick_model()
     if not model or model.get("kind") == "mock" or getattr(ira_mgr.hub.cfg, "demo", False):
         return "", []
 
-    req_model = {**model, "extra_body": {**(model.get("extra_body") or {}), "chat_template_kwargs": {"enable_thinking": False}}}
+    req_model = {**model, "extra_body": {**(model.get("extra_body") or {}), "chat_template_kwargs": {"enable_thinking": False},
+                                         "temperature": temperature}}
+
+    def on_piece(kind: str, piece: str) -> None:
+        if turn is not None and kind == "text" and piece:
+            turn.mark("first_token")
+            turn.publish(piece)
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
@@ -569,11 +707,14 @@ async def run_ira_agent_loop(
 
     for hop in range(max_hops):
         calls: list[dict] = []
+        if turn is not None:
+            turn.step(f"hop{hop}", "Thinking" if hop == 0 else "Reading the results", kind="model")
         try:
             text, _, _ = await stream_chat(
                 ira_mgr.hub.http,
                 req_model,
                 messages,
+                on_piece=on_piece,
                 tools=ALL_IRA_TOOLS if hop < max_hops - 1 else None,
                 calls=calls,
                 max_tokens=max_tokens,
@@ -581,18 +722,27 @@ async def run_ira_agent_loop(
             )
         except ChatError as e:
             # Some local servers reject `tools` if tool-call parser isn't enabled; retry cleanly once without tools
-            if hop == 0 and ("tool" in str(e).lower() or "400" in str(e)):
+            published = turn is not None and turn.model_text()  # the acknowledgement alone is not an answer
+            if hop == 0 and not published and ("tool" in str(e).lower() or "400" in str(e)):
                 log.info("ira tool loop falling back to plain completion: %s", e)
                 try:
                     text, _, _ = await stream_chat(
-                        ira_mgr.hub.http, req_model, messages, max_tokens=max_tokens, timeout_s=150
+                        ira_mgr.hub.http, req_model, messages, on_piece=on_piece, max_tokens=max_tokens, timeout_s=150
                     )
+                    if turn is not None:
+                        turn.end_hop()
+                        turn.step(f"hop{hop}", "Answered", "succeeded")
                     return strip_think(text).strip(), traces
                 except ChatError:
                     return "", traces
             log.warning("ira tool loop error on hop %d: %s", hop, e)
+            if turn is not None:
+                turn.end_hop()
+                turn.step(f"hop{hop}", "The model stopped", "failed")
             return final_text, traces
 
+        if turn is not None:
+            turn.end_hop()
         clean = strip_think(text).strip()
         if not calls:
             clean, inline_calls = _extract_inline_tool_calls(clean)
@@ -613,7 +763,11 @@ async def run_ira_agent_loop(
                 })
                 continue
             final_text = clean
+            if turn is not None:
+                turn.step(f"hop{hop}", "Answered", "succeeded")
             break
+        if turn is not None:
+            turn.step(f"hop{hop}", f"Decided on {len(calls[:4])} action{'s' if len(calls[:4]) != 1 else ''}", "succeeded")
 
         # Append assistant message with tool calls
         asst_tool_calls = []
@@ -629,8 +783,21 @@ async def run_ira_agent_loop(
         # Execute tool calls (sequentially for safety on state mutations, fast for reads)
         for tc in asst_tool_calls:
             fn = tc["function"]["name"]
-            out_txt, tr = await execute_ira_tool(ira_mgr, fn, tc["function"]["arguments"])
+            if turn is not None:
+                turn.step(tc["id"], tool_label(fn, tc["function"]["arguments"]), kind="tool", tool=fn)
+            out_txt, tr = await execute_ira_tool(ira_mgr, fn, tc["function"]["arguments"],
+                                                 progress=_sub_steps(turn, tc["id"]) if turn is not None else None)
+            if turn is not None:
+                _sub_steps(turn, tc["id"]).close(bool(tr.get("ok", True)))
             traces.append(tr)
+            if turn is not None and isinstance(tr.get("note"), dict):
+                note = tr.pop("note")
+                turn.emit("ira.note", {"op_id": tc["id"], **note})
+            if turn is not None:
+                state = "waiting" if tr.get("needs_approval") else ("succeeded" if tr.get("ok") else "failed")
+                turn.step(tc["id"], tool_label(fn, tc["function"]["arguments"], done=True, ok=tr.get("ok", True)), state,
+                          summary=short(tr.get("summary") or "", 160) or None, ref=tr.get("ref"),
+                          approval_id=tr.get("approval_id"))
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn, "content": out_txt})
 
     return final_text, traces

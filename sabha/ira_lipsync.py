@@ -270,25 +270,9 @@ def build_timeline(
                 start_ms = 0
             nxt_widx = cues[i + 1][0] if i + 1 < len(cues) else len(words)
             end_ms = int(words[min(nxt_widx, len(words) - 1)]["t"]) if nxt_widx < len(words) else (prev_end + 300)
-            emotions.append({"t": start_ms, "d": max(200, end_ms - start_ms), "emo": emo})
+            emotions.append({"t": start_ms, "d": max(200, end_ms - start_ms), "emo": emo, "src": "tag"})
     else:
-        # Sentence-by-sentence emotion alignment mapped onto real word timestamps
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_text) if s.strip()]
-        if sentences and words:
-            w_cursor = 0
-            for si, sent in enumerate(sentences):
-                sw_count = max(1, len(re.findall(r"[A-Za-z0-9₹$]+(?:'[A-Za-z]+)?", sent)))
-                start_ms = 0 if si == 0 else int(words[min(w_cursor, len(words) - 1)]["t"])
-                end_idx = min(len(words) - 1, w_cursor + sw_count - 1)
-                end_ms = int(words[end_idx]["t"] + words[end_idx]["d"])
-                emotions.append({
-                    "t": start_ms,
-                    "d": max(250, end_ms - start_ms),
-                    "emo": detect_sentence_emotion(sent),
-                })
-                w_cursor = min(len(words), w_cursor + sw_count)
-        else:
-            emotions.append({"t": 0, "d": max(500, prev_end), "emo": detect_sentence_emotion(clean_text)})
+        emotions = _auto_emotion_arc(clean_text, words, prev_end)
 
     return {
         "duration_ms": prev_end + 150,
@@ -296,3 +280,55 @@ def build_timeline(
         "visemes": visemes,
         "emotions": emotions,
     }
+
+
+def _sentence_feel(sent: str) -> tuple[str, bool]:
+    """(emotion, strong) for one sentence. Punctuation alone ("!" / "?") is not a feeling: when it is
+    all that picked the emotion, the words decide instead ("Hey!" is warm, not excited)."""
+    bare = detect_sentence_emotion(re.sub(r"[!?]", ".", sent))
+    if bare != "idle":
+        return bare, True
+    return detect_sentence_emotion(sent), False
+
+
+# Shortest auto-detected expression worth showing (ms): anything briefer reads as a twitch.
+MIN_AUTO_SPAN_MS = 1800
+
+
+def _auto_emotion_arc(clean_text: str, words: list[dict], prev_end: int) -> list[dict]:
+    """Emotion spans for untagged speech, smoothed into an arc instead of a per-sentence flip:
+    neutral or punctuation-only sentences keep the current mood, short spans merge into their
+    neighbour, and spans are contiguous so pauses between sentences never drop the face to calm."""
+    sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", clean_text) if x.strip()]
+    if not sentences or not words:
+        emo = detect_sentence_emotion(clean_text)
+        return [{"t": 0, "d": max(500, prev_end), "emo": emo, "src": "auto"}]
+    raw: list[list] = []  # [start_ms, emo, strong]
+    w_cursor = 0
+    for si, sent in enumerate(sentences):
+        sw_count = max(1, len(re.findall(r"[A-Za-z0-9₹$]+(?:'[A-Za-z]+)?", sent)))
+        start_ms = 0 if si == 0 else int(words[min(w_cursor, len(words) - 1)]["t"])
+        emo, strong = _sentence_feel(sent)
+        raw.append([start_ms, emo, strong])
+        w_cursor = min(len(words), w_cursor + sw_count)
+    # The opening mood is the first strong feeling (else the first non-idle one, else calm).
+    first = next((r[1] for r in raw if r[2]), next((r[1] for r in raw if r[1] != "idle"), "idle"))
+    spans: list[dict] = []
+    cur = first
+    for start_ms, emo, strong in raw:
+        if strong and emo != cur:
+            cur = emo
+        if spans and spans[-1]["emo"] == cur:
+            continue
+        spans.append({"t": 0 if not spans else start_ms, "emo": cur, "src": "auto"})
+    end = max(prev_end + 300, spans[-1]["t"] + 300)
+    for i, sp in enumerate(spans):
+        sp["d"] = (spans[i + 1]["t"] if i + 1 < len(spans) else end) - sp["t"]
+    # Fold spans that are too short to read as a feeling into the one before them.
+    merged: list[dict] = []
+    for sp in spans:
+        if merged and (sp["d"] < MIN_AUTO_SPAN_MS or merged[-1]["d"] < MIN_AUTO_SPAN_MS and len(merged) > 1):
+            merged[-1]["d"] += sp["d"]
+            continue
+        merged.append(dict(sp))
+    return merged

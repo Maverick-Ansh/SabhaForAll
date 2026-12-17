@@ -25,6 +25,7 @@ Environment (all optional)
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -271,7 +272,34 @@ def box_env() -> dict:
     hf = (read_json(SETTINGS, {}) or {}).get("hf_token") or ""
     if hf and not env.get("HF_TOKEN"):
         env["HF_TOKEN"] = hf
+    if gpu_voice_python() and not env.get("SABHA_TTS_URL"):
+        env["SABHA_TTS_URL"] = f"http://127.0.0.1:{VOICE_PORT}"  # until it is up the hub uses edge-tts
     return env
+
+
+VOICE_PORT = 8802
+VOICE_MARK = "-m sabha.tts_kokoro"
+
+
+def gpu_voice_python() -> str:
+    """The vLLM venv's Python if the GPU voice is installed there (scripts/box_setup.sh), else ''."""
+    if box_mode() == "worker" or os.environ.get("SABHA_GPU_VOICE", "1") == "0":
+        return ""
+    for root in (os.environ.get("SABHA_VLLM_DIR") or "/opt/vllm", os.path.join(DATA, "vllm")):
+        py = os.path.join(root, "bin", "python")
+        if os.path.isfile(py) and glob.glob(os.path.join(root, "lib", "python3*", "site-packages", "kokoro")):
+            return py
+    return ""
+
+
+def ensure_gpu_voice(starts: list[float]) -> None:
+    """Start the GPU voice after a vLLM model is up (vLLM profiles free memory first). At most 3 starts."""
+    py = gpu_voice_python()
+    if not py or find(VOICE_MARK) or len(starts) >= 3 or (starts and time.time() - starts[-1] < 120):
+        return
+    starts.append(time.time())
+    say(f"[boot] starting the GPU voice (try {len(starts)})")
+    spawn([py, VOICE_MARK.split()[0], VOICE_MARK.split()[1], "--port", str(VOICE_PORT)], os.path.join(LOGS, "voice_gpu.log"))
 
 
 def secret(name: str) -> str:
@@ -953,6 +981,7 @@ def supervise() -> int:
 
     fetched: dict[str, threading.Event] = {}
     hf_fetch: dict[str, tuple[str, threading.Event]] = {}
+    voice_starts: list[float] = []
 
     def fetch(m: dict) -> None:
         ev = threading.Event()
@@ -1027,6 +1056,8 @@ def supervise() -> int:
                     boot.step(sid, status="ready", detail="ready")
                     say(f"[boot] {role} is ready ({m['hf']})")
                 launched.setdefault(role, m["sig"])
+                if m["engine"] == "vllm":
+                    ensure_gpu_voice(voice_starts)
                 continue
             if (m["engine"] == "vllm" and not setup_ok) or not fetched.get(role, threading.Event()).is_set():
                 continue  # Ollama needs none of the tools: it starts while they install
@@ -1051,7 +1082,7 @@ def supervise() -> int:
 
 
 def stop() -> None:
-    for name, marker in (("supervisor", SUP_MARK), ("hub", HUB_MARK), ("voice", "sabha/voice_server.py")):
+    for name, marker in (("supervisor", SUP_MARK), ("hub", HUB_MARK), ("voice", "sabha/voice_server.py"), ("gpu voice", VOICE_MARK)):
         pid = find(marker)
         if pid:
             kill_group(pid)
