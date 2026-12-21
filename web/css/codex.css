@@ -1519,6 +1519,12 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
 .se-lg-k.static { cursor: default; }
 .se-lg-k.off { opacity: .38; }
 .se-lg-k.on { color: var(--mint); }
+.se-lg-k.se-lg-mark.on { color: var(--sun); background: color-mix(in srgb, var(--sun) 14%, transparent); }
+.se-lg-k.se-lg-mark .se-lg-ico { color: var(--sun); }
+.se-lg-k.se-lg-mark.on .se-lg-ico svg { fill: currentColor; }
+.se-lg-k.se-lg-done.on { color: var(--mint); background: color-mix(in srgb, var(--mint) 14%, transparent); }
+.se-lg-k.se-lg-done .se-lg-ico { color: var(--mint); }
+.se-lg-ico { width: 16px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .se-lg-k i { width: 16px; height: 3px; border-radius: 2px; flex: none; }
 .se-lg-k i.solid { background: var(--ink-2); }
 .se-lg-k i.dash { background: repeating-linear-gradient(90deg, var(--ink-2) 0 4px, transparent 4px 7px); }

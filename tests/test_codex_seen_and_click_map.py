@@ -193,9 +193,62 @@ def test_page_marks_and_eye_comfort_themes() -> None:
         assert f'data-theme="{tid}"' in noir_css, f"Missing theme {tid} in noir.css"
 
 
+def test_stress_marks_seen_and_jump_invariants() -> None:
+    """Stress test rapid seen/mark toggles, cell_index=0 edge cases, and jump/legend invariants."""
+    tmp = Path(tempfile.mkdtemp(prefix="sabha-stress-"))
+    cm = _make_manager(tmp)
+    cid = "cx_stress"
+    n_cells = 30
+    cells = []
+    blocks = []
+    ln = 1
+    for ci in range(n_cells):
+        c_start = ln
+        c_lines = [{"n": ln + k, "text": f"x_{ci}_{k} = {k}"} for k in range(40)]
+        ln += 40
+        cells.append({"index": ci, "label": f"Cell {ci:02d}", "title": f"Section {ci}", "start_line": c_start, "end_line": ln - 1, "page_start": ci + 1, "lines": c_lines})
+        for bi in range(4):
+            bid = f"B{ci * 4 + bi + 1}"
+            b_start = c_start + bi * 10
+            blocks.append({"id": bid, "title": f"Block {bid}", "cell_index": ci, "cell_label": f"Cell {ci:02d}", "start_line": b_start, "end_line": b_start + 9, "hue": "sky", "core_purpose": "work", "multiblock_id": "M1"})
+    cm.jobs[cid] = {
+        "id": cid, "title": "Stress 30-Cell Notebook", "status": "done", "created": 300, "updated": 300,
+        "doc": {"source_type": "notebook", "stats": {"cells": n_cells, "code_lines": n_cells * 40}, "cells": cells},
+        "blocks": blocks,
+        "multiblocks": [{"id": "M1", "title": "All", "hue": "sky", "block_ids": [b["id"] for b in blocks], "start_line": 1, "end_line": ln - 1, "core_purpose": "all"}],
+        "relations": [{"from": blocks[i]["id"], "to": blocks[i + 1]["id"], "kind": "feeds", "why": "next", "src": "code"} for i in range(len(blocks) - 1)],
+        "line_explanations": {}, "notes": [], "seen": {"blocks": [], "cells": [], "files": []}, "page_marks": [],
+    }
+
+    # Cell 0 falsy-index edge case
+    r0 = cm.toggle_mark(cid, {"cell_index": 0})
+    assert r0["page_marks"][0]["key"] == "cell:0" and r0["page_marks"][0]["cell_index"] == 0
+    s0 = cm.set_seen(cid, {"cell_index": 0, "done": True})
+    assert 0 in s0["seen"]["cells"] and {"B1", "B2", "B3", "B4"}.issubset(set(s0["seen"]["blocks"]))
+
+    # Rapidly mark 65 blocks (capped at 60 without crashing or duplicates)
+    for b in blocks[:65]:
+        cm.toggle_mark(cid, {"block_id": b["id"], "marked": True})
+    loaded = CodexManager(cm.hub).get(cid)
+    assert len(loaded["page_marks"]) == 60
+    assert len({m["key"] for m in loaded["page_marks"]}) == 60
+
+    # Clear all marks cleanly
+    rc = cm.toggle_mark(cid, {"clear_all": True})
+    assert rc["page_marks"] == []
+
+    # Verify JS invariants: LINKS legend has Page marks filter, jumpToBlock uses scrollToExact & Clean Code fallback
+    c_src = Path(os.path.join(os.path.dirname(__file__), "..", "web", "js", "constellation.js")).read_text(encoding="utf-8")
+    x_src = Path(os.path.join(os.path.dirname(__file__), "..", "web", "js", "codex.js")).read_text(encoding="utf-8")
+    assert "se-lg-mark" in c_src and "marksOnly" in c_src
+    assert "scrollToExact" in x_src and "contain-intrinsic-size" in x_src
+    assert "cx-loc-" in x_src and "offsetParent !== null" in x_src
+
+
 if __name__ == "__main__":
     test_seen_cascade_reconcile_and_persist()
     test_constellation_click_only_source()
     test_colab_secret_not_blocked_by_kaggle_dir()
     test_page_marks_and_eye_comfort_themes()
+    test_stress_marks_seen_and_jump_invariants()
     print("ALL PASS: test_codex_seen_and_click_map")

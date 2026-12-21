@@ -198,6 +198,8 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
   let askHits = null;       // Map id -> rank (1..)
   let groupsOn = new Set(GROUPS.map((g) => g.id));
   let codeOnly = false;
+  let marksOnly = false;
+  let doneFilter = 'all';   // 'all' | 'done' | 'todo'
   let destroyed = false;
   let dirty = true;
   let raf = 0;
@@ -213,6 +215,8 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     seenCells = new Set((raw.cells || []).map(Number));
     seenFiles = new Set((raw.files || []).map(String));
     updateDonePill();
+    if (marksOnly && !markedBlockIdSet().size) marksOnly = false;
+    if (typeof legend !== 'undefined' && legend) renderLegend();
     dirty = true;
   }
 
@@ -229,7 +233,19 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       if (m.key.startsWith('cell:') && m.cell_index != null) markedCells.add(Number(m.cell_index));
       if (m.key.startsWith('file:') && m.file) markedFiles.add(String(m.file));
     }
+    if (marksOnly && !markedBlockIdSet().size) marksOnly = false;
+    if (typeof legend !== 'undefined' && legend) renderLegend();
     dirty = true;
+  }
+
+  function markedBlockIdSet() {
+    const s = new Set(markedBlocks);
+    for (const b of blocks) {
+      if (markedCells.has(Number(b.cell_index))) s.add(b.id);
+      const fp = (b.cell_label || '').split(' · ')[0];
+      if (fp && markedFiles.has(fp)) s.add(b.id);
+    }
+    return s;
   }
 
   function isBlockMarked(id) { return markedBlocks.has(String(id)); }
@@ -421,6 +437,9 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     const counts = new Map();
     for (const r of rels) counts.set((KIND[r.kind] || KIND.feeds).group, (counts.get((KIND[r.kind] || KIND.feeds).group) || 0) + 1);
     const code = rels.filter((r) => r.src === 'code' || r.src === 'both').length;
+    const mIds = markedBlockIdSet();
+    const doneCnt = blocks.filter((b) => isBlockDone(b.id)).length;
+    const todoCnt = Math.max(0, blocks.length - doneCnt);
     legend.append(
       h('div.se-lg-h', null, 'Links'),
       ...GROUPS.filter((g) => counts.get(g.id)).map((g) => h('button', {
@@ -431,7 +450,37 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       h('div.se-lg-sep'),
       h('button', { class: 'se-lg-k' + (codeOnly ? ' on' : ''), onclick: () => { codeOnly = !codeOnly; renderLegend(); dirty = true; } },
         h('i.solid'), 'Seen in the code', h('b', null, String(code))),
-      h('div.se-lg-k.static', null, h('i.dash'), "The model's reading", h('b', null, String(rels.length - code))));
+      h('div.se-lg-k.static', null, h('i.dash'), "The model's reading", h('b', null, String(rels.length - code))),
+      h('div.se-lg-sep'),
+      h('button', {
+        class: 'se-lg-k se-lg-mark' + (marksOnly ? ' on' : '') + (!mIds.size ? ' off' : ''),
+        title: mIds.size ? 'Highlight only your page-marked blocks & their links' : 'Bookmark any cell or block to filter page marks here',
+        onclick: () => {
+          marksOnly = !marksOnly;
+          if (marksOnly) {
+            doneFilter = 'all';
+            selected = null;
+            renderInsp();
+            if (mIds.size) fitBlocks(Array.from(mIds), 1.15);
+          } else {
+            fitAll();
+          }
+          renderLegend();
+          dirty = true;
+        },
+      }, h('span.se-lg-ico', null, icon('bookmark', 12)), 'Page marks', h('b', null, String(mIds.size))),
+      h('button', {
+        class: 'se-lg-k se-lg-done' + (doneFilter !== 'all' ? ' on' : ''),
+        title: 'Cycle filter: Done only → Remaining only → All blocks',
+        onclick: () => {
+          doneFilter = doneFilter === 'all' ? 'done' : doneFilter === 'done' ? 'todo' : 'all';
+          if (doneFilter !== 'all') marksOnly = false;
+          renderLegend();
+          dirty = true;
+        },
+      }, h('span.se-lg-ico', null, icon('check', 12)),
+      doneFilter === 'todo' ? 'Remaining' : 'Done',
+      h('b', null, doneFilter === 'todo' ? String(todoCnt) : `${doneCnt}/${blocks.length}`)));
   }
 
   // ------------------------------------------------------------ canvas & camera
@@ -638,6 +687,23 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
         if (own.has(r.from) || own.has(r.to)) { edges.add(r); lit.add(r.from); lit.add(r.to); }
       }
       return { lit, edges, own };
+    }
+    if (marksOnly) {
+      const lit = markedBlockIdSet();
+      const edges = new Set();
+      for (const r of rels) {
+        if (!visibleRel(r)) continue;
+        if (lit.has(r.from) || lit.has(r.to)) edges.add(r);
+      }
+      return { lit, edges: edges.size ? edges : null };
+    }
+    if (doneFilter === 'done') {
+      const lit = new Set(blocks.filter((b) => isBlockDone(b.id)).map((b) => b.id));
+      return { lit, edges: null };
+    }
+    if (doneFilter === 'todo') {
+      const lit = new Set(blocks.filter((b) => !isBlockDone(b.id)).map((b) => b.id));
+      return { lit, edges: null };
     }
     if (query) return { lit: new Set(blocks.filter(matches).map((b) => b.id)), edges: null };
     return { lit: null, edges: null };

@@ -812,6 +812,32 @@ export function createCodex() {
     }
   }
 
+  function scrollToExact(getTarget, blockMode = 'center', flashCls = 'flash', flashMs = 1500) {
+    const align = (step) => {
+      const target = getTarget();
+      if (!target) return;
+      const cellEl = target.closest ? target.closest('.cx-cell') : null;
+      if (cellEl) cellEl.style.contentVisibility = 'visible';
+      target.scrollIntoView({ behavior: 'auto', block: blockMode });
+      if (step === 0) {
+        target.classList.add(flashCls);
+        setTimeout(() => target.classList.remove(flashCls), flashMs);
+        requestAnimationFrame(() => align(1));
+      } else if (step === 1) {
+        setTimeout(() => align(2), 90);
+      } else if (cellEl) {
+        // Double-check drift after surrounding cells settle, then restore content-visibility
+        const mr = mainCol.getBoundingClientRect();
+        const tr = target.getBoundingClientRect();
+        if (tr.top < mr.top + 8 || tr.top > mr.bottom - 40) {
+          target.scrollIntoView({ behavior: 'auto', block: blockMode });
+        }
+        cellEl.style.contentVisibility = '';
+      }
+    };
+    requestAnimationFrame(() => align(0));
+  }
+
   function jumpToBlock(bid) {
     hideSee();
     const b = (art.blocks || []).find((x) => x.id === bid);
@@ -820,14 +846,22 @@ export function createCodex() {
     if (b && isRepo()) openFile = fileOfCell(cellOf(b.cell_index));
     if (location.hash.startsWith('#/codex/')) history.replaceState(null, '', '#/codex');
     renderWorkspace();
-    requestAnimationFrame(() => {
-      const target = document.getElementById('cx-blk-' + bid);
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        target.classList.add('flash');
-        setTimeout(() => target.classList.remove('flash'), 1400);
-      }
-    });
+    if (!document.getElementById('cx-blk-' + bid) && search) {
+      search = '';
+      renderWorkspace();
+    }
+    scrollToExact(
+      () => {
+        const blkEl = document.getElementById('cx-blk-' + bid);
+        if (blkEl && blkEl.offsetParent !== null) return blkEl;
+        const locEl = b && document.getElementById('cx-loc-' + b.start_line);
+        if (locEl && locEl.offsetParent !== null) return locEl;
+        return blkEl || locEl || (b && document.getElementById('cx-cell-' + b.cell_index));
+      },
+      'center',
+      'flash',
+      1500,
+    );
   }
 
   function jumpToCell({ cellIndex, filePath } = {}) {
@@ -838,15 +872,16 @@ export function createCodex() {
     if (isRepo() && fp) openFile = fp;
     if (location.hash.startsWith('#/codex/')) history.replaceState(null, '', '#/codex');
     renderWorkspace();
-    requestAnimationFrame(() => {
-      const target = (cellIndex != null && document.getElementById('cx-cell-' + cellIndex))
-        || workspace.querySelector('.cx-file-hd, .cx-cell');
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        target.classList.add('cx-flash');
-        setTimeout(() => target.classList.remove('cx-flash'), 1800);
-      }
-    });
+    if (cellIndex != null && !document.getElementById('cx-cell-' + cellIndex) && search) {
+      search = '';
+      renderWorkspace();
+    }
+    scrollToExact(
+      () => (cellIndex != null && document.getElementById('cx-cell-' + cellIndex)) || workspace.querySelector('.cx-file-hd, .cx-cell'),
+      'start',
+      'cx-flash',
+      1800,
+    );
   }
 
   function openInSee(spec = {}) {
@@ -1438,9 +1473,23 @@ export function createCodex() {
         return wrap;
       }
       const nCode = rels.filter((r) => r.src === 'code' || r.src === 'both').length;
+      const markedBlks = new Set();
+      for (const m of marksList()) {
+        if (m.block_id) markedBlks.add(String(m.block_id));
+        if (m.key && m.key.startsWith('cell:') && m.cell_index != null) {
+          for (const b of art.blocks || []) if (Number(b.cell_index) === Number(m.cell_index)) markedBlks.add(b.id);
+        }
+        if (m.key && m.key.startsWith('file:') && m.file) {
+          for (const b of art.blocks || []) if ((b.cell_label || '').split(' · ')[0] === m.file) markedBlks.add(b.id);
+        }
+      }
+      const nMarked = rels.filter((r) => markedBlks.has(r.from) || markedBlks.has(r.to)).length;
       const f = (id, label) => h('button', { class: 'cx-chip-b' + (relFilter === id ? ' on' : ''), onclick: () => { relFilter = id; renderBody(); } }, label);
       wrap.appendChild(h('div.cx-rel-bar', null,
-        f('all', `All · ${rels.length}`), f('code', `Seen in the code · ${nCode}`), f('model', `The model's reading · ${rels.length - nCode}`),
+        f('all', `All · ${rels.length}`),
+        f('code', `Seen in the code · ${nCode}`),
+        f('model', `The model's reading · ${rels.length - nCode}`),
+        f('marks', `🔖 Page marks · ${nMarked}`),
         h('span.cx-rel-help', null, 'Solid marks are links the code itself shows (a call, a shared name). Dashed ones are the model\'s reading.')));
       const qq = q();
       const list = h('div.cx-rel-list');
@@ -1448,6 +1497,7 @@ export function createCodex() {
         const proven = r.src === 'code' || r.src === 'both';
         if (relFilter === 'code' && !proven) continue;
         if (relFilter === 'model' && proven) continue;
+        if (relFilter === 'marks' && !markedBlks.has(r.from) && !markedBlks.has(r.to)) continue;
         const fb = blockById.get(r.from), tb = blockById.get(r.to);
         const text = `${r.from} ${r.to} ${r.kind} ${r.why} ${fb ? fb.title : ''} ${tb ? tb.title : ''}`.toLowerCase();
         if (qq && !text.includes(qq)) continue;
@@ -1729,7 +1779,13 @@ export function createCodex() {
       const cDoneBlks = cBlocks.filter((b) => seenCell.blocks.has(b.id)).length;
       const cellDone = seenCell.cells.has(Number(cell.index)) || (cBlocks.length > 0 && cDoneBlks === cBlocks.length);
       const cellMarked = mksCell.has(`cell:${cell.index}`);
-      const card = h('article', { class: 'cx-cell' + (cellDone ? ' is-done' : '') + (cellMarked ? ' is-marked' : ''), id: 'cx-cell-' + cell.index, 'data-cell-index': String(cell.index) },
+      const estH = Math.max(120, 64 + cell.lines.length * 25 + cBlocks.length * 46);
+      const card = h('article', {
+        class: 'cx-cell' + (cellDone ? ' is-done' : '') + (cellMarked ? ' is-marked' : ''),
+        id: 'cx-cell-' + cell.index,
+        'data-cell-index': String(cell.index),
+        style: { 'contain-intrinsic-size': `auto ${estH}px` },
+      },
         withHead ? h('div.cx-cell-hd', null,
           h('div.cx-cell-left', null,
             h('button', {
@@ -2063,16 +2119,14 @@ export function createCodex() {
       if (c) gline = Number(loc.line) + (isRepo() ? c.start_line - 1 : 0);
     }
     renderWorkspace();
-    requestAnimationFrame(() => {
-      const target = (gline && document.getElementById('cx-loc-' + gline))
+    scrollToExact(
+      () => (gline && document.getElementById('cx-loc-' + gline))
         || (bid && document.getElementById('cx-blk-' + bid))
-        || workspace.querySelector('.cx-file-hd, .cx-cell');
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        target.classList.add('cx-flash');
-        setTimeout(() => target.classList.remove('cx-flash'), 2000);
-      }
-    });
+        || workspace.querySelector('.cx-file-hd, .cx-cell'),
+      'center',
+      'cx-flash',
+      2000,
+    );
     return true;
   }
 

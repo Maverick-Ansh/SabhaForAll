@@ -103,7 +103,8 @@ export function initSmoothCaret() {
     mctx.font = m.font;
     const maxW = m.contentW;
     const ls = m.ls;
-    const paras = text.split('\n');
+    const slice = text.length > 3500 ? text.slice(-3500) : text;
+    const paras = slice.split('\n');
     let visualRow = 0;
     let lastX = 0;
     for (let p = 0; p < paras.length; p++) {
@@ -247,6 +248,18 @@ export function initSmoothCaret() {
 
   document.addEventListener('input', (e) => {
     if (e.target === activeEl) schedule(false, true);
+  }, true);
+
+  const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
+  document.addEventListener('keydown', (e) => {
+    if (e.target === activeEl && NAV_KEYS.has(e.key)) schedule(false, true);
+  }, true);
+
+  document.addEventListener('pointerup', (e) => {
+    if (activeEl && (e.target === activeEl || e.target === document.body)) {
+      cacheMetrics(activeEl);
+      schedule(false, true);
+    }
   }, true);
 
   document.addEventListener('selectionchange', () => {
