@@ -409,6 +409,151 @@
   background: color-mix(in srgb, var(--lilac) 22%, var(--card));
 }
 
+/* Seen / Done checkmarks (Code view + Sidebar + SeeEverything) */
+.cx-done-chk {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--line);
+  background: var(--card);
+  color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s, transform .12s;
+}
+.cx-done-chk.sm { width: 20px; height: 20px; }
+.cx-done-chk:hover {
+  border-color: var(--mint);
+  color: color-mix(in srgb, var(--mint) 65%, transparent);
+  transform: scale(1.06);
+}
+.cx-done-chk.partial {
+  border-color: color-mix(in srgb, var(--mint) 65%, var(--line));
+  background: color-mix(in srgb, var(--mint) 14%, var(--card));
+  color: var(--mint);
+}
+.cx-done-chk.on {
+  border-color: var(--mint);
+  background: var(--mint);
+  color: #06150E;
+}
+.cx-done-chk.on:hover { color: #06150E; filter: brightness(1.06); }
+:root[data-theme="light"] .cx-done-chk.on { color: #FFFFFF; }
+.cx-done-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink-2);
+  font: 600 11.5px/1 var(--f-ui, inherit);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.cx-done-btn:hover { border-color: var(--mint); color: var(--mint); }
+.cx-done-btn.partial {
+  border-color: color-mix(in srgb, var(--mint) 48%, var(--line));
+  background: color-mix(in srgb, var(--mint) 10%, var(--card));
+  color: var(--mint);
+}
+.cx-done-btn.on {
+  border-color: var(--mint);
+  background: color-mix(in srgb, var(--mint) 18%, var(--card));
+  color: var(--mint);
+}
+.cx-done-dot {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--mint);
+  color: #06150E;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+:root[data-theme="light"] .cx-done-dot { color: #FFFFFF; }
+.cx-done-frac {
+  font: 600 10.5px/1 var(--f-mono);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mint) 14%, transparent);
+  color: var(--mint);
+}
+.cx-done-summary, .se-done-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--mint) 40%, var(--line));
+  background: color-mix(in srgb, var(--mint) 12%, var(--card));
+  color: var(--mint);
+  font: 600 11.5px/1 var(--f-mono);
+  white-space: nowrap;
+}
+.cx-done-summary.all, .se-done-pill.all {
+  background: color-mix(in srgb, var(--mint) 22%, var(--card));
+  border-color: var(--mint);
+}
+.cx-cell.is-done {
+  border-color: color-mix(in srgb, var(--mint) 42%, var(--line));
+}
+.cx-cell.is-done > .cx-cell-hd {
+  background: color-mix(in srgb, var(--mint) 7%, var(--field, var(--card)));
+}
+.cx-file-hd.is-done {
+  border-color: color-mix(in srgb, var(--mint) 45%, var(--line));
+}
+.cx-blk-banner.is-done {
+  border-left-color: var(--mint);
+  background: color-mix(in srgb, var(--mint) 8%, var(--card));
+}
+.cx-file.is-done .cx-file-n,
+.cx-blk-jump.is-done .cx-bt {
+  color: var(--ink-2);
+}
+.cx-tree-blk.is-done {
+  border-color: color-mix(in srgb, var(--mint) 42%, var(--line));
+}
+.se-done-tag {
+  border-color: color-mix(in srgb, var(--mint) 45%, var(--line));
+  color: var(--mint);
+}
+.se-done-tag.on {
+  background: color-mix(in srgb, var(--mint) 16%, transparent);
+  border-color: var(--mint);
+}
+.se-done-act.on {
+  background: color-mix(in srgb, var(--mint) 18%, var(--card));
+  border-color: var(--mint);
+  color: var(--mint);
+}
+.se-chip-chk {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--mint);
+  color: #06150E;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+:root[data-theme="light"] .se-chip-chk { color: #FFFFFF; }
+.se-chip.is-done {
+  border-color: color-mix(in srgb, var(--mint) 35%, var(--line-2));
+}
+
 /* Dynamic Bracket Banner + Rail */
 .cx-blk-banner {
   border-top: 1px solid var(--line);

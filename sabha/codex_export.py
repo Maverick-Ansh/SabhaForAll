@@ -114,8 +114,16 @@ code,pre,.mono{{font-family:ui-monospace,"SF Mono",Consolas,monospace}}
 .se-board.hv .se-node{{opacity:.26}}
 .se-board.hv .se-node.hot,.se-board.hv .se-node.ru,.se-board.hv .se-node.rd{{opacity:1}}
 .se-node.hot{{border-color:var(--h);box-shadow:0 0 0 2px color-mix(in srgb,var(--h) 55%,transparent)}}.se-node.ru{{border-color:var(--mint)}}.se-node.rd{{border-color:var(--sky)}}
-.se-pop{{position:fixed;z-index:80;width:min(350px,90vw);padding:12px 14px;border-radius:12px;background:var(--card);border:1px solid var(--ink3);box-shadow:0 18px 50px rgba(0,0,0,.55);pointer-events:none;font-size:12.5px;line-height:1.45}}
+.se-node.done{{border-color:color-mix(in srgb,var(--mint) 55%,var(--line));border-left-color:var(--mint);background:color-mix(in srgb,var(--mint) 7%,var(--bg))}}
+.se-insp-panel{{margin-bottom:10px;padding:12px 14px;border-radius:12px;background:var(--card);border:1px solid var(--line);font-size:12.5px;line-height:1.45}}
+.se-insp-panel .acts{{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}}
 .se-pin-bar{{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;margin-bottom:10px;border-radius:12px;background:var(--card);border:1px solid var(--line);font-size:12.5px}}
+.done-chk{{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--line);background:var(--bg);color:transparent;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:11px;font-weight:700;flex:none;padding:0}}
+.done-chk:hover{{border-color:var(--mint);color:color-mix(in srgb,var(--mint) 65%,transparent)}}
+.done-chk.on{{border-color:var(--mint);background:var(--mint);color:#06150E}}
+.done-badge{{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--mint);color:#06150E;font-size:10px;font-weight:700;flex:none}}
+.cell.done{{border-color:color-mix(in srgb,var(--mint) 45%,var(--line))}}
+.blk-banner.done{{border-left-color:var(--mint);background:color-mix(in srgb,var(--mint) 8%,var(--card))}}
 .see-jump{{border:1px solid color-mix(in srgb,var(--lilac) 45%,var(--line));background:color-mix(in srgb,var(--lilac) 13%,var(--card));color:var(--lilac);padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}}
 .see-jump:hover{{border-color:var(--lilac);color:var(--ink);background:color-mix(in srgb,var(--lilac) 24%,var(--card))}}
 </style>
@@ -148,11 +156,40 @@ const esc = s => String(s||'').replace(/[&<>"]/g, c => ({{'&':'&amp;','<':'&lt;'
 const openLoc = new Set();
 const openBlk = new Set();
 const openMb = new Set((ART.multiblocks||[]).map(m => m.id));
+const SEEN_KEY = 'sabha.codex.export.seen.' + (ART.id || 'doc');
+let seenSaved = null;
+try {{ seenSaved = JSON.parse(localStorage.getItem(SEEN_KEY) || 'null'); }} catch {{ seenSaved = null; }}
+const initSeen = seenSaved || ART.seen || {{}};
+const seenBlocks = new Set((initSeen.blocks || []).map(String));
+const seenCells = new Set((initSeen.cells || []).map(Number));
+const saveSeen = () => {{
+  try {{ localStorage.setItem(SEEN_KEY, JSON.stringify({{ blocks: Array.from(seenBlocks), cells: Array.from(seenCells) }})); }} catch {{}}
+}};
+const blocksOfCell = ci => (ART.blocks || []).filter(b => b.cell_index === Number(ci));
+const isCellDone = ci => {{
+  const bs = blocksOfCell(ci);
+  return seenCells.has(Number(ci)) || (bs.length > 0 && bs.every(b => seenBlocks.has(b.id)));
+}};
+function toggleBlockDone(bid) {{
+  if (seenBlocks.has(bid)) seenBlocks.delete(bid); else seenBlocks.add(bid);
+  const b = blockById.get(bid);
+  if (b && b.cell_index != null) {{
+    const bs = blocksOfCell(b.cell_index);
+    if (bs.length && bs.every(x => seenBlocks.has(x.id))) seenCells.add(Number(b.cell_index));
+    else seenCells.delete(Number(b.cell_index));
+  }}
+  saveSeen(); renderHeader(); renderSide(); renderMain();
+}}
+function toggleCellDone(ci) {{
+  const n = Number(ci), want = !isCellDone(n);
+  if (want) seenCells.add(n); else seenCells.delete(n);
+  for (const b of blocksOfCell(n)) {{ if (want) seenBlocks.add(b.id); else seenBlocks.delete(b.id); }}
+  saveSeen(); renderHeader(); renderSide(); renderMain();
+}}
 let query = '';
 let mode = 'code';
 let seeFocus = null; // {{ kind: 'cell'|'block', cellIndex, blockId }}
-let popEl = null;
-const hidePop = () => {{ if (popEl) {{ popEl.remove(); popEl = null; }} }};
+const hidePop = () => {{}};
 
 const blockById = new Map((ART.blocks||[]).map(b => [b.id, b]));
 const mbById = new Map((ART.multiblocks||[]).map(m => [m.id, m]));
@@ -207,8 +244,10 @@ function jumpToSeeBlock(bid) {{
 function renderHeader() {{
   document.getElementById('t-title').textContent = ART.title || 'Sabha Code Codex';
   const s = (ART.doc && ART.doc.stats) || {{}};
+  const nDone = (ART.blocks || []).filter(b => seenBlocks.has(b.id)).length;
+  const doneStr = nDone ? ` · ✓ ${{nDone}}/${{(ART.blocks||[]).length}} done` : '';
   document.getElementById('t-sub').textContent =
-    `${{s.cells||0}} cells · ${{s.code_lines||0}} LOC · ${{(ART.blocks||[]).length}} brackets · ${{(ART.multiblocks||[]).length}} multi-blocks · ${{(ART.relations||[]).length}} links`;
+    `${{s.cells||0}} cells · ${{s.code_lines||0}} LOC · ${{(ART.blocks||[]).length}} brackets · ${{(ART.multiblocks||[]).length}} multi-blocks · ${{(ART.relations||[]).length}} links${{doneStr}}`;
 }}
 
 function renderSide() {{
@@ -227,8 +266,9 @@ function renderSide() {{
     for (const bid of (mb.block_ids || [])) {{
       const b = blockById.get(bid);
       if (!b) continue;
+      const done = seenBlocks.has(b.id);
       html += `<button class="blk-nav" data-jump="${{esc(b.id)}}" style="--h:${{hueOf(b.hue)}}">
-        <span class="dot"></span>
+        ${{done ? '<span class="done-badge" title="Done">✓</span>' : '<span class="dot"></span>'}}
         <span class="mono" style="color:var(--ink3);font-size:11px">${{esc(b.id)}}</span>
         <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${{esc(b.title)}}</span>
       </button>`;
@@ -261,13 +301,14 @@ function renderSee() {{
       pinHtml = `<div class="se-pin-bar"><span class="pill" style="border-color:var(--lilac);color:var(--lilac)">Focused Block</span><strong>${{esc(lbl)}}</strong><span style="margin-left:auto;display:flex;gap:6px"><button class="btn" id="se-back-blk">← Back to code</button><button class="btn" id="se-clr-pin">Show all</button></span></div>`;
     }}
   }}
-  let html = pinHtml + '<div class="se-stage" id="se-stage"><div class="se-board" id="se-board"><svg class="se-svg" id="se-svg"></svg>';
+  let html = pinHtml + '<div id="se-insp-host"></div><div class="se-stage" id="se-stage"><div class="se-board" id="se-board"><svg class="se-svg" id="se-svg"></svg>';
   for (const mb of mbs) {{
     html += `<div class="se-col" style="--h:${{hueOf(mb.hue)}}"><div style="border-bottom:1px solid var(--line);padding-bottom:6px"><span class="pill" style="border-color:var(--h);color:var(--h)">${{esc(mb.id)}}</span> <strong style="font-size:12.5px">${{esc(mb.title)}}</strong></div>`;
     for (const bid of (mb.block_ids||[])) {{
       const b = blockById.get(bid); if (!b) continue;
       const up = rels.filter(r=>r.to===b.id).length, dn = rels.filter(r=>r.from===b.id).length;
-      html += `<button class="se-node" data-bid="${{esc(b.id)}}" style="--h:${{hueOf(b.hue)}}"><div style="display:flex;justify-content:space-between;font-size:11px"><span class="pill" style="border-color:var(--h);color:var(--h)">${{esc(b.id)}}</span><span class="mono" style="color:var(--ink3)">${{esc(b.cell_label)}}</span></div><div style="font-weight:600;font-size:12px;margin:4px 0 3px">${{esc(b.title)}}</div><div class="mono" style="font-size:10.5px;color:var(--ink3)">L${{b.start_line}}–L${{b.end_line}} · ←${{up}} ${{'·'}} ${{dn}}→</div></button>`;
+      const done = seenBlocks.has(b.id);
+      html += `<button class="se-node ${{done?'done':''}}" data-bid="${{esc(b.id)}}" style="--h:${{hueOf(b.hue)}}"><div style="display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:11px"><span style="display:inline-flex;align-items:center;gap:5px"><span class="pill" style="border-color:var(--h);color:var(--h)">${{esc(b.id)}}</span>${{done?'<span class="done-badge" title="Done">✓</span>':''}}</span><span class="mono" style="color:var(--ink3)">${{esc(b.cell_label)}}</span></div><div style="font-weight:600;font-size:12px;margin:4px 0 3px">${{esc(b.title)}}</div><div class="mono" style="font-size:10.5px;color:var(--ink3)">L${{b.start_line}}–L${{b.end_line}} · ←${{up}} · ${{dn}}→</div></button>`;
     }}
     html += '</div>';
   }}
@@ -275,17 +316,39 @@ function renderSee() {{
   main.innerHTML = html;
   const board = document.getElementById('se-board');
   const svg = document.getElementById('se-svg');
+  const inspHost = document.getElementById('se-insp-host');
   const nodes = new Map();
   board.querySelectorAll('[data-bid]').forEach(n => nodes.set(n.dataset.bid, n));
   const edges = [];
-  const showP = (x, y, h) => {{
-    hidePop(); popEl = document.createElement('div'); popEl.className = 'se-pop'; popEl.innerHTML = h; document.body.appendChild(popEl);
-    const rc = popEl.getBoundingClientRect();
-    popEl.style.left = (x + 16 + rc.width > innerWidth - 10 ? Math.max(10, x - rc.width - 16) : x + 16) + 'px';
-    popEl.style.top = Math.min(innerHeight - rc.height - 10, Math.max(10, y + 12)) + 'px';
-  }};
-  const clr = () => {{ board.classList.remove('hv'); nodes.forEach(n=>n.classList.remove('hot','ru','rd')); edges.forEach(e=>e.el.classList.remove('up','dn','ae')); hidePop(); }};
+  const clr = () => {{ board.classList.remove('hv'); nodes.forEach(n=>n.classList.remove('hot','ru','rd')); edges.forEach(e=>e.el.classList.remove('up','dn','ae')); inspHost.innerHTML = ''; }};
   const posOf = el => {{ let x=0,y=0,c=el; while(c&&c!==board){{x+=c.offsetLeft;y+=c.offsetTop;c=c.offsetParent;}} return {{x,y,w:el.offsetWidth,h:el.offsetHeight}}; }};
+  const renderClickDetail = () => {{
+    if (!seeFocus || seeFocus.kind !== 'block') {{ inspHost.innerHTML = ''; return; }}
+    const b = blockById.get(seeFocus.blockId);
+    if (!b) {{ inspHost.innerHTML = ''; return; }}
+    const done = seenBlocks.has(b.id);
+    const ins = rels.filter(r => r.to === b.id), outs = rels.filter(r => r.from === b.id);
+    inspHost.innerHTML = `<div class="se-insp-panel">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="pill" style="border-color:${{hueOf(b.hue)}};color:${{hueOf(b.hue)}}">${{esc(b.id)}}</span>
+        <strong>${{esc(b.title)}}</strong>
+        <span class="mono" style="font-size:11px;color:var(--ink3)">${{esc(b.cell_label)}} · L${{b.start_line}}–L${{b.end_line}}</span>
+        <button class="btn" style="margin-left:auto" id="se-det-close">Close</button>
+      </div>
+      <div style="color:var(--ink2);margin-top:6px">${{esc(b.core_purpose)}}</div>
+      ${{b.codebase_role ? `<div style="margin-top:4px;color:var(--ink2)">${{esc(b.codebase_role)}}</div>` : ''}}
+      <div class="acts">
+        <button class="btn on" id="se-det-open">Open in code</button>
+        <button class="btn ${{done?'on':''}}" id="se-det-done">${{done?'✓ Done':'Mark done'}}</button>
+      </div>
+      ${{ins.length ? `<div style="margin-top:6px"><span class="mono" style="font-size:10.5px;color:var(--ink3)">GETS FROM (${{ins.length}}): </span>${{ins.map(r => `<button class="rel-btn" data-sel-blk="${{esc(r.from)}}">← ${{esc(r.kind)}} <b>${{esc(r.from)}}</b></button>`).join('')}}</div>` : ''}}
+      ${{outs.length ? `<div style="margin-top:6px"><span class="mono" style="font-size:10.5px;color:var(--ink3)">FEEDS INTO (${{outs.length}}): </span>${{outs.map(r => `<button class="rel-btn" data-sel-blk="${{esc(r.to)}}">→ ${{esc(r.kind)}} <b>${{esc(r.to)}}</b></button>`).join('')}}</div>` : ''}}
+    </div>`;
+    document.getElementById('se-det-close').onclick = () => {{ seeFocus = null; renderSee(); }};
+    document.getElementById('se-det-open').onclick = () => jumpBlock(b.id);
+    document.getElementById('se-det-done').onclick = () => toggleBlockDone(b.id);
+    inspHost.querySelectorAll('[data-sel-blk]').forEach(el => el.onclick = () => {{ seeFocus = {{ kind: 'block', blockId: el.dataset.selBlk }}; renderSee(); }});
+  }};
   const applyPin = (scrollIt) => {{
     clr();
     if (!seeFocus) return;
@@ -304,6 +367,7 @@ function renderSee() {{
       else if (hotIds.has(it.r.from) && !hotIds.has(it.r.to)) {{ it.el.classList.add('dn'); if (nodes.get(it.r.to)) nodes.get(it.r.to).classList.add('rd'); }}
       else if (hotIds.has(it.r.from) && hotIds.has(it.r.to)) {{ it.el.classList.add('ae'); }}
     }});
+    renderClickDetail();
     if (scrollIt && firstEl) firstEl.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'center' }});
   }};
   requestAnimationFrame(() => {{
@@ -317,8 +381,7 @@ function renderSee() {{
       else {{ const rt = b.x > a.x, x1=rt?a.x+a.w:a.x, y1=a.y+a.h/2, x2=rt?b.x:b.x+b.w, y2=b.y+b.h/2, dx=Math.max(46,Math.abs(x2-x1)*0.42); d=`M ${{x1}} ${{y1}} C ${{rt?x1+dx:x1-dx}} ${{y1}}, ${{rt?x2-dx:x2+dx}} ${{y2}}, ${{x2}} ${{y2}}`; }}
       const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       p.setAttribute('d', d); p.setAttribute('class', 'se-edge');
-      p.onmouseenter = ev => {{ clr(); board.classList.add('hv'); p.classList.add('ae'); fe.classList.add('ru'); te.classList.add('rd'); showP(ev.clientX, ev.clientY, `<div><strong>${{esc(r.from)}}</strong> — ${{esc(r.kind)}} → <strong>${{esc(r.to)}}</strong></div><div style="color:var(--ink2);margin-top:4px">${{esc(r.why)}}</div>`); }};
-      p.onmouseleave = () => {{ if (seeFocus) applyPin(false); else clr(); }}; p.onclick = () => jumpBlock(r.to);
+      p.onclick = () => {{ seeFocus = {{ kind: 'block', blockId: r.to }}; applyPin(true); }};
       edges.push({{el:p, r}}); svg.appendChild(p);
     }});
     if (seeFocus) applyPin(true);
@@ -330,13 +393,11 @@ function renderSee() {{
     if (clrPin) clrPin.onclick = () => {{ seeFocus = null; renderSee(); }};
   }});
   nodes.forEach((n, bid) => {{
-    const b = blockById.get(bid);
-    n.onmouseenter = ev => {{
-      clr(); board.classList.add('hv'); n.classList.add('hot');
-      edges.forEach(it => {{ if (it.r.to===bid){{it.el.classList.add('up'); if(nodes.get(it.r.from)) nodes.get(it.r.from).classList.add('ru');}} else if(it.r.from===bid){{it.el.classList.add('dn'); if(nodes.get(it.r.to)) nodes.get(it.r.to).classList.add('rd');}} }});
-      showP(ev.clientX, ev.clientY, `<div style="font-weight:600;margin-bottom:4px">${{esc(b.id)}} · ${{esc(b.title)}}</div><div style="color:var(--ink2)">${{esc(b.core_purpose)}}</div>${{b.codebase_role?`<div style="margin-top:5px">${{esc(b.codebase_role)}}</div>`:''}}<div style="margin-top:6px;color:var(--sky);font-size:11px">Click to jump to ${{esc(b.cell_label)}} (L${{b.start_line}}–L${{b.end_line}}) →</div>`);
+    n.onclick = () => {{
+      if (seeFocus && seeFocus.kind === 'block' && seeFocus.blockId === bid) {{ seeFocus = null; renderSee(); return; }}
+      seeFocus = {{ kind: 'block', blockId: bid }};
+      applyPin(false);
     }};
-    n.onmouseleave = () => {{ if (seeFocus) applyPin(false); else clr(); }}; n.onclick = () => jumpBlock(bid);
   }});
 }}
 
@@ -379,9 +440,10 @@ function renderMain() {{
 
     const cBlockIds = new Set(cBlocks.map(b => b.id));
     const cLinks = (ART.relations || []).filter(r => cBlockIds.has(r.from) || cBlockIds.has(r.to)).length;
-    html += `<article class="cell" id="cell-${{cell.index}}">
+    const cDone = isCellDone(cell.index);
+    html += `<article class="cell ${{cDone?'done':''}}" id="cell-${{cell.index}}">
       <div class="cell-hd">
-        <div><span class="pill">${{esc(cell.label)}}</span> <span class="cell-title">${{esc(cell.title)}}</span></div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><button class="done-chk ${{cDone?'on':''}}" data-done-cell="${{cell.index}}" title="${{cDone?'Marked done — click to uncheck':'Mark cell as done'}}">✓</button><span class="pill">${{esc(cell.label)}}</span> <span class="cell-title">${{esc(cell.title)}}</span></div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="mono" style="font-size:11px;color:var(--ink3)">L${{cell.start_line}}–L${{cell.end_line}} · p.${{cell.page_start}}</span>
           <button class="see-jump" data-see-cell="${{cell.index}}" title="Jump directly to this cell in SeeEverything to see its dependencies">SeeEverything${{cLinks ? ` · ${{cLinks}}` : ''}} ↗</button>
@@ -392,9 +454,11 @@ function renderMain() {{
       const bStart = blockStart.get(ln.n);
       if (bStart) {{
         const isOpen = openBlk.has(bStart.id);
+        const bDone = seenBlocks.has(bStart.id);
         const mb = mbById.get(bStart.multiblock_id);
-        html += `<div class="blk-banner ${{isOpen?'open':''}}" id="blk-${{esc(bStart.id)}}" style="--h:${{hueOf(bStart.hue)}}">
+        html += `<div class="blk-banner ${{isOpen?'open':''}} ${{bDone?'done':''}}" id="blk-${{esc(bStart.id)}}" style="--h:${{hueOf(bStart.hue)}}">
           <div style="display:flex;align-items:center;gap:8px">
+          <button class="done-chk ${{bDone?'on':''}}" data-done-blk="${{esc(bStart.id)}}" title="${{bDone?'Marked done — click to uncheck':'Mark block as done'}}">✓</button>
           <button class="blk-btn" style="flex:1;min-width:0" data-blk="${{esc(bStart.id)}}">
             <span>${{isOpen?'▾':'▸'}}</span>
             <span class="pill" style="border-color:var(--h);color:var(--h)">${{esc(bStart.id)}}</span>
@@ -462,6 +526,8 @@ function renderMain() {{
   main.querySelectorAll('[data-jump]').forEach(el => el.onclick = () => jumpBlock(el.dataset.jump));
   main.querySelectorAll('[data-see-cell]').forEach(el => el.onclick = () => jumpToSeeCell(el.dataset.seeCell));
   main.querySelectorAll('[data-see-blk]').forEach(el => el.onclick = e => {{ e.stopPropagation(); jumpToSeeBlock(el.dataset.seeBlk); }});
+  main.querySelectorAll('[data-done-cell]').forEach(el => el.onclick = e => {{ e.stopPropagation(); toggleCellDone(el.dataset.doneCell); }});
+  main.querySelectorAll('[data-done-blk]').forEach(el => el.onclick = e => {{ e.stopPropagation(); toggleBlockDone(el.dataset.doneBlk); }});
   main.querySelectorAll('[data-out]').forEach(el => el.onclick = () => el.parentElement.classList.toggle('open'));
 }}
 

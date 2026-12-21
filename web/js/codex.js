@@ -583,6 +583,133 @@ export function createCodex() {
   const cellOf = (idx) => ((art && art.doc && art.doc.cells) || []).find((c) => c.index === idx);
   const fileOfCell = (c) => (c && (c.path || c.label)) || '';
 
+  function seenSets() {
+    const s = (art && art.seen) || {};
+    return {
+      blocks: new Set((s.blocks || []).map(String)),
+      cells: new Set((s.cells || []).map(Number)),
+      files: new Set((s.files || []).map(String)),
+    };
+  }
+
+  function applyLocalSeen(spec = {}) {
+    if (!art) return;
+    const { blocks: bset, cells: cset, files: fset } = seenSets();
+    const docCells = (art.doc && art.doc.cells) || [];
+    const allBlocks = art.blocks || [];
+    const mbs = art.multiblocks || [];
+    const blocksByCell = new Map();
+    const blockToCell = new Map();
+    for (const b of allBlocks) {
+      if (b.cell_index != null && b.id) {
+        const ci = Number(b.cell_index);
+        if (!blocksByCell.has(ci)) blocksByCell.set(ci, []);
+        blocksByCell.get(ci).push(b.id);
+        blockToCell.set(b.id, ci);
+      }
+    }
+    const cellsByFile = new Map();
+    const cellToFile = new Map();
+    for (const c of docCells) {
+      const ci = Number(c.index);
+      const fp = fileOfCell(c).split(' · ')[0];
+      if (fp) {
+        if (!cellsByFile.has(fp)) cellsByFile.set(fp, []);
+        cellsByFile.get(fp).push(ci);
+        cellToFile.set(ci, fp);
+      }
+    }
+    const doneVal = spec.done === undefined || spec.done === null ? null : !!spec.done;
+    const touchedCells = new Set();
+    const touchedFiles = new Set();
+
+    if (spec.multiblock_id || spec.system_id) {
+      const mid = String(spec.multiblock_id || spec.system_id);
+      const mb = mbs.find((m) => String(m.id) === mid);
+      const bids = mb ? (mb.block_ids || []).map(String) : [];
+      if (bids.length) {
+        const want = doneVal === null ? !bids.every((id) => bset.has(id)) : doneVal;
+        for (const bid of bids) {
+          if (want) bset.add(bid); else bset.delete(bid);
+          if (blockToCell.has(bid)) touchedCells.add(blockToCell.get(bid));
+        }
+      }
+    }
+    if (spec.file) {
+      const fp = String(spec.file).split(' · ')[0];
+      const fCells = cellsByFile.get(fp) || [];
+      const fBids = fCells.flatMap((ci) => blocksByCell.get(ci) || []);
+      const cur = fset.has(fp) || (fBids.length ? fBids.every((id) => bset.has(id)) : (fCells.length > 0 && fCells.every((ci) => cset.has(ci))));
+      const want = doneVal === null ? !cur : doneVal;
+      if (want) fset.add(fp); else fset.delete(fp);
+      for (const ci of fCells) { if (want) cset.add(ci); else cset.delete(ci); }
+      for (const bid of fBids) { if (want) bset.add(bid); else bset.delete(bid); }
+    }
+    if (spec.cell_index != null) {
+      const ci = Number(spec.cell_index);
+      const cBids = blocksByCell.get(ci) || [];
+      const cur = cset.has(ci) || (cBids.length > 0 && cBids.every((id) => bset.has(id)));
+      const want = doneVal === null ? !cur : doneVal;
+      if (want) cset.add(ci); else cset.delete(ci);
+      for (const bid of cBids) { if (want) bset.add(bid); else bset.delete(bid); }
+      if (cellToFile.has(ci)) touchedFiles.add(cellToFile.get(ci));
+    }
+    if (spec.block_id) {
+      const bid = String(spec.block_id);
+      const want = doneVal === null ? !bset.has(bid) : doneVal;
+      if (want) bset.add(bid); else bset.delete(bid);
+      if (blockToCell.has(bid)) touchedCells.add(blockToCell.get(bid));
+    }
+    for (const ci of touchedCells) {
+      const cBids = blocksByCell.get(ci) || [];
+      if (cBids.length) {
+        if (cBids.every((id) => bset.has(id))) cset.add(ci); else cset.delete(ci);
+      }
+      if (cellToFile.has(ci)) touchedFiles.add(cellToFile.get(ci));
+    }
+    if (isRepo()) {
+      for (const fp of touchedFiles) {
+        const fCells = cellsByFile.get(fp) || [];
+        if (fCells.length) {
+          if (fCells.every((ci) => cset.has(ci))) fset.add(fp); else fset.delete(fp);
+        }
+      }
+    }
+    art.seen = {
+      blocks: Array.from(bset).sort(),
+      cells: Array.from(cset).sort((a, b) => a - b),
+      files: Array.from(fset).sort(),
+    };
+  }
+
+  async function toggleSeen(spec = {}) {
+    if (!art) return;
+    const prev = art.seen ? JSON.parse(JSON.stringify(art.seen)) : { blocks: [], cells: [], files: [] };
+    applyLocalSeen(spec);
+    if (subView === 'see' && constellationInst && constellationInst.setSeen) {
+      constellationInst.setSeen(art.seen);
+    } else {
+      renderWorkspace();
+    }
+    try {
+      const res = await post(`/api/codex/${enc(art.id)}/seen`, spec);
+      if (res && res.seen && art) {
+        art.seen = res.seen;
+        if (subView === 'see' && constellationInst && constellationInst.setSeen) {
+          constellationInst.setSeen(art.seen);
+        }
+      }
+    } catch (e) {
+      if (art) art.seen = prev;
+      if (subView === 'see' && constellationInst && constellationInst.setSeen) {
+        constellationInst.setSeen(prev);
+      } else {
+        renderWorkspace();
+      }
+      toast('Could not save checkmark', { sub: String((e && e.message) || e), tone: 'coral' });
+    }
+  }
+
   function jumpToBlock(bid) {
     hideSee();
     const b = (art.blocks || []).find((x) => x.id === bid);
@@ -820,6 +947,11 @@ export function createCodex() {
       delBtn);
     const nRel = (art.relations || []).length;
     const nNotes = (art.notes || []).length;
+    const seenNow = seenSets();
+    const totalTrack = (art.blocks || []).length || (doc.cells || []).length;
+    const doneTrack = (art.blocks || []).length
+      ? (art.blocks || []).filter((b) => seenNow.blocks.has(b.id)).length
+      : (doc.cells || []).filter((c) => seenNow.cells.has(Number(c.index))).length;
     workspace.classList.toggle('cx-clean', cleanCode);
     workspace.appendChild(h('div.cx-toolbar', null,
       h('div.cx-tabs', null,
@@ -828,7 +960,12 @@ export function createCodex() {
         viewBtn('relations', `Relations · ${nRel}`),
         viewBtn('see', 'SeeEverything'),
         viewBtn('ideas', `Ideas · ${nNotes}`)),
-      h('div.cx-toolbar-g', null, searchInput, ...actions)));
+      h('div.cx-toolbar-g', null,
+        totalTrack > 0 && doneTrack > 0 ? h('span', {
+          class: 'cx-done-summary' + (doneTrack >= totalTrack ? ' all' : ''),
+          title: `${doneTrack} of ${totalTrack} ${(art.blocks || []).length ? 'blocks' : 'cells'} marked done`,
+        }, icon('check', 12), `${doneTrack}/${totalTrack} done`) : null,
+        searchInput, ...actions)));
 
     const bodyHost = h('div');
     workspace.appendChild(bodyHost);
@@ -1081,6 +1218,8 @@ export function createCodex() {
       for (const mb of mbs) {
         const kids = (mb.block_ids || []).map((bid) => blockById.get(bid)).filter(Boolean);
         const files = Array.from(new Set(kids.map((b) => (b.cell_label || '').split(' · ')[0])));
+        const seenO = seenSets();
+        const mbDoneCount = kids.filter((b) => seenO.blocks.has(b.id)).length;
         const outs = new Map();
         for (const r of art.relations || []) {
           const fb = blockById.get(r.from), tb = blockById.get(r.to);
@@ -1088,7 +1227,7 @@ export function createCodex() {
         }
         grid.appendChild(h('div.cx-sys', { style: { '--h': hueOf(mb.hue) } },
           h('div.cx-sys-hd', null, h('span.cx-pill', { style: { borderColor: hueOf(mb.hue), color: hueOf(mb.hue) } }, mb.id),
-            h('span.cx-blk-span', null, `${kids.length} block${kids.length === 1 ? '' : 's'}${isRepo() ? ` · ${files.length} file${files.length > 1 ? 's' : ''}` : ''}`)),
+            h('span.cx-blk-span', null, `${kids.length} block${kids.length === 1 ? '' : 's'}${isRepo() ? ` · ${files.length} file${files.length > 1 ? 's' : ''}` : ''}${mbDoneCount ? ` · ✓ ${mbDoneCount}/${kids.length}` : ''}`)),
           h('h4', null, mb.title),
           h('p.cx-blk-p', null, mb.core_purpose || ''),
           mb.architecture_role ? h('p.cx-blk-p.muted', null, mb.architecture_role) : null,
@@ -1096,8 +1235,15 @@ export function createCodex() {
           outs.size ? h('div.cx-sys-to', null, h('span', null, 'Feeds into'), ...Array.from(outs.entries()).map(([id, n]) => h('span.cx-pill', { style: { color: hueOf((mbById.get(id) || {}).hue) } }, `${(mbById.get(id) || {}).title || id} · ${n}`))) : null,
           isRepo() ? h('div.cx-sys-files', null, ...files.slice(0, 8).map((f) => h('button.cx-file-chip', { onclick: () => { openFile = f; subView = 'code'; renderWorkspace(); } }, f.split('/').pop())), files.length > 8 ? h('span.cx-blk-span', null, `+${files.length - 8}`) : null) : null,
           // a big system shows its first blocks; the rest open on request so the grid stays readable
-          h('div.cx-tree-kids', null, (openSys.has(mb.id) ? kids : kids.slice(0, SYS_PEEK)).map((b) => h('button.cx-tree-blk', { style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
-            h('div.cx-tb-hd', null, h('span.cx-bid', null, b.id), h('span.cx-blk-span', null, isRepo() ? (b.cell_label || '').split('/').pop() : b.cell_label)),
+          h('div.cx-tree-kids', null, (openSys.has(mb.id) ? kids : kids.slice(0, SYS_PEEK)).map((b) => h('button', {
+            class: 'cx-tree-blk' + (seenO.blocks.has(b.id) ? ' is-done' : ''),
+            style: { '--h': hueOf(b.hue) },
+            onclick: () => jumpToBlock(b.id),
+          },
+            h('div.cx-tb-hd', null,
+              seenO.blocks.has(b.id) ? h('span.cx-done-dot', { title: 'Done' }, icon('check', 10)) : null,
+              h('span.cx-bid', null, b.id),
+              h('span.cx-blk-span', null, isRepo() ? (b.cell_label || '').split('/').pop() : b.cell_label)),
             h('div.cx-tb-t', null, b.title),
             h('div.cx-tb-p', null, b.codebase_role || b.core_purpose)))),
           kids.length > SYS_PEEK ? h('button.cx-chip-b.cx-sys-more', {
@@ -1154,6 +1300,7 @@ export function createCodex() {
         initialFocus: focusNow,
         onJumpBlock: (bid) => jumpToBlock(bid),
         onJumpCell: (info) => jumpToCell(info),
+        onToggleSeen: (spec) => toggleSeen(spec),
         onAddIdea: (b) => {
           const c = cellOf(b.cell_index);
           const fp = fileOfCell(c);
@@ -1207,23 +1354,28 @@ export function createCodex() {
 
       const side = h('aside.cx-side');
       side.appendChild(h('div.cx-side-h', null, `Files · ${files.length}`));
+      const seenR = seenSets();
       let lastDir = null;
       for (const f of shown) {
         const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
         if (dir !== lastDir) { side.appendChild(h('div.cx-side-dir', null, dir ? dir + '/' : '(top level)')); lastDir = dir; }
         const cells = cellsByPath.get(f.path) || [];
-        const nb = cells.reduce((s, c) => s + (blocksByCell.get(c.index) || []).length, 0);
+        const fBlks = cells.flatMap((c) => blocksByCell.get(c.index) || []);
+        const nb = fBlks.length;
+        const doneBlks = fBlks.filter((b) => seenR.blocks.has(b.id)).length;
+        const fDone = seenR.files.has(f.path) || (nb > 0 && doneBlks === nb) || (nb === 0 && cells.length > 0 && cells.every((c) => seenR.cells.has(Number(c.index))));
         const explain = cells.some((c) => c.explain);
         const isOpen = f.path === openFile;
-        side.appendChild(h('button', { class: 'cx-file' + (isOpen ? ' on' : ''), onclick: () => { openFile = f.path; renderBody(); mainCol.scrollTo({ top: bodyHost.offsetTop - 80, behavior: 'smooth' }); } },
-          h('span.cx-ldot', { style: { background: hueOf(LANG_HUE[f.lang] || 'sky') } }),
+        side.appendChild(h('button', { class: 'cx-file' + (isOpen ? ' on' : '') + (fDone ? ' is-done' : ''), onclick: () => { openFile = f.path; renderBody(); mainCol.scrollTo({ top: bodyHost.offsetTop - 80, behavior: 'smooth' }); } },
+          fDone ? h('span.cx-done-dot', { title: 'Seen / done' }, icon('check', 10)) : h('span.cx-ldot', { style: { background: hueOf(LANG_HUE[f.lang] || 'sky') } }),
           h('span.cx-file-n', null, f.path.split('/').pop()),
           explain ? h('span.cx-file-b.lines', { title: 'Explained line by line' }, 'lines') : null,
-          h('span.cx-file-c', null, nb ? `${nb}` : '')));
+          h('span.cx-file-c', null, doneBlks > 0 && !fDone ? `${doneBlks}/${nb}` : (nb ? `${nb}` : ''))));
         if (isOpen) {
           for (const c of cells) for (const b of blocksByCell.get(c.index) || []) {
-            side.appendChild(h('button.cx-blk-jump', { style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
-              h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title)));
+            const bDone = seenR.blocks.has(b.id);
+            side.appendChild(h('button', { class: 'cx-blk-jump' + (bDone ? ' is-done' : ''), style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
+              bDone ? h('span.cx-done-dot', { title: 'Done' }, icon('check', 9)) : h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title)));
           }
         }
       }
@@ -1265,10 +1417,17 @@ export function createCodex() {
       const fileBlocks = cells.flatMap((c) => blocksByCell.get(c.index) || []);
       const fileBlockIds = new Set(fileBlocks.map((b) => b.id));
       const fileLinks = (art.relations || []).filter((r) => fileBlockIds.has(r.from) || fileBlockIds.has(r.to)).length;
-      main.appendChild(h('div.cx-file-hd', null,
+      const fileDoneBlocks = fileBlocks.filter((b) => seenR.blocks.has(b.id)).length;
+      const openFileDone = seenR.files.has(openFile) || (fileBlocks.length > 0 && fileDoneBlocks === fileBlocks.length) || (fileBlocks.length === 0 && cells.length > 0 && cells.every((c) => seenR.cells.has(Number(c.index))));
+      main.appendChild(h('div', { class: 'cx-file-hd' + (openFileDone ? ' is-done' : '') },
         h('div.cx-crumbs', null, ...String(openFile || '').split('/').map((p, i, a) => h('span', { class: i === a.length - 1 ? 'last' : '' }, p))),
         h('div.cx-file-meta', null,
           h('span.cx-blk-span', null, `${fmtN(lines)} lines · ${fmeta.lang || ''}`),
+          h('button', {
+            class: 'cx-done-btn' + (openFileDone ? ' on' : fileDoneBlocks > 0 ? ' partial' : ''),
+            title: openFileDone ? 'Marked done — click to uncheck this file' : 'Mark this file as seen / done',
+            onclick: () => toggleSeen({ file: openFile, done: !openFileDone }),
+          }, icon('check', 12), h('span', null, openFileDone ? 'Done' : fileDoneBlocks > 0 ? `${fileDoneBlocks}/${fileBlocks.length}` : 'Done')),
           h('button.cx-see-btn', {
             title: fileBlocks.length
               ? `Jump directly to ${openFile} in SeeEverything (${fileBlocks.length} blocks · ${fileLinks} dependency links)`
@@ -1301,6 +1460,7 @@ export function createCodex() {
     // --- Code: a notebook / PDF / pasted code, every cell in order
     function renderCodeSplit() {
       const qq = q();
+      const seenC = seenSets();
       const side = h('aside.cx-side');
       side.appendChild(h('div.cx-side-h', null, 'Systems and blocks'));
       const mbs = art.multiblocks || [];
@@ -1308,17 +1468,23 @@ export function createCodex() {
         for (const mb of mbs) {
           const isOpen = openMb.has(mb.id);
           const kids = (mb.block_ids || []).map((bid) => blockById.get(bid)).filter(Boolean);
+          const doneKids = kids.filter((b) => seenC.blocks.has(b.id)).length;
           side.appendChild(h('div.cx-mb-nav', { style: { '--h': hueOf(mb.hue) } },
             h('button.cx-mb-btn', { onclick: () => { if (openMb.has(mb.id)) openMb.delete(mb.id); else openMb.add(mb.id); renderBody(); } },
               h('span', { style: { color: hueOf(mb.hue), width: '14px', flex: 'none' } }, isOpen ? '▾' : '▸'),
-              h('div', null, h('div.cx-mb-title', null, mb.title), h('div.cx-mb-meta', null, `${mb.id} · ${kids.length} blocks`))),
-            isOpen ? h('div.cx-mb-kids', null, kids.map((b) => h('button.cx-blk-jump', { style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
-              h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title)))) : null));
+              h('div', null, h('div.cx-mb-title', null, mb.title), h('div.cx-mb-meta', null, `${mb.id} · ${kids.length} blocks${doneKids ? ` · ✓ ${doneKids}/${kids.length}` : ''}`))),
+            isOpen ? h('div.cx-mb-kids', null, kids.map((b) => {
+              const bDone = seenC.blocks.has(b.id);
+              return h('button', { class: 'cx-blk-jump' + (bDone ? ' is-done' : ''), style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
+                bDone ? h('span.cx-done-dot', { title: 'Done' }, icon('check', 9)) : h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title));
+            })) : null));
         }
       } else if ((art.blocks || []).length) {
         side.appendChild(h('div.cx-mb-desc', null, 'Blocks so far (systems come in the second pass):'));
         for (const b of art.blocks) {
-          side.appendChild(h('button.cx-blk-jump', { style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) }, h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title)));
+          const bDone = seenC.blocks.has(b.id);
+          side.appendChild(h('button', { class: 'cx-blk-jump' + (bDone ? ' is-done' : ''), style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
+            bDone ? h('span.cx-done-dot', { title: 'Done' }, icon('check', 9)) : h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title)));
         }
       } else side.appendChild(h('div.cx-mb-desc', null, 'Waiting for Rachana\'s first blocks…'));
 
@@ -1363,9 +1529,21 @@ export function createCodex() {
       const cellBlockIds = new Set(cBlocks.map((b) => b.id));
       const cellLinks = (art.relations || []).filter((r) => cellBlockIds.has(r.from) || cellBlockIds.has(r.to)).length;
       const cellFilePath = fileOfCell(cell);
-      const card = h('article.cx-cell', { id: 'cx-cell-' + cell.index, 'data-cell-index': String(cell.index) },
+      const seenCell = seenSets();
+      const cDoneBlks = cBlocks.filter((b) => seenCell.blocks.has(b.id)).length;
+      const cellDone = seenCell.cells.has(Number(cell.index)) || (cBlocks.length > 0 && cDoneBlks === cBlocks.length);
+      const card = h('article', { class: 'cx-cell' + (cellDone ? ' is-done' : ''), id: 'cx-cell-' + cell.index, 'data-cell-index': String(cell.index) },
         withHead ? h('div.cx-cell-hd', null,
-          h('div.cx-cell-left', null, h('span.cx-pill', null, local ? cell.label.split(' · ').pop() : cell.label), h('span.cx-cell-title', null, cell.title)),
+          h('div.cx-cell-left', null,
+            h('button', {
+              class: 'cx-done-chk' + (cellDone ? ' on' : cDoneBlks > 0 ? ' partial' : ''),
+              title: cellDone ? `Marked done — click to uncheck ${cell.label}` : `Mark ${cell.label} as seen / done`,
+              'aria-pressed': String(cellDone),
+              onclick: (e) => { e.stopPropagation(); toggleSeen({ cell_index: cell.index, done: !cellDone }); },
+            }, icon('check', 12)),
+            h('span.cx-pill', null, local ? cell.label.split(' · ').pop() : cell.label),
+            h('span.cx-cell-title', null, cell.title),
+            cDoneBlks > 0 && !cellDone ? h('span.cx-done-frac', null, `${cDoneBlks}/${cBlocks.length}`) : null),
           h('div.cx-cell-right', null,
             h('span.cx-blk-span', null, local ? `${cell.lines.length} lines` : `L${cell.start_line}–L${cell.end_line} · p.${cell.page_start}`),
             h('button.cx-see-btn', {
@@ -1423,6 +1601,16 @@ export function createCodex() {
           relEls.length ? h('div', { style: { marginTop: '8px' } }, h('div.cx-kv-k', null, 'Links'), h('div.cx-rels', null, relEls)) : null));
       }
       paintCard();
+      const blkDone = seenSets().blocks.has(b.id);
+      const doneBtn = h('button', {
+        class: 'cx-done-chk sm' + (blkDone ? ' on' : ''),
+        title: blkDone ? `${b.id} marked done — click to uncheck` : `Mark ${b.id} (${b.title}) as seen / done`,
+        'aria-pressed': String(blkDone),
+        onclick: (e) => {
+          e.stopPropagation();
+          toggleSeen({ block_id: b.id, done: !blkDone });
+        },
+      }, icon('check', 11));
       const mapBtn = h('button.cx-blk-map', {
         title: `Open ${b.id} (${b.title}) directly in SeeEverything to trace its dependencies`,
         onclick: (e) => {
@@ -1441,8 +1629,9 @@ export function createCodex() {
           });
         },
       }, blkNotes.length ? `+ Idea (${blkNotes.length})` : '+ Idea');
-      return h('div.cx-blk-banner', { id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
+      return h('div', { class: 'cx-blk-banner' + (blkDone ? ' is-done' : ''), id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
         h('div.cx-blk-row', null,
+          doneBtn,
           h('button.cx-blk-hd', { onclick: () => { if (openBlk.has(b.id)) openBlk.delete(b.id); else openBlk.add(b.id); paintCard(); } },
             tri,
             h('span.cx-pill', { style: { borderColor: hueOf(b.hue), color: hueOf(b.hue) } }, b.id),

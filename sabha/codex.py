@@ -757,6 +757,9 @@ class CodexManager:
                 "multiblocks": len(art.get("multiblocks") or []),
                 "relations": len(art.get("relations") or []),
                 "notes": len(art.get("notes") or []),
+                "seen_blocks": len((art.get("seen") or {}).get("blocks") or []),
+                "seen_cells": len((art.get("seen") or {}).get("cells") or []),
+                "seen_files": len((art.get("seen") or {}).get("files") or []),
             },
             "repo": (doc.get("repo") or {}).get("url") or "",
             "files": len((doc.get("repo") or {}).get("files") or []),
@@ -934,6 +937,7 @@ class CodexManager:
         if art is None:
             raise ApiError(404, "no such codex job")
         art.setdefault("notes", [])
+        self._norm_seen(art)
         return {**art, "has_html": self._html_path(cid).is_file(), "on_box": True, "in_cloud": cid in self._remote}
 
     def get_or_pull(self, cid: str) -> dict:
@@ -1112,6 +1116,7 @@ class CodexManager:
             "relations": [],          # list of cross-block relationships (Pass 2 + Pass 3)
             "architecture": None,     # global headline, summary, layers (Pass 2)
             "notes": [],              # reader's anchored ideas/change notes for frontier AI export
+            "seen": {"blocks": [], "cells": [], "files": []},  # reader's done/seen checkmarks
             "pass1_done_cells": [],   # checkpoint for resume
             "pass1_state": "",        # rolling forward-pass state
             "pass2_done": False,
@@ -1392,6 +1397,178 @@ class CodexManager:
             raise ApiError(404, "no such note")
         self._save(art)
         self._cloud_mirror(art)
+
+    @staticmethod
+    def _norm_seen(art: dict) -> dict:
+        raw = art.get("seen")
+        if not isinstance(raw, dict):
+            raw = {}
+        blocks = sorted({str(x) for x in (raw.get("blocks") or []) if str(x).strip()})
+        cells = []
+        for x in (raw.get("cells") or []):
+            try:
+                cells.append(int(x))
+            except (TypeError, ValueError):
+                pass
+        cells = sorted(set(cells))
+        files = sorted({str(x) for x in (raw.get("files") or []) if str(x).strip()})
+        out = {"blocks": blocks, "cells": cells, "files": files}
+        art["seen"] = out
+        return out
+
+    def set_seen(self, cid: str, body: dict) -> dict:
+        """Mark or unmark blocks, cells, files, or systems as seen/done and persist."""
+        art = self.jobs.get(cid)
+        if art is None:
+            self.get_or_pull(cid)
+            art = self.jobs[cid]
+        seen = self._norm_seen(art)
+        bset = set(seen["blocks"])
+        cset = set(seen["cells"])
+        fset = set(seen["files"])
+
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        blocks = art.get("blocks") or []
+        mbs = art.get("multiblocks") or []
+        is_repo = doc.get("source_type") == "repo"
+        cascade = body.get("cascade", True) is not False
+
+        def cell_file(c: dict) -> str:
+            return str(c.get("path") or c.get("label") or "").split(" · ")[0]
+
+        blocks_by_cell: dict[int, list[str]] = {}
+        block_to_cell: dict[str, int] = {}
+        for b in blocks:
+            ci = b.get("cell_index")
+            bid = str(b.get("id") or "")
+            if ci is not None and bid:
+                blocks_by_cell.setdefault(int(ci), []).append(bid)
+                block_to_cell[bid] = int(ci)
+
+        cells_by_file: dict[str, list[int]] = {}
+        cell_to_file: dict[int, str] = {}
+        for c in cells:
+            ci = int(c["index"])
+            fp = cell_file(c)
+            if fp:
+                cells_by_file.setdefault(fp, []).append(ci)
+                cell_to_file[ci] = fp
+
+        explicit_done = body.get("done")
+        done_val = bool(explicit_done) if explicit_done is not None else None
+
+        touched_cells: set[int] = set()
+        touched_files: set[str] = set()
+
+        # 1. System / multiblock toggle
+        mb_id = str(body.get("multiblock_id") or body.get("system_id") or "").strip()
+        if mb_id:
+            mb = next((m for m in mbs if str(m.get("id")) == mb_id), None)
+            mb_bids = [str(x) for x in (mb.get("block_ids") or []) if str(x)] if mb else []
+            if mb_bids:
+                want = (not all(x in bset for x in mb_bids)) if done_val is None else done_val
+                for bid in mb_bids:
+                    if want:
+                        bset.add(bid)
+                    else:
+                        bset.discard(bid)
+                    if bid in block_to_cell:
+                        touched_cells.add(block_to_cell[bid])
+
+        # 2. File toggle(s)
+        req_files = []
+        if body.get("file"):
+            req_files.append(str(body["file"]).strip())
+        if isinstance(body.get("files"), list):
+            req_files.extend(str(x).strip() for x in body["files"] if str(x).strip())
+        for fp in req_files:
+            f_cells = cells_by_file.get(fp, [])
+            f_bids = [bid for ci in f_cells for bid in blocks_by_cell.get(ci, [])]
+            cur_done = (fp in fset) or (bool(f_bids) and all(bid in bset for bid in f_bids)) or (not f_bids and bool(f_cells) and all(ci in cset for ci in f_cells))
+            want = (not cur_done) if done_val is None else done_val
+            if want:
+                fset.add(fp)
+            else:
+                fset.discard(fp)
+            if cascade:
+                for ci in f_cells:
+                    if want:
+                        cset.add(ci)
+                    else:
+                        cset.discard(ci)
+                for bid in f_bids:
+                    if want:
+                        bset.add(bid)
+                    else:
+                        bset.discard(bid)
+
+        # 3. Cell toggle(s)
+        req_cells = []
+        if body.get("cell_index") is not None and str(body.get("cell_index")).strip() != "":
+            req_cells.append(int(body["cell_index"]))
+        if isinstance(body.get("cell_indices"), list):
+            for x in body["cell_indices"]:
+                try:
+                    req_cells.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+        for ci in req_cells:
+            c_bids = blocks_by_cell.get(ci, [])
+            cur_done = (ci in cset) or (bool(c_bids) and all(bid in bset for bid in c_bids))
+            want = (not cur_done) if done_val is None else done_val
+            if want:
+                cset.add(ci)
+            else:
+                cset.discard(ci)
+            if cascade:
+                for bid in c_bids:
+                    if want:
+                        bset.add(bid)
+                    else:
+                        bset.discard(bid)
+            if ci in cell_to_file:
+                touched_files.add(cell_to_file[ci])
+
+        # 4. Block toggle(s)
+        req_blocks = []
+        if body.get("block_id"):
+            req_blocks.append(str(body["block_id"]).strip())
+        if isinstance(body.get("block_ids"), list):
+            req_blocks.extend(str(x).strip() for x in body["block_ids"] if str(x).strip())
+        for bid in req_blocks:
+            want = (bid not in bset) if done_val is None else done_val
+            if want:
+                bset.add(bid)
+            else:
+                bset.discard(bid)
+            if bid in block_to_cell:
+                touched_cells.add(block_to_cell[bid])
+
+        # Reconcile parent cells & files when blocks/cells changed
+        for ci in touched_cells:
+            c_bids = blocks_by_cell.get(ci, [])
+            if c_bids:
+                if all(bid in bset for bid in c_bids):
+                    cset.add(ci)
+                else:
+                    cset.discard(ci)
+            if ci in cell_to_file:
+                touched_files.add(cell_to_file[ci])
+        if is_repo:
+            for fp in touched_files:
+                f_cells = cells_by_file.get(fp, [])
+                if f_cells:
+                    if all(ci in cset for ci in f_cells):
+                        fset.add(fp)
+                    else:
+                        fset.discard(fp)
+
+        art["seen"] = {"blocks": sorted(bset), "cells": sorted(cset), "files": sorted(fset)}
+        art["updated"] = now()
+        self._save(art)
+        self._cloud_mirror(art)
+        return {"seen": art["seen"], "counts": self._summary(art)["counts"]}
 
     def render_ideas_markdown(self, art: dict) -> str:
         """Render a frontier-AI-ready marked Markdown change/idea spec anchored to exact files, blocks & lines."""
@@ -3134,6 +3311,10 @@ def add_routes(router, hub_of, body_of) -> None:
         cx(request).delete_note(request.match_info["id"], request.match_info["nid"])
         return web.json_response({"ok": True})
 
+    async def codex_seen(request):
+        b = await body_of(request)
+        return web.json_response(await asyncio.to_thread(cx(request).set_seen, request.match_info["id"], b or {}))
+
     async def codex_ideas_md(request):
         mgr = cx(request)
         art = await asyncio.to_thread(mgr.get_or_pull, request.match_info["id"])
@@ -3189,6 +3370,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/codex/{id}/notes", codex_notes_add)
     router.add_patch("/api/codex/{id}/notes/{nid}", codex_notes_update)
     router.add_delete("/api/codex/{id}/notes/{nid}", codex_notes_delete)
+    router.add_post("/api/codex/{id}/seen", codex_seen)
     router.add_get("/api/codex/{id}/ideas.md", codex_ideas_md)
     router.add_delete("/api/codex/{id}", codex_delete)
     router.add_get("/api/codex/{id}/artifact.html", codex_html)

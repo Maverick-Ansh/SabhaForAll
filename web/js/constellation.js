@@ -174,9 +174,10 @@ function buildLens(groups, rels, blockGroup) {
 
 // ---------------------------------------------------------------- component
 
-export function createConstellation({ art, search = '', initialFocus = null, onJumpBlock, onJumpCell, onAddIdea, ask }) {
+export function createConstellation({ art, search = '', initialFocus = null, onJumpBlock, onJumpCell, onAddIdea, onToggleSeen, ask }) {
   let A = art;
   let blocks = [], blockById = new Map(), cellsByIdx = new Map(), rels = [], mbs = [], mbById = new Map();
+  let seenBlocks = new Set(), seenCells = new Set(), seenFiles = new Set();
   let lenses = { systems: null, files: null };
   let lens = 'systems';
   let lensT = 0;            // 0 systems, 1 files (animated)
@@ -205,6 +206,58 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
 
   // ------------------------------------------------------------ data
 
+  function syncSeen(s) {
+    const raw = s || (A && A.seen) || {};
+    seenBlocks = new Set((raw.blocks || []).map(String));
+    seenCells = new Set((raw.cells || []).map(Number));
+    seenFiles = new Set((raw.files || []).map(String));
+    updateDonePill();
+    dirty = true;
+  }
+
+  function isBlockDone(id) { return seenBlocks.has(String(id)); }
+
+  function regionDoneStats(r) {
+    const total = (r.blocks || []).length;
+    const done = (r.blocks || []).filter((b) => seenBlocks.has(String(b.id))).length;
+    const allDone = (total > 0 && done === total)
+      || (r.filePath && seenFiles.has(r.filePath))
+      || ((r.cellIndices || []).length > 0 && r.cellIndices.every((ci) => seenCells.has(Number(ci))));
+    return { done, total, allDone };
+  }
+
+  function updateDonePill() {
+    if (!donePill) return;
+    const total = blocks.length;
+    const done = blocks.filter((b) => seenBlocks.has(String(b.id))).length;
+    if (total > 0 && done > 0) {
+      donePill.hidden = false;
+      donePill.classList.toggle('all', done >= total);
+      donePill.textContent = `✓ ${done}/${total}`;
+      donePill.title = `${done} of ${total} blocks marked done`;
+    } else {
+      donePill.hidden = true;
+    }
+  }
+
+  function drawCheckBadge(cx, cy, rad, light) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fillStyle = HUE.mint;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(cx - rad * 0.42, cy + rad * 0.04);
+    ctx.lineTo(cx - rad * 0.1, cy + rad * 0.36);
+    ctx.lineTo(cx + rad * 0.46, cy - rad * 0.3);
+    ctx.strokeStyle = light ? '#FFFFFF' : '#06150E';
+    ctx.lineWidth = Math.max(1.6, rad * 0.24);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function ingest(next) {
     A = next;
     blocks = A.blocks || [];
@@ -213,6 +266,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     rels = (A.relations || []).filter((r) => blockById.has(r.from) && blockById.has(r.to));
     mbs = A.multiblocks || [];
     mbById = new Map(mbs.map((m) => [m.id, m]));
+    syncSeen(A.seen);
     const isRepo = A.doc && A.doc.source_type === 'repo';
     // Systems lens (fallback while Pass 2 runs: one region per file / cell)
     let sysGroups;
@@ -285,6 +339,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
   const askClear = h('button.se-ask-x', { hidden: true, title: 'Clear', onclick: () => clearAsk() }, icon('x', 13));
   const askGo = h('button.se-ask-go', { title: 'Ask', onclick: () => runAsk() }, icon('spark', 14));
   const zoomLbl = h('span.se-zoom-l', null, '60%');
+  const donePill = h('span.se-done-pill', { hidden: true });
   const isPhone = () => matchMedia('(max-width: 760px)').matches;
   let legendOpen = !isPhone(); // hidden by default on phones so graphs stay 100% clear
   let fullScreen = false;
@@ -306,6 +361,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
   const bar = h('div.se-bar', null,
     h('div.se-seg', null, lensBtns.systems, lensBtns.files),
     h('div.se-ask', null, icon('search', 14), askIn, askClear, askGo),
+    donePill,
     h('div.se-zoom', null,
       h('button.se-ic', { title: 'Zoom out (-)', onclick: () => zoomBy(1 / 1.5) }, '−'),
       zoomLbl,
@@ -314,7 +370,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       legendBtn,
       fullBtn));
   const legend = h('div.se-legend', { hidden: !legendOpen });
-  const hud = h('div.se-hud', null, 'Scroll or pinch to zoom · drag to move · click a block to trace it');
+  const hud = h('div.se-hud', null, 'Scroll or pinch to zoom · drag to move · click any cell or block for details & links');
   const mini = h('canvas.se-mini', { width: 180, height: 120, title: 'Overview: click to move there' });
   const insp = h('aside.se-insp', { hidden: true });
   const stage = h('div.se-stage', null, canvas, legend, hud, mini, insp);
@@ -518,12 +574,12 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     return `${b.id} ${b.title} ${b.core_purpose || ''} ${b.codebase_role || ''} ${b.cell_label}`.toLowerCase().includes(query);
   }
   function focusState() {
-    // returns {lit: Set|null, edges: Set|null}
+    // returns {lit: Set|null, edges: Set|null} — click-only focus (hover never dims adjacent cells)
     if (askHits) {
       const lit = new Set(askHits.keys());
       return { lit, edges: new Set(rels.filter((r) => lit.has(r.from) && lit.has(r.to))) };
     }
-    const f = selected || hover;
+    const f = selected;
     if (f && f.kind === 'block') {
       const lit = new Set([f.id]);
       const edges = new Set();
@@ -727,17 +783,20 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
           ctx.fill();
         }
         ctx.globalAlpha = a * (dimR ? 0.5 : 1);
+        const rDone = regionDoneStats(r);
         if (z >= 0.3) {
-          ctx.fillStyle = r.color;
+          ctx.fillStyle = rDone.allDone ? HUE.mint : r.color;
           ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.textBaseline = 'alphabetic';
           ctx.textAlign = 'left';
-          const tag = (r.tag ? r.tag + ' · ' : '') + `${r.blocks.length} block${r.blocks.length === 1 ? '' : 's'}`;
+          const doneTxt = rDone.allDone ? ' · ✓ done' : rDone.done > 0 ? ` · ✓ ${rDone.done}/${rDone.total}` : '';
+          const tag = (r.tag ? r.tag + ' · ' : '') + `${r.blocks.length} block${r.blocks.length === 1 ? '' : 's'}${doneTxt}`;
           ctx.fillText(tag, r.x + PAD, r.y + 22);
           ctx.fillStyle = C.ink;
           const f = '650 19px Inter, -apple-system, Segoe UI, sans-serif';
           ctx.font = f;
-          ctx.fillText(fitText(r.title, r.w - PAD * 2, f), r.x + PAD, r.y + 46);
+          ctx.fillText(fitText(r.title, r.w - PAD * 2 - (rDone.allDone ? 28 : 0), f), r.x + PAD, r.y + 46);
+          if (rDone.allDone) drawCheckBadge(r.x + r.w - PAD - 6, r.y + 26, 10, light);
         }
       }
     }
@@ -870,12 +929,13 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       const al = alphaMap.has(b.id) ? alphaMap.get(b.id) : 1;
       const isSel = selected && selected.kind === 'block' && selected.id === b.id;
       const isHov = hover && hover.kind === 'block' && hover.id === b.id;
+      const isDone = isBlockDone(b.id);
       const rank = askHits ? askHits.get(b.id) : 0;
       const stripe = blockColor.get(b.id) || HUE.sky;   // a block keeps its system's colour in both views
       if (cardA < 0.98) {
         // far out: a block is a short coloured bar
         ctx.globalAlpha = al * (1 - cardA);
-        ctx.fillStyle = stripe;
+        ctx.fillStyle = isDone ? HUE.mint : stripe;
         rr(d.x, d.y + CH * 0.3, CW, CH * 0.4, 10);
         ctx.fill();
       }
@@ -893,8 +953,12 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       rr(d.x, d.y, CW, CH, 12);
       ctx.fillStyle = C.card;
       ctx.fill();
-      ctx.lineWidth = (isSel ? 2.2 : isHov ? 1.6 : 1) / Math.max(0.5, z);
-      ctx.strokeStyle = rank ? HUE.sun : isSel ? stripe : isHov ? rgba(stripe, 0.8) : C.cardLine;
+      if (isDone) {
+        ctx.fillStyle = rgba(HUE.mint, light ? 0.07 : 0.08);
+        ctx.fill();
+      }
+      ctx.lineWidth = (isSel ? 2.2 : isHov ? 1.6 : isDone ? 1.35 : 1) / Math.max(0.5, z);
+      ctx.strokeStyle = rank ? HUE.sun : isSel ? stripe : isDone ? rgba(HUE.mint, isHov ? 0.95 : 0.65) : isHov ? rgba(stripe, 0.8) : C.cardLine;
       ctx.stroke();
       if (spotlight && spotlight.kind === 'block' && spotlight.id === b.id) {
         const left = clamp((spotlight.until - performance.now()) / 2800, 0, 1);
@@ -910,7 +974,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       }
       ctx.save();
       ctx.beginPath(); ctx.roundRect(d.x, d.y, 5, CH, [12, 0, 0, 12]); ctx.clip();
-      ctx.fillStyle = stripe;
+      ctx.fillStyle = isDone ? HUE.mint : stripe;
       ctx.fillRect(d.x, d.y, 5, CH);
       ctx.restore();
       if (titleA > 0.02) {
@@ -924,7 +988,8 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
         ctx.fillStyle = C.ink;
         const tf = '600 13px Inter, -apple-system, Segoe UI, sans-serif';
         ctx.font = tf;
-        ctx.fillText(fitText(b.title || '', CW - 30 - idw - 8, tf), d.x + 15 + idw + 8, d.y + 20.5);
+        const titleMaxW = CW - 30 - idw - 8 - (isDone ? 20 : 0);
+        ctx.fillText(fitText(b.title || '', Math.max(30, titleMaxW), tf), d.x + 15 + idw + 8, d.y + 20.5);
         if (detailA > 0.02) {
           ctx.globalAlpha = al * cardA * detailA;
           ctx.fillStyle = C.dim;
@@ -943,6 +1008,10 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
           ctx.font = '400 10px Inter, -apple-system, sans-serif';
           ctx.fillText(fitText(b.core_purpose || '', CW - 30, ctx.font), d.x + 15, d.y + 42);
         }
+      }
+      if (isDone) {
+        ctx.globalAlpha = al * cardA;
+        drawCheckBadge(d.x + CW - (rank ? 26 : 14), d.y + 14, 8, light);
       }
       if (rank) {
         ctx.globalAlpha = 1;
@@ -971,8 +1040,9 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
         const [sx, sy] = w2s(r.x + r.w / 2, r.y + r.h / 2);
         const sw = r.w * z;
         if (sx < -200 || sx > W + 200 || sy < -60 || sy > H + 60) continue;
+        const rDone = regionDoneStats(r);
         const f = `650 ${clamp(sw / 9, 11, 17)}px Inter, -apple-system, sans-serif`;
-        const t = fitText(r.title, Math.max(70, sw + 60), f);
+        const t = fitText((rDone.allDone ? '✓ ' : '') + r.title, Math.max(70, sw + 60), f);
         ctx.font = f;
         const tw = ctx.measureText(t).width;
         ctx.fillStyle = C.bg;
@@ -980,11 +1050,12 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
         rr(sx - tw / 2 - 8, sy - 13, tw + 16, 26, 13);
         ctx.fill();
         ctx.globalAlpha = a;
-        ctx.fillStyle = C.ink;
+        ctx.fillStyle = rDone.allDone ? HUE.mint : C.ink;
         ctx.fillText(t, sx, sy);
         ctx.font = '500 10.5px ui-monospace, monospace';
-        ctx.fillStyle = r.color;
-        ctx.fillText(`${r.blocks.length} block${r.blocks.length === 1 ? '' : 's'}`, sx, sy + 22);
+        ctx.fillStyle = rDone.allDone ? HUE.mint : r.color;
+        const sub = `${r.blocks.length} block${r.blocks.length === 1 ? '' : 's'}${rDone.done > 0 ? ` · ✓ ${rDone.done}/${rDone.total}` : ''}`;
+        ctx.fillText(sub, sx, sy + 22);
       }
     }
     ctx.globalAlpha = 1;
@@ -1172,11 +1243,14 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
   function paintHud(hv) {
     if (hv && hv.kind === 'block') {
       const b = blockById.get(hv.id);
-      hud.textContent = `${b.id} · ${b.title} — ${b.cell_label}  ·  click to trace, double-click to zoom`;
+      const dm = isBlockDone(b.id) ? '✓ ' : '';
+      hud.textContent = `${dm}${b.id} · ${b.title} — ${b.cell_label}  ·  click for links & Open in code`;
     } else if (hv && hv.kind === 'region') {
       const reg = curRegs().find((x) => x.id === hv.id);
-      hud.textContent = reg ? `${reg.title} · ${reg.blocks.length} block${reg.blocks.length === 1 ? '' : 's'}  ·  click for details, double-click to zoom in` : '';
-    } else hud.textContent = 'Scroll or pinch to zoom · drag to move · click a block to trace it';
+      const rDone = reg ? regionDoneStats(reg) : { done: 0, total: 0, allDone: false };
+      const dm = rDone.allDone ? '✓ ' : rDone.done > 0 ? `✓ ${rDone.done}/${rDone.total} · ` : '';
+      hud.textContent = reg ? `${dm}${reg.title} · ${reg.blocks.length} block${reg.blocks.length === 1 ? '' : 's'}  ·  click for details & links` : '';
+    } else hud.textContent = 'Scroll or pinch to zoom · drag to move · click any cell or block for details & links';
   }
 
   // ------------------------------------------------------------ inspector
@@ -1191,9 +1265,11 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     const b = blockById.get(id);
     if (!b) return null;
     const col = kindKey ? kindColor(kindKey) : HUE[b.hue] || HUE.sky;
-    return h('button.se-chip', {
+    const done = isBlockDone(id);
+    return h('button', {
+      class: 'se-chip' + (done ? ' is-done' : ''),
       onclick: () => { select({ kind: 'block', id }); fitBlocks(neighbors(id)); },
-    }, h('i', { style: { background: col } }), h('b', null, b.id), h('span', null, b.title), extra ? h('em', null, extra) : null);
+    }, done ? h('span.se-chip-chk', { title: 'Done' }, icon('check', 10)) : h('i', { style: { background: col } }), h('b', null, b.id), h('span', null, b.title), extra ? h('em', null, extra) : null);
   }
 
   function renderInsp() {
@@ -1216,8 +1292,18 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       const raw = reg.raw;
       const isRepo = A.doc && A.doc.source_type === 'repo';
       const firstCellIdx = (reg.cellIndices && reg.cellIndices.length) ? reg.cellIndices[0] : (reg.blocks[0] ? reg.blocks[0].cell_index : null);
+      const rDone = regionDoneStats(reg);
+      const regSeenPayload = () => {
+        if (raw && raw.id) return { multiblock_id: raw.id, done: !rDone.allDone };
+        if (isRepo && reg.filePath) return { file: reg.filePath, done: !rDone.allDone };
+        if (firstCellIdx != null) return { cell_index: firstCellIdx, done: !rDone.allDone };
+        return { block_ids: reg.blocks.map((b) => b.id), done: !rDone.allDone };
+      };
       append(insp, [
-        h('div.se-insp-hd', null, h('span.se-tag', { style: { color: reg.color, borderColor: reg.color } }, reg.tag || (lens === 'files' ? (isRepo ? 'File' : 'Cell') : 'Group')), close),
+        h('div.se-insp-hd', null,
+          h('span.se-tag', { style: { color: reg.color, borderColor: reg.color } }, reg.tag || (lens === 'files' ? (isRepo ? 'File' : 'Cell') : 'Group')),
+          rDone.done > 0 ? h('span', { class: 'se-tag se-done-tag' + (rDone.allDone ? ' on' : '') }, rDone.allDone ? '✓ Done' : `✓ ${rDone.done}/${rDone.total}`) : null,
+          close),
         h('h3', null, reg.title),
         reg.sub ? h('p.se-insp-p', null, raw ? raw.core_purpose || reg.sub : reg.sub) : null,
         raw && raw.architecture_role ? h('p.se-insp-p.dim', null, raw.architecture_role) : null,
@@ -1226,6 +1312,10 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
           onJumpCell && firstCellIdx != null ? h('button.btn.brand.sm', {
             onclick: () => onJumpCell({ cellIndex: firstCellIdx, filePath: reg.filePath || '', region: reg }),
           }, isRepo && lens === 'files' ? 'Open file in code' : 'Open cell in code') : null,
+          onToggleSeen ? h('button', {
+            class: 'btn sm se-done-act' + (rDone.allDone ? ' on' : ' ghost'),
+            onclick: () => onToggleSeen(regSeenPayload()),
+          }, icon('check', 13), rDone.allDone ? 'Done' : 'Mark done') : null,
           (ins.size || outs.size) ? h('button.btn.ghost.sm', {
             onclick: () => fitRect(regionDepBounds(reg), 1.05),
           }, 'Zoom to dependencies') : null,
@@ -1249,10 +1339,12 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     const sys = mbById.get(b.multiblock_id);
     const code = cell ? cell.lines.filter((l) => l.n >= b.start_line && l.n <= b.end_line) : [];
     const src = (r) => (r.src === 'code' ? 'in the code' : r.src === 'both' ? 'in the code and the model' : "model's reading");
+    const bDone = isBlockDone(b.id);
     append(insp, [
       h('div.se-insp-hd', null,
         h('span.se-tag', { style: { color: HUE[b.hue] || HUE.sky, borderColor: HUE[b.hue] || HUE.sky } }, b.id),
         sys ? h('button.se-tag.link', { onclick: () => { setLens('systems'); select({ kind: 'region', id: 'S:' + sys.id }); } }, sys.title) : null,
+        bDone ? h('span.se-tag.se-done-tag.on', null, '✓ Done') : null,
         close),
       h('h3', null, b.title),
       h('div.se-where', null, `${b.cell_label} · lines ${b.start_line - off}–${b.end_line - off}`),
@@ -1260,6 +1352,10 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       b.codebase_role ? h('p.se-insp-p.dim', null, b.codebase_role) : null,
       h('div.se-acts', null,
         h('button.btn.brand.sm', { onclick: () => onJumpBlock && onJumpBlock(b.id) }, 'Open in code'),
+        onToggleSeen ? h('button', {
+          class: 'btn sm se-done-act' + (bDone ? ' on' : ' ghost'),
+          onclick: () => onToggleSeen({ block_id: b.id, done: !bDone }),
+        }, icon('check', 13), bDone ? 'Done' : 'Mark done') : null,
         onAddIdea ? h('button.btn.ghost.sm', { onclick: () => onAddIdea(b) }, '+ Write idea') : null,
         h('button.btn.ghost.sm', { onclick: () => fitBlocks(neighbors(b.id), 1.6) }, 'Zoom to its links')),
       ins.length ? h('div.se-sec', null, h('div.se-sec-h', null, `Gets from (${ins.length})`),
@@ -1346,8 +1442,18 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     fit() { fitAll(false); },
     update(next) {
       const nb = (next.blocks || []).length, nr = (next.relations || []).length, nm = (next.multiblocks || []).length;
-      if (nb === blocks.length && nr === (A.relations || []).length && nm === mbs.length) { A = next; return; }
+      if (nb === blocks.length && nr === (A.relations || []).length && nm === mbs.length) {
+        A = next;
+        syncSeen(next.seen);
+        if (selected) renderInsp();
+        return;
+      }
       ingest(next);
+      if (selected) renderInsp();
+    },
+    setSeen(s) {
+      if (A) A.seen = s;
+      syncSeen(s);
       if (selected) renderInsp();
     },
     flyToNode(id) { return focusTarget({ blockId: id }); },

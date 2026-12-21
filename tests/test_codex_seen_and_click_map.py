@@ -1,0 +1,114 @@
+"""Tests for Codex seen/done checkmarks (blocks, cells, files, systems) and click-only SeeEverything."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from sabha.codex import CodexManager  # noqa: E402
+from sabha.codex_export import render_html  # noqa: E402
+
+
+def _make_manager(tmp: Path) -> CodexManager:
+    hub = SimpleNamespace(
+        cfg=SimpleNamespace(data_dir=tmp, demo=True),
+        drive=None,
+        bus=SimpleNamespace(emit=lambda *a, **k: None),
+        store=SimpleNamespace(models={}),
+        settings=SimpleNamespace(get=lambda k, d="": d),
+    )
+    return CodexManager(hub)
+
+
+def test_seen_cascade_reconcile_and_persist() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="sabha-seen-"))
+    cm = _make_manager(tmp)
+    cid = "cx_seen_test"
+    cm.jobs[cid] = {
+        "id": cid,
+        "title": "Demo Repo",
+        "status": "done",
+        "created": 100,
+        "updated": 100,
+        "doc": {
+            "source_type": "repo",
+            "stats": {"cells": 2, "code_lines": 10, "files": 2},
+            "repo": {"url": "https://github.com/a/b", "sha": "abc", "files": [{"path": "a.py"}, {"path": "b.py"}]},
+            "cells": [
+                {"index": 0, "path": "a.py", "label": "a.py", "title": "a.py", "start_line": 1, "end_line": 5, "page_start": 1, "lines": [{"n": 1, "text": "x = 1"}]},
+                {"index": 1, "path": "b.py", "label": "b.py", "title": "b.py", "start_line": 6, "end_line": 10, "page_start": 1, "lines": [{"n": 6, "text": "y = 2"}]},
+            ],
+        },
+        "blocks": [
+            {"id": "B1", "title": "Init", "cell_index": 0, "cell_label": "a.py", "start_line": 1, "end_line": 2, "hue": "sky", "core_purpose": "init", "multiblock_id": "M1"},
+            {"id": "B2", "title": "Run", "cell_index": 0, "cell_label": "a.py", "start_line": 3, "end_line": 5, "hue": "sky", "core_purpose": "run", "multiblock_id": "M1"},
+            {"id": "B3", "title": "Eval", "cell_index": 1, "cell_label": "b.py", "start_line": 6, "end_line": 10, "hue": "mint", "core_purpose": "eval", "multiblock_id": "M1"},
+        ],
+        "multiblocks": [{"id": "M1", "title": "Core", "hue": "sky", "block_ids": ["B1", "B2", "B3"], "start_line": 1, "end_line": 10, "core_purpose": "core"}],
+        "relations": [{"from": "B1", "to": "B2", "kind": "feeds", "why": "passes x", "src": "code"}],
+        "line_explanations": {},
+        "notes": [],
+        "seen": {"blocks": [], "cells": [], "files": []},
+    }
+
+    # 1) Mark B1 done -> cell 0 not yet done (B2 remaining)
+    r1 = cm.set_seen(cid, {"block_id": "B1", "done": True})
+    assert r1["seen"]["blocks"] == ["B1"], r1
+    assert r1["seen"]["cells"] == [], r1
+    assert r1["seen"]["files"] == [], r1
+    assert r1["counts"]["seen_blocks"] == 1
+
+    # 2) Mark B2 done -> cell 0 and a.py auto-reconcile to done
+    r2 = cm.set_seen(cid, {"block_id": "B2", "done": True})
+    assert r2["seen"]["blocks"] == ["B1", "B2"], r2
+    assert r2["seen"]["cells"] == [0], r2
+    assert r2["seen"]["files"] == ["a.py"], r2
+
+    # 3) Unmark B1 -> cell 0 and a.py auto-unmark
+    r3 = cm.set_seen(cid, {"block_id": "B1", "done": False})
+    assert r3["seen"]["blocks"] == ["B2"], r3
+    assert r3["seen"]["cells"] == [], r3
+    assert r3["seen"]["files"] == [], r3
+
+    # 4) Mark file b.py done -> cascades to cell 1 and B3
+    r4 = cm.set_seen(cid, {"file": "b.py", "done": True})
+    assert set(r4["seen"]["blocks"]) == {"B2", "B3"}, r4
+    assert r4["seen"]["cells"] == [1], r4
+    assert r4["seen"]["files"] == ["b.py"], r4
+
+    # 5) Mark multiblock M1 done -> marks all blocks, cells, and files
+    r5 = cm.set_seen(cid, {"multiblock_id": "M1", "done": True})
+    assert r5["seen"]["blocks"] == ["B1", "B2", "B3"], r5
+    assert r5["seen"]["cells"] == [0, 1], r5
+    assert r5["seen"]["files"] == ["a.py", "b.py"], r5
+
+    # 6) Reload from disk preserves seen state
+    cm2 = _make_manager(tmp)
+    loaded = cm2.get(cid)
+    assert loaded["seen"] == r5["seen"], loaded["seen"]
+
+    # 7) Exported HTML includes seen checkmarks and click-only SeeEverything (no hover pop)
+    html = render_html(loaded)
+    assert "data-done-cell=" in html
+    assert "data-done-blk=" in html
+    assert "se-insp-panel" in html
+    assert "onmouseenter" not in html, "Hover dimming/popup should be removed in exported SeeEverything"
+
+
+def test_constellation_click_only_source() -> None:
+    src = Path(os.path.join(os.path.dirname(__file__), "..", "web", "js", "constellation.js")).read_text(encoding="utf-8")
+    assert "const f = selected || hover;" not in src, "Hover must not trigger focus dimming in SeeEverything"
+    assert "const f = selected;" in src
+    assert "drawCheckBadge" in src
+    assert "onToggleSeen" in src
+
+
+if __name__ == "__main__":
+    test_seen_cascade_reconcile_and_persist()
+    test_constellation_click_only_source()
+    print("ALL PASS: test_codex_seen_and_click_map")
