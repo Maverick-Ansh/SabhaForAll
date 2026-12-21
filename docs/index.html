@@ -481,7 +481,7 @@ function render() {
     platform === 'ollama' ? 'Use a CPU or TPU VM in Colab, or a P100 on Kaggle with Internet on. A TPU VM runs Ollama on its CPU.' :
     'In Colab, choose Runtime → Change runtime type → T4 GPU. Auto also detects L4 and A100 runtimes.'
   $('guide').textContent = steps + (local ? '' : ' Run Cell 1, wait for it to finish, then run Cell 2 in the same notebook for live status. To use these settings, replace each cell with its matching copy below.')
-  $('hint').textContent = statusCell ? 'Run in the same notebook after Cell 1. Checks every four minutes. Interrupt to stop the heartbeat.' :
+  $('hint').textContent = statusCell ? 'Run in the same notebook after Cell 1. Anti-idle heartbeat runs every 60 s on Colab (4 min on Kaggle), CPU & GPU safe, with hub/tunnel auto-revive.' :
     worker ? (valid ? 'If you leave the link blank here, the copied cell prompts for it in Colab.' : 'Enter a scoped #join=sjw_… link. Keep the admin link private.') :
     local ? 'Run the commands in order.' : 'Keep the printed link private. Anyone with it can control the box. Run Cell 2 for status and keepalive.'
   $('copy').disabled = worker && !valid && !statusCell
