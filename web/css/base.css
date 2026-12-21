@@ -118,6 +118,44 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
   transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
 .input:focus, .textarea:focus, .select:focus { border-color: rgba(var(--sky-rgb), .5); box-shadow: 0 0 0 4px rgba(var(--sky-rgb), .12); }
+
+/* Smooth gliding caret ("cursor smooth jump") */
+.sb-sc-active { caret-color: transparent !important; }
+.sb-smooth-caret {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 2.2px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--ink);
+  box-shadow: 0 0 6px rgba(var(--core-a-rgb), .28);
+  pointer-events: none;
+  z-index: 9999;
+  opacity: 0;
+  will-change: transform, height;
+  transition: transform 85ms cubic-bezier(.22, 1, .36, 1), height 85ms ease, opacity 120ms ease;
+}
+.sb-smooth-caret.warm {
+  background: var(--sun-deep, var(--sun));
+  box-shadow: 0 0 8px rgba(var(--sun-rgb), .35);
+}
+.sb-smooth-caret.instant { transition: none !important; }
+.sb-smooth-caret.show { opacity: 1; animation: sb-caret-blink 1.05s ease-in-out infinite; }
+.sb-smooth-caret.show.typing { animation: none; opacity: 1; }
+@keyframes sb-caret-blink {
+  0%, 45% { opacity: 1; }
+  58%, 92% { opacity: .14; }
+  100% { opacity: 1; }
+}
+.sb-caret-mirror {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  visibility: hidden;
+  pointer-events: none;
+  contain: strict;
+}
 .textarea { resize: vertical; min-height: 64px; line-height: 1.5; }
 .input.mono, .textarea.mono { font: 12.5px/1.55 var(--f-mono); }
 .select { appearance: none; padding-right: 30px; cursor: pointer;

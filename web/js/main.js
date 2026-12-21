@@ -23,14 +23,16 @@ import { initNotify, setOpenMission } from './notify.js';
 import { nav } from './nav.js';
 import { lotusGlyph } from './lotus.js';
 import { initTheme } from './theme.js';
+import { initSmoothCaret } from './smooth_caret.js';
 
 initTheme();
+initSmoothCaret();
 
 // The mist behind the app leans a little away from the pointer (theme.css reads --mx / --my).
 {
   const back = document.querySelector('.backdrop');
   let mx = 0, my = 0, queued = 0;
-  if (back && matchMedia('(pointer: fine)').matches) addEventListener('pointermove', (e) => {
+  if (back && matchMedia('(pointer: fine)').matches && getComputedStyle(back).display !== 'none') addEventListener('pointermove', (e) => {
     mx = e.clientX / innerWidth - 0.5; my = e.clientY / innerHeight - 0.5;
     if (!queued) queued = requestAnimationFrame(() => { queued = 0; back.style.setProperty('--mx', mx.toFixed(3)); back.style.setProperty('--my', my.toFixed(3)); });
   }, { passive: true });

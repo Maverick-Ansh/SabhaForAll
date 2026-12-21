@@ -522,15 +522,33 @@ export function createCodex() {
     } catch { /* ignore */ }
   }
 
+  function isTypingInWorkspace() {
+    const ae = document.activeElement;
+    if (!ae || !workspace.contains(ae)) return false;
+    return /^(TEXTAREA|INPUT)$/.test(ae.tagName) && !ae.classList.contains('cx-search');
+  }
+
+  let deferredRefresh = false;
   function scheduleRefresh() {
     if (refreshTimer) return;
     refreshTimer = setTimeout(async () => {
       refreshTimer = 0;
       if (!active) return;
+      if (isTypingInWorkspace()) { deferredRefresh = true; return; }
       await refreshList();
       if (selectedId) await loadJob(selectedId);
     }, 900);
   }
+  workspace.addEventListener('focusout', () => {
+    if (deferredRefresh) {
+      setTimeout(() => {
+        if (deferredRefresh && !isTypingInWorkspace()) {
+          deferredRefresh = false;
+          scheduleRefresh();
+        }
+      }, 150);
+    }
+  });
 
   async function deleteJob(id, title) {
     try {
@@ -1109,8 +1127,38 @@ export function createCodex() {
       } catch (e) { toast('Could not copy marked doc', { sub: e.message, tone: 'coral' }); }
     }
 
-    function openIdeaComposer(anchor) {
+    function bumpIdeasTabCount() {
+      const n = (art.notes || []).length;
+      const tabs = workspace.querySelectorAll('.cx-tab');
+      for (const t of tabs) {
+        if (/^Ideas\b/.test(t.textContent || '')) t.textContent = `Ideas · ${n}`;
+      }
+    }
+
+    function closeActiveIdeaForm() {
+      ideaDraft = null;
+      for (const f of bodyHost.querySelectorAll('.cx-idea-form.cx-inline-live')) f.remove();
+    }
+
+    function openIdeaComposer(anchor, hostEl = null, onSavedInline = null) {
+      closeActiveIdeaForm();
       ideaDraft = anchor;
+      if (hostEl) {
+        const form = renderIdeaForm(anchor, (note) => {
+          form.remove();
+          bumpIdeasTabCount();
+          if (onSavedInline) onSavedInline(note);
+        }, () => {
+          form.remove();
+        });
+        form.classList.add('cx-inline-live');
+        hostEl.appendChild(form);
+        requestAnimationFrame(() => {
+          const ta = form.querySelector('.cx-idea-ta');
+          if (ta) { ta.focus({ preventScroll: true }); form.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
+        });
+        return;
+      }
       renderBody();
       requestAnimationFrame(() => {
         const ta = bodyHost.querySelector('.cx-idea-ta');
@@ -1118,13 +1166,22 @@ export function createCodex() {
       });
     }
 
-    function renderIdeaForm(anchor, onDone) {
+    function renderIdeaForm(anchor, onDone, onCancel) {
       let kind = 'idea';
       const kinds = [['idea', 'Idea'], ['change', 'Change'], ['bug', 'Bug'], ['question', 'Question']];
       const ta = h('textarea.cx-idea-ta', {
-        rows: 3,
+        rows: 2,
         placeholder: `Write your idea or requested change for ${anchor.label || 'this codebase'}…`,
       });
+      const autoGrow = () => {
+        ta.style.height = 'auto';
+        ta.style.height = Math.max(58, Math.min(240, ta.scrollHeight)) + 'px';
+      };
+      ta.addEventListener('input', autoGrow);
+      const cancelNow = () => {
+        ideaDraft = null;
+        if (onCancel) onCancel(); else renderBody();
+      };
       const saveBtn = h('button.btn.brand.sm', {
         onclick: async () => {
           const text = ta.value.trim();
@@ -1145,14 +1202,17 @@ export function createCodex() {
             ideaDraft = null;
             cachedMd = '';
             toast('Idea saved to codebase');
-            if (onDone) onDone(); else renderWorkspace();
+            if (onDone) onDone(note); else renderWorkspace();
           } catch (e) {
             toast('Could not save idea', { sub: e.message, tone: 'coral' });
             saveBtn.disabled = false;
           }
         },
       }, 'Save idea');
-      ta.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveBtn.click(); } });
+      ta.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveBtn.click(); }
+        else if (e.key === 'Escape') { e.preventDefault(); cancelNow(); }
+      });
       const kindBtns = kinds.map(([k, lbl]) => {
         const b = h('button', {
           type: 'button',
@@ -1170,14 +1230,14 @@ export function createCodex() {
           h('div.cx-ik-row', null, ...kindBtns)),
         ta,
         h('div.cx-idea-fbar', null,
-          h('span.cx-idea-hint', null, 'Stored on this codebase · exported in Marked Doc for Frontier AI'),
+          h('span.cx-idea-hint', null, 'Ctrl/⌘+Enter to save · Esc to close'),
           h('span.spacer'),
-          h('button.btn.ghost.sm', { onclick: () => { ideaDraft = null; renderBody(); } }, 'Cancel'),
+          h('button.btn.ghost.sm', { onclick: cancelNow }, 'Cancel'),
           saveBtn));
     }
 
-    function renderInlineNoteCard(n) {
-      return h('div', { class: 'cx-idea-inline k-' + (n.kind || 'idea') },
+    function renderInlineNoteCard(n, onDeleted) {
+      const card = h('div', { class: 'cx-idea-inline k-' + (n.kind || 'idea') },
         h('div.cx-idea-in-top', null,
           h('span', { class: 'cx-ik-pill ' + (n.kind || 'idea') }, (n.kind || 'idea').toUpperCase()),
           h('span.cx-idea-in-txt', null, n.text),
@@ -1188,10 +1248,13 @@ export function createCodex() {
                 await del(`/api/codex/${enc(art.id)}/notes/${enc(n.id)}`);
                 art.notes = (art.notes || []).filter((x) => x.id !== n.id);
                 cachedMd = '';
-                renderWorkspace();
+                card.remove();
+                bumpIdeasTabCount();
+                if (onDeleted) onDeleted();
               } catch (e) { toast('Could not delete idea', { sub: e.message, tone: 'coral' }); }
             },
           }, icon('x', 12))));
+      return card;
     }
 
     function renderIdeasTab() {
@@ -1544,6 +1607,7 @@ export function createCodex() {
       const fileDoneBlocks = fileBlocks.filter((b) => seenR.blocks.has(b.id)).length;
       const openFileDone = seenR.files.has(openFile) || (fileBlocks.length > 0 && fileDoneBlocks === fileBlocks.length) || (fileBlocks.length === 0 && cells.length > 0 && cells.every((c) => seenR.cells.has(Number(c.index))));
       const openFileMarked = mksR.has(`file:${openFile}`);
+      const fileNotesHost = h('div');
       main.appendChild(h('div', { class: 'cx-file-hd' + (openFileDone ? ' is-done' : '') + (openFileMarked ? ' is-marked' : '') },
         h('div.cx-crumbs', null, ...String(openFile || '').split('/').map((p, i, a) => h('span', { class: i === a.length - 1 ? 'last' : '' }, p))),
         h('div.cx-file-meta', null,
@@ -1566,7 +1630,11 @@ export function createCodex() {
           }, icon('orbit', 13), h('span', null, 'SeeEverything'), fileLinks ? h('em', null, `${fileLinks}`) : null),
           h('button.btn.ghost.sm', {
             title: 'Write an idea or change note for this file',
-            onclick: () => openIdeaComposer({ key: fileKey, scope: 'file', file: openFile, label: openFile }),
+            onclick: () => openIdeaComposer(
+              { key: fileKey, scope: 'file', file: openFile, label: openFile },
+              fileNotesHost,
+              (note) => { fileNotesHost.appendChild(renderInlineNoteCard(note)); },
+            ),
           }, '+ Idea'),
           explain ? h('span.cx-file-b.lines', null, 'explained line by line')
             : h('button.btn.ghost.sm', {
@@ -1581,8 +1649,9 @@ export function createCodex() {
           rmExpBtn,
           ghUrl ? h('a.btn.ghost.sm', { href: ghUrl, target: '_blank', rel: 'noopener' }, 'Open on GitHub ↗') : null)));
       const fileNotes = notesList().filter((n) => n.scope === 'file' && n.file === openFile);
-      for (const fn of fileNotes) main.appendChild(renderInlineNoteCard(fn));
-      if (ideaDraft && ideaDraft.key === fileKey) main.appendChild(renderIdeaForm(ideaDraft));
+      for (const fn of fileNotes) fileNotesHost.appendChild(renderInlineNoteCard(fn));
+      if (ideaDraft && ideaDraft.key === fileKey) fileNotesHost.appendChild(renderIdeaForm(ideaDraft));
+      main.appendChild(fileNotesHost);
       for (const c of cells) main.appendChild(renderCell(c, blocksByCell.get(c.index) || [], true, cells.length > 1));
       return h('div.cx-split', null, side, main);
     }
@@ -1775,6 +1844,9 @@ export function createCodex() {
           openInSee({ blockId: b.id });
         },
       }, icon('orbit', 12), 'Map');
+      let blkNoteCount = blkNotes.length;
+      const syncBlkIdeaBtn = () => { ideaBtn.textContent = blkNoteCount ? `+ Idea (${blkNoteCount})` : '+ Idea'; };
+      let bannerEl = null;
       const ideaBtn = h('button.cx-blk-idea', {
         title: `Write an idea for ${b.id} ${b.title}`,
         onclick: (e) => {
@@ -1783,10 +1855,14 @@ export function createCodex() {
             key: blkKey, scope: 'block', file: filePath || '', block_id: b.id,
             line_start: b.start_line - off, line_end: b.end_line - off,
             label: `${filePath ? filePath + ' · ' : ''}${b.id} ${b.title} (L${b.start_line - off}–L${b.end_line - off})`,
+          }, bannerEl, (note) => {
+            blkNoteCount += 1;
+            syncBlkIdeaBtn();
+            bannerEl.appendChild(renderInlineNoteCard(note, () => { blkNoteCount = Math.max(0, blkNoteCount - 1); syncBlkIdeaBtn(); }));
           });
         },
-      }, blkNotes.length ? `+ Idea (${blkNotes.length})` : '+ Idea');
-      return h('div', { class: 'cx-blk-banner' + (blkDone ? ' is-done' : '') + (blkMarked ? ' is-marked' : ''), id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
+      }, blkNoteCount ? `+ Idea (${blkNoteCount})` : '+ Idea');
+      bannerEl = h('div', { class: 'cx-blk-banner' + (blkDone ? ' is-done' : '') + (blkMarked ? ' is-marked' : ''), id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
         h('div.cx-blk-row', null,
           doneBtn,
           markBlkBtn,
@@ -1799,8 +1875,9 @@ export function createCodex() {
           mapBtn,
           ideaBtn),
         cardHost,
-        ...blkNotes.map((bn) => renderInlineNoteCard(bn)),
+        ...blkNotes.map((bn) => renderInlineNoteCard(bn, () => { blkNoteCount = Math.max(0, blkNoteCount - 1); syncBlkIdeaBtn(); })),
         ideaDraft && ideaDraft.key === blkKey ? renderIdeaForm(ideaDraft) : null);
+      return bannerEl;
     }
 
     function renderLocRow(ln, blk, ex, hasText, match, off, explainable, filePath) {
@@ -1818,9 +1895,16 @@ export function createCodex() {
       });
       const rail = h('div.cx-loc-rail');
       const num = h('div.cx-loc-num', null, String(localN));
+      let lineNoteCount = lineNotes.length;
+      const syncLineNoteBtn = () => {
+        noteBtn.classList.toggle('on', lineNoteCount > 0);
+        noteBtn.textContent = lineNoteCount ? String(lineNoteCount) : '+';
+        noteBtn.title = lineNoteCount ? `${lineNoteCount} idea(s) on L${localN} — add another` : `Write an idea on L${localN}`;
+        row.classList.toggle('has-idea', lineNoteCount > 0);
+      };
       const noteBtn = h('button', {
-        class: 'cx-loc-note-btn' + (lineNotes.length ? ' on' : ''),
-        title: lineNotes.length ? `${lineNotes.length} idea(s) on L${localN} — add another` : `Write an idea on L${localN}`,
+        class: 'cx-loc-note-btn' + (lineNoteCount ? ' on' : ''),
+        title: lineNoteCount ? `${lineNoteCount} idea(s) on L${localN} — add another` : `Write an idea on L${localN}`,
         onclick: (e) => {
           e.stopPropagation();
           openIdeaComposer({
@@ -1828,13 +1912,17 @@ export function createCodex() {
             line_start: localN, line_end: localN, global_line: ln.n,
             block_id: blk ? blk.id : '',
             label: `${filePath ? filePath + ' · ' : ''}L${localN}${blk ? ` (${blk.id} ${blk.title})` : ''}`,
+          }, row, (note) => {
+            lineNoteCount += 1;
+            syncLineNoteBtn();
+            row.appendChild(renderInlineNoteCard(note, () => { lineNoteCount = Math.max(0, lineNoteCount - 1); syncLineNoteBtn(); }));
           });
         },
-      }, lineNotes.length ? String(lineNotes.length) : '+');
+      }, lineNoteCount ? String(lineNoteCount) : '+');
       const code = h('div.cx-loc-code', null, ln.text || ' ', noteBtn);
       if (!hasText || !explainable) {
         row.append(rail, num, h('div.cx-tri-gap'), code);
-        for (const n of lineNotes) row.appendChild(renderInlineNoteCard(n));
+        for (const n of lineNotes) row.appendChild(renderInlineNoteCard(n, () => { lineNoteCount = Math.max(0, lineNoteCount - 1); syncLineNoteBtn(); }));
         if (ideaDraft && ideaDraft.key === lineKey) row.appendChild(renderIdeaForm(ideaDraft));
         return row;
       }
@@ -1858,7 +1946,7 @@ export function createCodex() {
       }
       row.append(rail, num, triBtn, code);
       sync();
-      for (const n of lineNotes) row.appendChild(renderInlineNoteCard(n));
+      for (const n of lineNotes) row.appendChild(renderInlineNoteCard(n, () => { lineNoteCount = Math.max(0, lineNoteCount - 1); syncLineNoteBtn(); }));
       if (ideaDraft && ideaDraft.key === lineKey) row.appendChild(renderIdeaForm(ideaDraft));
       return row;
     }
