@@ -218,7 +218,7 @@
 .st-lantern-eq { margin: 0 0 12px; padding: 10px 12px; border-radius: 12px; background: rgba(var(--ink-rgb), .04);
   border: 1px solid var(--line); display: flex; justify-content: center; overflow-x: auto; }
 .st-lantern-eq .st-eq-img { filter: invert(.93) hue-rotate(180deg) contrast(1.18) brightness(1.06); mix-blend-mode: screen; max-height: 150px; }
-:root[data-theme="light"] .st-lantern-eq .st-eq-img { filter: contrast(1.12); mix-blend-mode: multiply; }
+:root[data-scheme="light"] .st-lantern-eq .st-eq-img { filter: contrast(1.12); mix-blend-mode: multiply; }
 .st-pagemark { display: flex; align-items: center; gap: 10px; margin: 20px 0 12px; }
 .st-pagemark::after { content: ''; flex: 1; height: 1px; background: var(--line); opacity: .6; }
 .st-pagepill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line);

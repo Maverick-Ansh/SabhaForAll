@@ -5,7 +5,7 @@ import { fmtDur, serverNow } from './format.js';
 import { isMuted, setMuted } from './notify.js';
 import { lotusGlyph } from './lotus.js';
 import { iraAvatar } from './ira_avatar.js';
-import { currentTheme, toggleTheme } from './theme.js';
+import { THEMES, currentTheme, themeMeta, setTheme } from './theme.js';
 import { openProfile, initials } from './profile.js';
 import { get } from './api.js';
 
@@ -56,13 +56,43 @@ export function createTopbar({ onMode, onCrew, onPalette, onArchive, onArchiveHo
 
   const gpus = h('div.gpus');
   const muteBtn = h('button.btn.ghost.icon.mute-btn', { onclick: () => setMuted(!isMuted()) });
-  const themeBtn = h('button.btn.ghost.icon.theme-btn', { onclick: () => toggleTheme() });
+  const themeMenu = h('div.theme-pop', { hidden: true, role: 'menu', 'aria-label': 'Choose theme' });
+  let themeOpen = false;
+  const closeThemeMenu = () => { themeOpen = false; themeMenu.hidden = true; themeBtn.setAttribute('aria-expanded', 'false'); };
+  const themeBtn = h('button.btn.ghost.icon.theme-btn', {
+    'aria-haspopup': 'menu',
+    'aria-expanded': 'false',
+    onclick: (e) => {
+      e.stopPropagation();
+      themeOpen = !themeOpen;
+      themeMenu.hidden = !themeOpen;
+      themeBtn.setAttribute('aria-expanded', String(themeOpen));
+    },
+  });
+  const themeWrap = h('div.theme-wrap', null, themeBtn, themeMenu);
   const paintTheme = () => {
-    const d = currentTheme() === 'dark';
+    const cur = currentTheme();
+    const info = themeMeta(cur);
+    const d = cur === 'dark';
     themeBtn.replaceChildren(icon(d ? 'sun' : 'moon', 17));
-    themeBtn.title = d ? 'Light mode' : 'Dark mode';
+    themeBtn.title = `Theme: ${info.name} (click to pick eye-comfort modes)`;
     themeBtn.setAttribute('aria-label', themeBtn.title);
+    clear(themeMenu);
+    themeMenu.append(
+      h('div.theme-pop-h', null, 'Appearance & Eye Comfort'),
+      ...THEMES.map((t) => h('button', {
+        class: 'theme-opt' + (t.id === cur ? ' on' : ''),
+        role: 'menuitemradio',
+        'aria-checked': String(t.id === cur),
+        onclick: (e) => { e.stopPropagation(); setTheme(t.id); closeThemeMenu(); },
+      },
+      h('span.theme-swatch', { style: { background: t.bg, borderColor: t.accent } },
+        h('i', { style: { background: t.ink } })),
+      h('span.theme-opt-txt', null, h('b', null, t.name), h('small', null, t.hint)),
+      t.id === cur ? h('span.theme-chk', null, icon('check', 13)) : null)));
   };
+  document.addEventListener('click', (e) => { if (themeOpen && !themeWrap.contains(e.target)) closeThemeMenu(); });
+  document.addEventListener('keydown', (e) => { if (themeOpen && e.key === 'Escape') closeThemeMenu(); });
   paintTheme();
   addEventListener('sabha-theme', paintTheme);
   const dot = h('span.conn-dot', { role: 'status' });
@@ -103,7 +133,7 @@ export function createTopbar({ onMode, onCrew, onPalette, onArchive, onArchiveHo
     h('div.tb-right', null,
       clock, gpus,
       h('button.btn.ghost.icon.palette-btn', { title: 'Command palette (Ctrl+K)', onclick: onPalette }, icon('search', 16)),
-      themeBtn, muteBtn,
+      themeWrap, muteBtn,
       h('button.btn.crew-btn', { onclick: onCrew }, icon('crew', 15), h('span', null, 'Crew')),
       meBtn, dot));
 

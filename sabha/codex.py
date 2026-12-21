@@ -760,7 +760,9 @@ class CodexManager:
                 "seen_blocks": len((art.get("seen") or {}).get("blocks") or []),
                 "seen_cells": len((art.get("seen") or {}).get("cells") or []),
                 "seen_files": len((art.get("seen") or {}).get("files") or []),
+                "page_marks": len(art.get("page_marks") or []),
             },
+            "latest_mark": (art.get("page_marks") or [None])[0],
             "repo": (doc.get("repo") or {}).get("url") or "",
             "files": len((doc.get("repo") or {}).get("files") or []),
             "seats": art.get("seats") or {},
@@ -944,6 +946,7 @@ class CodexManager:
             raise ApiError(404, "no such codex job")
         art.setdefault("notes", [])
         self._norm_seen(art)
+        self._norm_marks(art)
         return {**art, "has_html": self._html_path(cid).is_file(), "on_box": True, "in_cloud": cid in self._remote}
 
     def get_or_pull(self, cid: str) -> dict:
@@ -1123,6 +1126,7 @@ class CodexManager:
             "architecture": None,     # global headline, summary, layers (Pass 2)
             "notes": [],              # reader's anchored ideas/change notes for frontier AI export
             "seen": {"blocks": [], "cells": [], "files": []},  # reader's done/seen checkmarks
+            "page_marks": [],         # reader's bookmarked pages / cells / blocks ("where I left off")
             "pass1_done_cells": [],   # checkpoint for resume
             "pass1_state": "",        # rolling forward-pass state
             "pass2_done": False,
@@ -1575,6 +1579,112 @@ class CodexManager:
         self._save(art)
         self._cloud_mirror(art)
         return {"seen": art["seen"], "counts": self._summary(art)["counts"]}
+
+    @staticmethod
+    def _norm_marks(art: dict) -> list[dict]:
+        raw = art.get("page_marks")
+        if not isinstance(raw, list):
+            raw = []
+        clean = [m for m in raw if isinstance(m, dict) and m.get("key")]
+        art["page_marks"] = clean
+        return clean
+
+    def toggle_mark(self, cid: str, body: dict) -> dict:
+        """Bookmark/unbookmark a page, cell, block, or file so the reader can jump straight back to where they left off."""
+        art = self.jobs.get(cid)
+        if art is None:
+            self.get_or_pull(cid)
+            art = self.jobs[cid]
+        marks = list(self._norm_marks(art))
+        if body.get("clear_all"):
+            art["page_marks"] = []
+            art["updated"] = now()
+            self._save(art)
+            self._cloud_mirror(art)
+            return {"page_marks": [], "counts": self._summary(art)["counts"]}
+
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        blocks = art.get("blocks") or []
+        by_cell = {int(c["index"]): c for c in cells if "index" in c}
+        by_blk = {str(b["id"]): b for b in blocks if b.get("id")}
+
+        block_id = str(body.get("block_id") or "").strip()
+        cell_index = body.get("cell_index")
+        if cell_index is not None and str(cell_index).strip() != "":
+            try:
+                cell_index = int(cell_index)
+            except (TypeError, ValueError):
+                cell_index = None
+        else:
+            cell_index = None
+        file_path = str(body.get("file") or "").strip()
+
+        blk = by_blk.get(block_id) if block_id else None
+        if blk and cell_index is None and blk.get("cell_index") is not None:
+            cell_index = int(blk["cell_index"])
+        cell = by_cell.get(cell_index) if cell_index is not None else None
+        if cell is None and file_path:
+            cell = next((c for c in cells if str(c.get("path") or c.get("label") or "").split(" · ")[0] == file_path), None)
+            if cell is not None and cell_index is None:
+                cell_index = int(cell["index"])
+        if not file_path and cell is not None:
+            file_path = str(cell.get("path") or cell.get("label") or "").split(" · ")[0]
+
+        page = body.get("page")
+        if page is None and cell is not None and cell.get("page_start") is not None:
+            page = cell.get("page_start")
+        try:
+            page = int(page) if page is not None else None
+        except (TypeError, ValueError):
+            page = None
+
+        key = str(body.get("key") or "").strip()
+        if not key:
+            if block_id:
+                key = f"blk:{block_id}"
+            elif cell_index is not None and doc.get("source_type") != "repo":
+                key = f"cell:{cell_index}"
+            elif file_path:
+                key = f"file:{file_path}"
+            elif cell_index is not None:
+                key = f"cell:{cell_index}"
+            else:
+                raise ApiError(400, "specify block_id, cell_index, or file to mark")
+
+        explicit = body.get("marked")
+        exists = any(m.get("key") == key for m in marks)
+        want = (not exists) if explicit is None else bool(explicit)
+
+        marks = [m for m in marks if m.get("key") != key]
+        if want:
+            label = str(body.get("label") or "").strip()
+            if not label:
+                if blk:
+                    pg = f" · p.{page}" if page and doc.get("source_type") != "repo" else ""
+                    label = f"{blk['id']} {blk.get('title') or ''}{pg}".strip()
+                elif doc.get("source_type") == "repo" and file_path:
+                    label = file_path.split("/")[-1]
+                elif cell is not None:
+                    pg = f" · p.{page}" if page else ""
+                    label = f"{cell.get('label') or f'Cell {cell_index}'}{pg}".strip()
+                else:
+                    label = file_path or f"Cell {cell_index}"
+            marks.insert(0, {
+                "key": key,
+                "cell_index": cell_index,
+                "page": page,
+                "file": file_path,
+                "block_id": block_id,
+                "label": label[:120],
+                "ts": now(),
+            })
+
+        art["page_marks"] = marks[:60]
+        art["updated"] = now()
+        self._save(art)
+        self._cloud_mirror(art)
+        return {"page_marks": art["page_marks"], "counts": self._summary(art)["counts"]}
 
     def render_ideas_markdown(self, art: dict) -> str:
         """Render a frontier-AI-ready marked Markdown change/idea spec anchored to exact files, blocks & lines."""
@@ -3333,6 +3443,10 @@ def add_routes(router, hub_of, body_of) -> None:
         b = await body_of(request)
         return web.json_response(await asyncio.to_thread(cx(request).set_seen, request.match_info["id"], b or {}))
 
+    async def codex_mark(request):
+        b = await body_of(request)
+        return web.json_response(await asyncio.to_thread(cx(request).toggle_mark, request.match_info["id"], b or {}))
+
     async def codex_ideas_md(request):
         mgr = cx(request)
         art = await asyncio.to_thread(mgr.get_or_pull, request.match_info["id"])
@@ -3389,6 +3503,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_patch("/api/codex/{id}/notes/{nid}", codex_notes_update)
     router.add_delete("/api/codex/{id}/notes/{nid}", codex_notes_delete)
     router.add_post("/api/codex/{id}/seen", codex_seen)
+    router.add_post("/api/codex/{id}/mark", codex_mark)
     router.add_get("/api/codex/{id}/ideas.md", codex_ideas_md)
     router.add_delete("/api/codex/{id}", codex_delete)
     router.add_get("/api/codex/{id}/artifact.html", codex_html)

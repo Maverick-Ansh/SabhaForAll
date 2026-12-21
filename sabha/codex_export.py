@@ -34,10 +34,28 @@ def render_html(art: dict) -> str:
   --accent:#F5F5F7;--on-accent:#000;
 }}
 :root[data-theme="light"]{{
-  --bg:#FFFFFF;--card:#FAFAFA;--card2:#F4F4F5;--ink:#09090B;--ink2:#52525B;--ink3:#8A8A93;
-  --line:#E4E4E7;--wash:rgba(9,9,11,.04);--code-bg:#F8F8FA;
+  --bg:#F8F7F4;--card:#F3F2EE;--card2:#FDFCFA;--ink:#18181B;--ink2:#4B4B55;--ink3:#7A7A85;
+  --line:#E4E1DA;--wash:rgba(24,24,27,.045);--code-bg:#F5F4F0;
   --sky:#2563EB;--mint:#059669;--lilac:#7C3AED;--sun:#D97706;--rose:#DB2777;--coral:#DC2626;
-  --accent:#09090B;--on-accent:#FFF;
+  --accent:#18181B;--on-accent:#FDFCFA;
+}}
+:root[data-theme="sepia"]{{
+  --bg:#F4ECD8;--card:#EFE5CE;--card2:#FAF6EB;--ink:#382F2D;--ink2:#61534D;--ink3:#87776F;
+  --line:#DDD0B5;--wash:rgba(56,47,45,.05);--code-bg:#F1E8D3;
+  --sky:#346B96;--mint:#2D8A62;--lilac:#7B5EA7;--sun:#9C512C;--rose:#B84C76;--coral:#C24B3E;
+  --accent:#382F2D;--on-accent:#FAF6EB;
+}}
+:root[data-theme="sage"]{{
+  --bg:#EEF3EF;--card:#E8EFEA;--card2:#F8FBF9;--ink:#1F3026;--ink2:#485F51;--ink3:#71877A;
+  --line:#D2DFD6;--wash:rgba(31,48,38,.05);--code-bg:#ECF2EE;
+  --sky:#2D6F96;--mint:#2E8B57;--lilac:#6D5FA3;--sun:#B57B2A;--rose:#B84C76;--coral:#C24B3E;
+  --accent:#1F3026;--on-accent:#F8FBF9;
+}}
+:root[data-theme="eink"]{{
+  --bg:#ECEAE4;--card:#E7E4DD;--card2:#F6F5F0;--ink:#1A1A1A;--ink2:#4A4A46;--ink3:#73726C;
+  --line:#D4D1C8;--wash:rgba(26,26,26,.05);--code-bg:#EAE7E0;
+  --sky:#2B4C7E;--mint:#1F7A54;--lilac:#5B4E8A;--sun:#A8681C;--rose:#9E3B63;--coral:#B53A30;
+  --accent:#1A1A1A;--on-accent:#F6F5F0;
 }}
 *{{box-sizing:border-box}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}}
@@ -123,7 +141,11 @@ code,pre,.mono{{font-family:ui-monospace,"SF Mono",Consolas,monospace}}
 .done-chk.on{{border-color:var(--mint);background:var(--mint);color:#06150E}}
 .done-badge{{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--mint);color:#06150E;font-size:10px;font-weight:700;flex:none}}
 .cell.done{{border-color:color-mix(in srgb,var(--mint) 45%,var(--line))}}
+.cell.marked{{border-color:color-mix(in srgb,var(--sun) 55%,var(--line));box-shadow:inset 3px 0 0 var(--sun)}}
 .blk-banner.done{{border-left-color:var(--mint);background:color-mix(in srgb,var(--mint) 8%,var(--card))}}
+.mark-btn{{width:20px;height:20px;border-radius:6px;border:1px solid transparent;background:none;color:var(--ink3);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;flex:none;padding:0}}
+.mark-btn:hover{{border-color:var(--sun);color:var(--sun)}}
+.mark-btn.on{{border-color:var(--sun);background:color-mix(in srgb,var(--sun) 18%,var(--bg));color:var(--sun)}}
 .see-jump{{border:1px solid color-mix(in srgb,var(--lilac) 45%,var(--line));background:color-mix(in srgb,var(--lilac) 13%,var(--card));color:var(--lilac);padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}}
 .see-jump:hover{{border-color:var(--lilac);color:var(--ink);background:color-mix(in srgb,var(--lilac) 24%,var(--card))}}
 </style>
@@ -136,11 +158,12 @@ code,pre,.mono{{font-family:ui-monospace,"SF Mono",Consolas,monospace}}
   </div>
   <div class="bar">
     <input class="search" id="q" placeholder="Search code, blocks, LOC...">
+    <button class="btn" id="b-mark-jump" style="display:none;border-color:var(--sun);color:var(--sun)"></button>
     <button class="btn on" id="b-code">Code</button>
     <button class="btn" id="b-see">SeeEverything</button>
     <button class="btn" id="b-expand">Expand LOC</button>
     <button class="btn" id="b-collapse">Collapse all</button>
-    <button class="btn" id="b-theme">Theme</button>
+    <button class="btn" id="b-theme">Theme: Noir</button>
   </div>
 </header>
 <div class="wrap">
@@ -157,14 +180,26 @@ const openLoc = new Set();
 const openBlk = new Set();
 const openMb = new Set((ART.multiblocks||[]).map(m => m.id));
 const SEEN_KEY = 'sabha.codex.export.seen.' + (ART.id || 'doc');
-let seenSaved = null;
+const MARK_KEY = 'sabha.codex.export.marks.' + (ART.id || 'doc');
+let seenSaved = null, markSaved = null;
 try {{ seenSaved = JSON.parse(localStorage.getItem(SEEN_KEY) || 'null'); }} catch {{ seenSaved = null; }}
+try {{ markSaved = JSON.parse(localStorage.getItem(MARK_KEY) || 'null'); }} catch {{ markSaved = null; }}
 const initSeen = seenSaved || ART.seen || {{}};
 const seenBlocks = new Set((initSeen.blocks || []).map(String));
 const seenCells = new Set((initSeen.cells || []).map(Number));
+let pageMarks = Array.isArray(markSaved) ? markSaved : (Array.isArray(ART.page_marks) ? [...ART.page_marks] : []);
 const saveSeen = () => {{
   try {{ localStorage.setItem(SEEN_KEY, JSON.stringify({{ blocks: Array.from(seenBlocks), cells: Array.from(seenCells) }})); }} catch {{}}
 }};
+const saveMarks = () => {{
+  try {{ localStorage.setItem(MARK_KEY, JSON.stringify(pageMarks)); }} catch {{}}
+}};
+const isMarkedKey = k => pageMarks.some(m => m.key === k);
+function toggleMarkItem(spec) {{
+  if (isMarkedKey(spec.key)) pageMarks = pageMarks.filter(m => m.key !== spec.key);
+  else pageMarks = [spec, ...pageMarks.filter(m => m.key !== spec.key)];
+  saveMarks(); renderHeader(); renderMain();
+}}
 const blocksOfCell = ci => (ART.blocks || []).filter(b => b.cell_index === Number(ci));
 const isCellDone = ci => {{
   const bs = blocksOfCell(ci);
@@ -248,6 +283,20 @@ function renderHeader() {{
   const doneStr = nDone ? ` · ✓ ${{nDone}}/${{(ART.blocks||[]).length}} done` : '';
   document.getElementById('t-sub').textContent =
     `${{s.cells||0}} cells · ${{s.code_lines||0}} LOC · ${{(ART.blocks||[]).length}} brackets · ${{(ART.multiblocks||[]).length}} multi-blocks · ${{(ART.relations||[]).length}} links${{doneStr}}`;
+  const mj = document.getElementById('b-mark-jump');
+  if (mj) {{
+    if (pageMarks.length) {{
+      mj.style.display = 'inline-flex';
+      mj.textContent = '🔖 ' + (pageMarks[0].label || pageMarks[0].key);
+      mj.onclick = () => {{
+        const m = pageMarks[0];
+        if (m.block_id) jumpBlock(m.block_id);
+        else if (m.cell_index != null) jumpCell(m.cell_index);
+      }};
+    }} else {{
+      mj.style.display = 'none';
+    }}
+  }}
 }}
 
 function renderSide() {{
@@ -441,9 +490,10 @@ function renderMain() {{
     const cBlockIds = new Set(cBlocks.map(b => b.id));
     const cLinks = (ART.relations || []).filter(r => cBlockIds.has(r.from) || cBlockIds.has(r.to)).length;
     const cDone = isCellDone(cell.index);
-    html += `<article class="cell ${{cDone?'done':''}}" id="cell-${{cell.index}}">
+    const cMarked = isMarkedKey('cell:' + cell.index);
+    html += `<article class="cell ${{cDone?'done':''}} ${{cMarked?'marked':''}}" id="cell-${{cell.index}}">
       <div class="cell-hd">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><button class="done-chk ${{cDone?'on':''}}" data-done-cell="${{cell.index}}" title="${{cDone?'Marked done — click to uncheck':'Mark cell as done'}}">✓</button><span class="pill">${{esc(cell.label)}}</span> <span class="cell-title">${{esc(cell.title)}}</span></div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><button class="done-chk ${{cDone?'on':''}}" data-done-cell="${{cell.index}}" title="${{cDone?'Marked done — click to uncheck':'Mark cell as done'}}">✓</button><button class="mark-btn ${{cMarked?'on':''}}" data-mark-cell="${{cell.index}}" data-mark-label="${{esc(cell.label + (cell.page_start ? ' · p.' + cell.page_start : ''))}}" title="${{cMarked?'Page marked — click to remove':'Page mark this cell'}}">🔖</button><span class="pill">${{esc(cell.label)}}</span> <span class="cell-title">${{esc(cell.title)}}</span></div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="mono" style="font-size:11px;color:var(--ink3)">L${{cell.start_line}}–L${{cell.end_line}} · p.${{cell.page_start}}</span>
           <button class="see-jump" data-see-cell="${{cell.index}}" title="Jump directly to this cell in SeeEverything to see its dependencies">SeeEverything${{cLinks ? ` · ${{cLinks}}` : ''}} ↗</button>
@@ -528,6 +578,7 @@ function renderMain() {{
   main.querySelectorAll('[data-see-blk]').forEach(el => el.onclick = e => {{ e.stopPropagation(); jumpToSeeBlock(el.dataset.seeBlk); }});
   main.querySelectorAll('[data-done-cell]').forEach(el => el.onclick = e => {{ e.stopPropagation(); toggleCellDone(el.dataset.doneCell); }});
   main.querySelectorAll('[data-done-blk]').forEach(el => el.onclick = e => {{ e.stopPropagation(); toggleBlockDone(el.dataset.doneBlk); }});
+  main.querySelectorAll('[data-mark-cell]').forEach(el => el.onclick = e => {{ e.stopPropagation(); toggleMarkItem({{ key: 'cell:' + el.dataset.markCell, cell_index: Number(el.dataset.markCell), label: el.dataset.markLabel || ('Cell ' + el.dataset.markCell) }}); }});
   main.querySelectorAll('[data-out]').forEach(el => el.onclick = () => el.parentElement.classList.toggle('open'));
 }}
 
@@ -539,9 +590,13 @@ document.getElementById('b-expand').onclick = () => {{
   renderMain();
 }};
 document.getElementById('b-collapse').onclick = () => {{ openLoc.clear(); openBlk.clear(); renderMain(); }};
+const EXP_THEMES = [['dark','Noir'],['light','Daylight'],['sepia','Sepia'],['sage','Sage'],['eink','E-Ink']];
 document.getElementById('b-theme').onclick = () => {{
   const r = document.documentElement;
-  r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark';
+  const idx = EXP_THEMES.findIndex(x => x[0] === r.dataset.theme);
+  const next = EXP_THEMES[(idx + 1) % EXP_THEMES.length];
+  r.dataset.theme = next[0];
+  document.getElementById('b-theme').textContent = 'Theme: ' + next[1];
 }};
 
 renderHeader(); renderSide(); renderMain();

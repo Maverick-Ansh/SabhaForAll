@@ -129,8 +129,73 @@ def test_colab_secret_not_blocked_by_kaggle_dir() -> None:
         assert box.secret("HF_TOKEN") == "hf_test_colab_secret_123"
 
 
+def test_page_marks_and_eye_comfort_themes() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="sabha-marks-"))
+    cm = _make_manager(tmp)
+    cid = "cx_mark_test"
+    cm.jobs[cid] = {
+        "id": cid,
+        "title": "Monograph PDF",
+        "status": "done",
+        "created": 200,
+        "updated": 200,
+        "doc": {
+            "source_type": "pdf",
+            "stats": {"cells": 2, "code_lines": 10},
+            "cells": [
+                {"index": 0, "label": "Cell 0", "title": "Setup", "start_line": 1, "end_line": 5, "page_start": 3, "lines": [{"n": 1, "text": "x = 1"}]},
+                {"index": 1, "label": "Cell 1", "title": "Train", "start_line": 6, "end_line": 10, "page_start": 7, "lines": [{"n": 6, "text": "y = 2"}]},
+            ],
+        },
+        "blocks": [
+            {"id": "B1", "title": "Setup", "cell_index": 0, "cell_label": "Cell 0", "start_line": 1, "end_line": 5, "hue": "sky", "core_purpose": "setup", "multiblock_id": "M1"},
+        ],
+        "multiblocks": [{"id": "M1", "title": "Core", "hue": "sky", "block_ids": ["B1"], "start_line": 1, "end_line": 5, "core_purpose": "core"}],
+        "relations": [],
+        "line_explanations": {},
+        "notes": [],
+        "seen": {"blocks": [], "cells": [], "files": []},
+        "page_marks": [],
+    }
+
+    r1 = cm.toggle_mark(cid, {"cell_index": 1})
+    assert len(r1["page_marks"]) == 1
+    assert r1["page_marks"][0]["key"] == "cell:1"
+    assert r1["page_marks"][0]["page"] == 7
+    assert "p.7" in r1["page_marks"][0]["label"]
+    assert r1["counts"]["page_marks"] == 1
+
+    # Add a block mark (becomes latest)
+    r2 = cm.toggle_mark(cid, {"block_id": "B1"})
+    assert len(r2["page_marks"]) == 2
+    assert r2["page_marks"][0]["key"] == "blk:B1"
+    assert cm._summary(cm.jobs[cid])["latest_mark"]["key"] == "blk:B1"
+
+    # Toggle cell:1 off
+    r3 = cm.toggle_mark(cid, {"cell_index": 1})
+    assert [m["key"] for m in r3["page_marks"]] == ["blk:B1"]
+
+    # Reload from disk preserves page marks
+    cm2 = _make_manager(tmp)
+    loaded = cm2.get(cid)
+    assert [m["key"] for m in loaded["page_marks"]] == ["blk:B1"]
+
+    # Exported HTML has page mark button and sepia/sage/eink themes
+    html = render_html(loaded)
+    assert "data-mark-cell=" in html
+    assert 'data-theme="sepia"' in html
+    assert 'data-theme="sage"' in html
+    assert 'data-theme="eink"' in html
+
+    # Web app CSS & JS define all 6 themes
+    noir_css = Path(os.path.join(os.path.dirname(__file__), "..", "web", "css", "noir.css")).read_text(encoding="utf-8")
+    for tid in ("light", "paper", "sepia", "sage", "eink", "dark"):
+        assert f'data-theme="{tid}"' in noir_css, f"Missing theme {tid} in noir.css"
+
+
 if __name__ == "__main__":
     test_seen_cascade_reconcile_and_persist()
     test_constellation_click_only_source()
     test_colab_secret_not_blocked_by_kaggle_dir()
+    test_page_marks_and_eye_comfort_themes()
     print("ALL PASS: test_codex_seen_and_click_map")

@@ -562,10 +562,13 @@ export function createCodex() {
       const nNotes = (j.counts && j.counts.notes) || 0;
       const nSeen = (j.counts && j.counts.seen_blocks) || 0;
       const nBlk = (j.counts && j.counts.blocks) || 0;
+      const lm = j.latest_mark;
+      const markShort = lm && (lm.page ? `p.${lm.page}` : (lm.label || '').slice(0, 16));
       const meta = (j.source_type === 'repo'
         ? `${j.files || 0} files${tot ? ` · ${done}/${tot} LOC` : ''}`
         : `${done}/${tot} LOC`)
         + (nSeen ? ` · ✓ ${nSeen}${nBlk ? '/' + nBlk : ''}` : '')
+        + (markShort ? ` · 🔖 ${markShort}` : '')
         + (nNotes ? ` · ${nNotes} idea${nNotes > 1 ? 's' : ''}` : '')
         + (j.in_cloud && !j.on_box ? ' · HF' : '');
       let armed = false;
@@ -733,6 +736,61 @@ export function createCodex() {
         renderWorkspace();
       }
       toast('Could not save checkmark', { sub: String((e && e.message) || e), tone: 'coral' });
+    }
+  }
+
+  function marksList() {
+    return (art && Array.isArray(art.page_marks)) ? art.page_marks : [];
+  }
+  function markKeys() {
+    return new Set(marksList().map((m) => m.key));
+  }
+  function jumpToMark(m) {
+    if (!m || !art) return;
+    if (m.block_id) { jumpToBlock(m.block_id); return; }
+    jumpToCell({ cellIndex: m.cell_index, filePath: m.file || '' });
+  }
+  async function toggleMark(spec = {}) {
+    if (!art) return;
+    const prev = JSON.parse(JSON.stringify(marksList()));
+    const key = spec.key || (spec.block_id ? `blk:${spec.block_id}` : (spec.cell_index != null && !isRepo() ? `cell:${spec.cell_index}` : (spec.file ? `file:${spec.file}` : `cell:${spec.cell_index}`)));
+    const exists = prev.some((m) => m.key === key);
+    const want = spec.marked === undefined || spec.marked === null ? !exists : !!spec.marked;
+    let next = prev.filter((m) => m.key !== key);
+    if (want) {
+      next.unshift({
+        key,
+        cell_index: spec.cell_index ?? null,
+        page: spec.page ?? null,
+        file: spec.file || '',
+        block_id: spec.block_id || '',
+        label: spec.label || spec.block_id || (spec.file ? spec.file.split('/').pop() : `Cell ${spec.cell_index}`),
+        ts: Date.now() / 1000,
+      });
+    }
+    art.page_marks = next;
+    if (subView === 'see' && constellationInst && constellationInst.setMarks) {
+      constellationInst.setMarks(art.page_marks);
+    } else {
+      renderWorkspace();
+    }
+    try {
+      const res = await post(`/api/codex/${enc(art.id)}/mark`, { ...spec, key, marked: want });
+      if (res && Array.isArray(res.page_marks) && art) {
+        art.page_marks = res.page_marks;
+        if (subView === 'see' && constellationInst && constellationInst.setMarks) {
+          constellationInst.setMarks(art.page_marks);
+        }
+      }
+      toast(want ? `Page marked: ${(art.page_marks[0] && art.page_marks[0].label) || key}` : 'Page mark removed');
+    } catch (e) {
+      if (art) art.page_marks = prev;
+      if (subView === 'see' && constellationInst && constellationInst.setMarks) {
+        constellationInst.setMarks(prev);
+      } else {
+        renderWorkspace();
+      }
+      toast('Could not save page mark', { sub: String((e && e.message) || e), tone: 'coral' });
     }
   }
 
@@ -974,10 +1032,41 @@ export function createCodex() {
     const nRel = (art.relations || []).length;
     const nNotes = (art.notes || []).length;
     const seenNow = seenSets();
+    const curMarks = marksList();
     const totalTrack = (art.blocks || []).length || (doc.cells || []).length;
     const doneTrack = (art.blocks || []).length
       ? (art.blocks || []).filter((b) => seenNow.blocks.has(b.id)).length
       : (doc.cells || []).filter((c) => seenNow.cells.has(Number(c.index))).length;
+    let markControl = null;
+    if (curMarks.length) {
+      const topM = curMarks[0];
+      if (curMarks.length === 1) {
+        markControl = h('button.cx-mark-pill', {
+          title: `Jump to page mark: ${topM.label}`,
+          onclick: () => jumpToMark(topM),
+        }, icon('bookmark', 12), h('span', null, topM.label));
+      } else {
+        const pop = h('div.cx-mark-pop', { hidden: true });
+        for (const m of curMarks) {
+          pop.appendChild(h('div.cx-mark-pop-row', null,
+            h('button.cx-mark-pop-go', { onclick: () => { pop.hidden = true; jumpToMark(m); } },
+              icon('bookmark', 12), h('span', null, m.label)),
+            h('button.cx-mark-pop-x', { title: 'Remove mark', onclick: (e) => { e.stopPropagation(); toggleMark({ key: m.key, marked: false }); } }, icon('x', 11))));
+        }
+        const wrapM = h('div.cx-mark-wrap', null,
+          h('button.cx-mark-pill', {
+            title: `Jump to latest page mark (${topM.label})`,
+            onclick: () => jumpToMark(topM),
+          }, icon('bookmark', 12), h('span', null, topM.label)),
+          h('button.cx-mark-pill.more', {
+            title: `${curMarks.length} page marks — click to choose`,
+            onclick: (e) => { e.stopPropagation(); pop.hidden = !pop.hidden; },
+          }, `+${curMarks.length - 1} ▾`),
+          pop);
+        document.addEventListener('click', (e) => { if (!pop.hidden && !wrapM.contains(e.target)) pop.hidden = true; }, { once: false });
+        markControl = wrapM;
+      }
+    }
     workspace.classList.toggle('cx-clean', cleanCode);
     workspace.appendChild(h('div.cx-toolbar', null,
       h('div.cx-tabs', null,
@@ -987,6 +1076,7 @@ export function createCodex() {
         viewBtn('see', 'SeeEverything'),
         viewBtn('ideas', `Ideas · ${nNotes}`)),
       h('div.cx-toolbar-g', null,
+        markControl,
         totalTrack > 0 && doneTrack > 0 ? h('span', {
           class: 'cx-done-summary' + (doneTrack >= totalTrack ? ' all' : ''),
           title: `${doneTrack} of ${totalTrack} ${(art.blocks || []).length ? 'blocks' : 'cells'} marked done`,
@@ -1327,6 +1417,7 @@ export function createCodex() {
         onJumpBlock: (bid) => jumpToBlock(bid),
         onJumpCell: (info) => jumpToCell(info),
         onToggleSeen: (spec) => toggleSeen(spec),
+        onToggleMark: (spec) => toggleMark(spec),
         onAddIdea: (b) => {
           const c = cellOf(b.cell_index);
           const fp = fileOfCell(c);
@@ -1381,6 +1472,7 @@ export function createCodex() {
       const side = h('aside.cx-side');
       side.appendChild(h('div.cx-side-h', null, `Files · ${files.length}`));
       const seenR = seenSets();
+      const mksR = markKeys();
       let lastDir = null;
       for (const f of shown) {
         const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
@@ -1390,18 +1482,24 @@ export function createCodex() {
         const nb = fBlks.length;
         const doneBlks = fBlks.filter((b) => seenR.blocks.has(b.id)).length;
         const fDone = seenR.files.has(f.path) || (nb > 0 && doneBlks === nb) || (nb === 0 && cells.length > 0 && cells.every((c) => seenR.cells.has(Number(c.index))));
+        const fMarked = mksR.has(`file:${f.path}`) || fBlks.some((b) => mksR.has(`blk:${b.id}`));
         const explain = cells.some((c) => c.explain);
         const isOpen = f.path === openFile;
-        side.appendChild(h('button', { class: 'cx-file' + (isOpen ? ' on' : '') + (fDone ? ' is-done' : ''), onclick: () => { openFile = f.path; renderBody(); mainCol.scrollTo({ top: bodyHost.offsetTop - 80, behavior: 'smooth' }); } },
+        side.appendChild(h('button', { class: 'cx-file' + (isOpen ? ' on' : '') + (fDone ? ' is-done' : '') + (fMarked ? ' is-marked' : ''), onclick: () => { openFile = f.path; renderBody(); mainCol.scrollTo({ top: bodyHost.offsetTop - 80, behavior: 'smooth' }); } },
           fDone ? h('span.cx-done-dot', { title: 'Seen / done' }, icon('check', 10)) : h('span.cx-ldot', { style: { background: hueOf(LANG_HUE[f.lang] || 'sky') } }),
           h('span.cx-file-n', null, f.path.split('/').pop()),
+          fMarked ? h('span.cx-mark-dot', { title: 'Page marked' }, icon('bookmark', 10)) : null,
           explain ? h('span.cx-file-b.lines', { title: 'Explained line by line' }, 'lines') : null,
           h('span.cx-file-c', null, doneBlks > 0 && !fDone ? `${doneBlks}/${nb}` : (nb ? `${nb}` : ''))));
         if (isOpen) {
           for (const c of cells) for (const b of blocksByCell.get(c.index) || []) {
             const bDone = seenR.blocks.has(b.id);
-            side.appendChild(h('button', { class: 'cx-blk-jump' + (bDone ? ' is-done' : ''), style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
-              bDone ? h('span.cx-done-dot', { title: 'Done' }, icon('check', 9)) : h('span.cx-bdot'), h('span.cx-bid', null, b.id), h('span.cx-bt', null, b.title)));
+            const bMarked = mksR.has(`blk:${b.id}`);
+            side.appendChild(h('button', { class: 'cx-blk-jump' + (bDone ? ' is-done' : '') + (bMarked ? ' is-marked' : ''), style: { '--h': hueOf(b.hue) }, onclick: () => jumpToBlock(b.id) },
+              bDone ? h('span.cx-done-dot', { title: 'Done' }, icon('check', 9)) : h('span.cx-bdot'),
+              h('span.cx-bid', null, b.id),
+              h('span.cx-bt', null, b.title),
+              bMarked ? h('span.cx-mark-dot', { title: 'Page marked' }, icon('bookmark', 10)) : null));
           }
         }
       }
@@ -1445,7 +1543,8 @@ export function createCodex() {
       const fileLinks = (art.relations || []).filter((r) => fileBlockIds.has(r.from) || fileBlockIds.has(r.to)).length;
       const fileDoneBlocks = fileBlocks.filter((b) => seenR.blocks.has(b.id)).length;
       const openFileDone = seenR.files.has(openFile) || (fileBlocks.length > 0 && fileDoneBlocks === fileBlocks.length) || (fileBlocks.length === 0 && cells.length > 0 && cells.every((c) => seenR.cells.has(Number(c.index))));
-      main.appendChild(h('div', { class: 'cx-file-hd' + (openFileDone ? ' is-done' : '') },
+      const openFileMarked = mksR.has(`file:${openFile}`);
+      main.appendChild(h('div', { class: 'cx-file-hd' + (openFileDone ? ' is-done' : '') + (openFileMarked ? ' is-marked' : '') },
         h('div.cx-crumbs', null, ...String(openFile || '').split('/').map((p, i, a) => h('span', { class: i === a.length - 1 ? 'last' : '' }, p))),
         h('div.cx-file-meta', null,
           h('span.cx-blk-span', null, `${fmtN(lines)} lines · ${fmeta.lang || ''}`),
@@ -1454,6 +1553,11 @@ export function createCodex() {
             title: openFileDone ? 'Marked done — click to uncheck this file' : 'Mark this file as seen / done',
             onclick: () => toggleSeen({ file: openFile, done: !openFileDone }),
           }, icon('check', 12), h('span', null, openFileDone ? 'Done' : fileDoneBlocks > 0 ? `${fileDoneBlocks}/${fileBlocks.length}` : 'Done')),
+          h('button', {
+            class: 'cx-mark-btn-pill' + (openFileMarked ? ' on' : ''),
+            title: openFileMarked ? 'Page marked — click to remove mark' : 'Page mark this file so you can jump back here',
+            onclick: () => toggleMark({ file: openFile, cell_index: cells[0] ? cells[0].index : null, label: openFile.split('/').pop() }),
+          }, icon('bookmark', 12), h('span', null, openFileMarked ? 'Marked' : 'Page mark')),
           h('button.cx-see-btn', {
             title: fileBlocks.length
               ? `Jump directly to ${openFile} in SeeEverything (${fileBlocks.length} blocks · ${fileLinks} dependency links)`
@@ -1556,9 +1660,11 @@ export function createCodex() {
       const cellLinks = (art.relations || []).filter((r) => cellBlockIds.has(r.from) || cellBlockIds.has(r.to)).length;
       const cellFilePath = fileOfCell(cell);
       const seenCell = seenSets();
+      const mksCell = markKeys();
       const cDoneBlks = cBlocks.filter((b) => seenCell.blocks.has(b.id)).length;
       const cellDone = seenCell.cells.has(Number(cell.index)) || (cBlocks.length > 0 && cDoneBlks === cBlocks.length);
-      const card = h('article', { class: 'cx-cell' + (cellDone ? ' is-done' : ''), id: 'cx-cell-' + cell.index, 'data-cell-index': String(cell.index) },
+      const cellMarked = mksCell.has(`cell:${cell.index}`);
+      const card = h('article', { class: 'cx-cell' + (cellDone ? ' is-done' : '') + (cellMarked ? ' is-marked' : ''), id: 'cx-cell-' + cell.index, 'data-cell-index': String(cell.index) },
         withHead ? h('div.cx-cell-hd', null,
           h('div.cx-cell-left', null,
             h('button', {
@@ -1567,6 +1673,21 @@ export function createCodex() {
               'aria-pressed': String(cellDone),
               onclick: (e) => { e.stopPropagation(); toggleSeen({ cell_index: cell.index, done: !cellDone }); },
             }, icon('check', 12)),
+            h('button', {
+              class: 'cx-mark-btn' + (cellMarked ? ' on' : ''),
+              title: cellMarked ? `Page marked (${cell.label}) — click to remove mark` : `Page mark ${cell.label}${cell.page_start ? ' · p.' + cell.page_start : ''} to return here`,
+              'aria-pressed': String(cellMarked),
+              onclick: (e) => {
+                e.stopPropagation();
+                toggleMark({
+                  key: `cell:${cell.index}`,
+                  cell_index: cell.index,
+                  page: cell.page_start ?? null,
+                  file: cellFilePath,
+                  label: `${local ? cell.label.split(' · ').pop() : cell.label}${cell.page_start && !local ? ' · p.' + cell.page_start : ''}`,
+                });
+              },
+            }, icon('bookmark', 12)),
             h('span.cx-pill', null, local ? cell.label.split(' · ').pop() : cell.label),
             h('span.cx-cell-title', null, cell.title),
             cDoneBlks > 0 && !cellDone ? h('span.cx-done-frac', null, `${cDoneBlks}/${cBlocks.length}`) : null),
@@ -1628,6 +1749,7 @@ export function createCodex() {
       }
       paintCard();
       const blkDone = seenSets().blocks.has(b.id);
+      const blkMarked = markKeys().has(`blk:${b.id}`);
       const doneBtn = h('button', {
         class: 'cx-done-chk sm' + (blkDone ? ' on' : ''),
         title: blkDone ? `${b.id} marked done — click to uncheck` : `Mark ${b.id} (${b.title}) as seen / done`,
@@ -1637,6 +1759,15 @@ export function createCodex() {
           toggleSeen({ block_id: b.id, done: !blkDone });
         },
       }, icon('check', 11));
+      const markBlkBtn = h('button', {
+        class: 'cx-mark-btn sm' + (blkMarked ? ' on' : ''),
+        title: blkMarked ? `Page marked (${b.id}) — click to remove mark` : `Page mark ${b.id} (${b.title})`,
+        'aria-pressed': String(blkMarked),
+        onclick: (e) => {
+          e.stopPropagation();
+          toggleMark({ key: `blk:${b.id}`, block_id: b.id, cell_index: b.cell_index, file: filePath || '', label: `${b.id} ${b.title}` });
+        },
+      }, icon('bookmark', 11));
       const mapBtn = h('button.cx-blk-map', {
         title: `Open ${b.id} (${b.title}) directly in SeeEverything to trace its dependencies`,
         onclick: (e) => {
@@ -1655,9 +1786,10 @@ export function createCodex() {
           });
         },
       }, blkNotes.length ? `+ Idea (${blkNotes.length})` : '+ Idea');
-      return h('div', { class: 'cx-blk-banner' + (blkDone ? ' is-done' : ''), id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
+      return h('div', { class: 'cx-blk-banner' + (blkDone ? ' is-done' : '') + (blkMarked ? ' is-marked' : ''), id: 'cx-blk-' + b.id, style: { '--h': hueOf(b.hue) } },
         h('div.cx-blk-row', null,
           doneBtn,
+          markBlkBtn,
           h('button.cx-blk-hd', { onclick: () => { if (openBlk.has(b.id)) openBlk.delete(b.id); else openBlk.add(b.id); paintCard(); } },
             tri,
             h('span.cx-pill', { style: { borderColor: hueOf(b.hue), color: hueOf(b.hue) } }, b.id),
