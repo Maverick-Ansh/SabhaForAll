@@ -179,6 +179,10 @@ class Hub:
                 asyncio.get_running_loop().create_task(self.voice.ensure())
             if not self.cfg.demo:
                 self.drive.sync.pull_later()
+                if self.drive.sync.token():
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(asyncio.to_thread(self.study.refresh_cloud, False))
+                    loop.create_task(asyncio.to_thread(self.web_research.refresh_cloud, False))
         self.store.save_now()
 
     async def close(self) -> None:
@@ -478,7 +482,18 @@ async def forget_route(request):
 
 
 async def put_settings(request):
-    return web.json_response(_hub(request).settings.update(await _body(request)))
+    hub = _hub(request)
+    body = await _body(request)
+    out = hub.settings.update(body)
+    if "hf_token" in body and not hub.cfg.demo:
+        hub.drive.sync.reset_client()
+        if hub.drive.sync.token():
+            hub.drive.sync.pull_later()
+            loop = asyncio.get_running_loop()
+            loop.create_task(asyncio.to_thread(hub.codex.refresh_cloud, True))
+            loop.create_task(asyncio.to_thread(hub.study.refresh_cloud, True))
+            loop.create_task(asyncio.to_thread(hub.web_research.refresh_cloud, True))
+    return web.json_response(out)
 
 
 async def get_taste(request):

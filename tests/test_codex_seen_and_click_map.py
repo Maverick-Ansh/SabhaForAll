@@ -108,7 +108,29 @@ def test_constellation_click_only_source() -> None:
     assert "onToggleSeen" in src
 
 
+def test_colab_secret_not_blocked_by_kaggle_dir() -> None:
+    import types
+    import unittest.mock as mock
+    import sabha.box as box
+
+    fake_userdata = types.ModuleType("google.colab.userdata")
+    fake_userdata.get = lambda name: "hf_test_colab_secret_123" if name == "HF_TOKEN" else ""
+    fake_colab = types.ModuleType("google.colab")
+    fake_colab.userdata = fake_userdata
+    fake_google = types.ModuleType("google")
+    fake_google.colab = fake_colab
+
+    env_clean = {k: v for k, v in os.environ.items() if not k.startswith(("KAGGLE_", "HF_TOKEN", "SABHA_COLAB_SECRETS", "SABHA_MODE", "SABHA_JOIN"))}
+    env_clean["COLAB_RELEASE_TAG"] = "release-colab-test"
+    with mock.patch.dict(os.environ, env_clean, clear=True), \
+         mock.patch("os.path.isdir", side_effect=lambda p: p in ("/kaggle", "/kaggle/working", "/content/sample_data")), \
+         mock.patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab, "google.colab.userdata": fake_userdata}):
+        assert not box._is_kaggle(), "Colab runtime with /kaggle dir must not be misclassified as Kaggle"
+        assert box.secret("HF_TOKEN") == "hf_test_colab_secret_123"
+
+
 if __name__ == "__main__":
     test_seen_cascade_reconcile_and_persist()
     test_constellation_click_only_source()
+    test_colab_secret_not_blocked_by_kaggle_dir()
     print("ALL PASS: test_codex_seen_and_click_map")

@@ -155,10 +155,31 @@ export function createCodex() {
   const intakeCard = h('div.cx-intake', null, srcSeg, ghPanel, filePanel, pastePanel, seatRow, goRow);
   const jobsBar = h('div.cx-jobs.scroll');
   const railTitleCnt = h('span.cx-rcnt.mono', null, '0');
+  const syncRailBtn = h('button.btn.ghost.sm.icon', {
+    title: 'Sync saved analyses from Hugging Face cloud archive',
+    onclick: async () => {
+      syncRailBtn.disabled = true;
+      try {
+        const res = await post('/api/codex/sync');
+        jobs = res.jobs || jobs;
+        renderJobsBar();
+        const cnt = (res.cloud && res.cloud.count) || 0;
+        if (res.cloud && res.cloud.error) toast('HF sync warning', { sub: res.cloud.error, tone: 'coral' });
+        else if (res.cloud && !res.cloud.has_token) toast('Add HF_TOKEN in Profile or Colab Secrets for cloud history');
+        else toast(cnt ? `Synced ${cnt} analysis${cnt === 1 ? '' : 'es'} from HF` : 'HF archive up to date');
+        if (!selectedId && jobs.length) await loadJob(jobs[0].id);
+      } catch (e) {
+        toast('Could not sync HF archive', { sub: String((e && e.message) || e), tone: 'coral' });
+      } finally {
+        syncRailBtn.disabled = false;
+      }
+    },
+  }, icon('refresh', 13));
   const rail = h('aside.cx-rail', null,
     h('div.cx-rail-h', null,
       h('span.micro', null, 'Analyses'),
       railTitleCnt,
+      syncRailBtn,
       h('button.btn.ghost.sm.icon', {
         title: 'Analyze a new repo or file',
         onclick: () => { mainCol.scrollTo({ top: 0, behavior: 'smooth' }); ghIn.focus(); if (narrow()) setRail(false); },
@@ -539,9 +560,14 @@ export function createCodex() {
     for (const j of jobs) {
       const done = j.counts ? j.counts.lines_done : 0, tot = j.counts ? j.counts.lines_total : 0;
       const nNotes = (j.counts && j.counts.notes) || 0;
+      const nSeen = (j.counts && j.counts.seen_blocks) || 0;
+      const nBlk = (j.counts && j.counts.blocks) || 0;
       const meta = (j.source_type === 'repo'
         ? `${j.files || 0} files${tot ? ` · ${done}/${tot} LOC` : ''}`
-        : `${done}/${tot} LOC`) + (nNotes ? ` · ${nNotes} idea${nNotes > 1 ? 's' : ''}` : '');
+        : `${done}/${tot} LOC`)
+        + (nSeen ? ` · ✓ ${nSeen}${nBlk ? '/' + nBlk : ''}` : '')
+        + (nNotes ? ` · ${nNotes} idea${nNotes > 1 ? 's' : ''}` : '')
+        + (j.in_cloud && !j.on_box ? ' · HF' : '');
       let armed = false;
       let armTimer = 0;
       const delBtn = h('button.cx-jdel', {

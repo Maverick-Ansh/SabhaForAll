@@ -667,11 +667,18 @@ class HFSync:
         self.state = {"linked": False, "repo": "", "error": "", "pushing": [], "last": 0.0}
         self.lock = threading.Lock()
         self._api = None
+        self._api_token = ""
         self.sent: dict[str, str] = {}  # mirror(): repo path -> signature of what was last copied there
 
     def token(self) -> str:
         s = self.drive.settings
         return (s.get("hf_token") if s else "") or os.environ.get("HF_TOKEN", "")
+
+    def reset_client(self) -> None:
+        self._api = None
+        self._api_token = ""
+        self.state["linked"] = False
+        self.state["error"] = ""
 
     def repo(self) -> str:
         s = self.drive.settings
@@ -682,11 +689,14 @@ class HFSync:
         return f"{api.whoami()['name']}/sabha-drive" if api else ""
 
     def api(self):
-        if not self.token():
+        tok = self.token()
+        if not tok:
             return None
-        if self._api is None:
+        if self._api is None or self._api_token != tok:
             HfApi, _, _ = _hf_symbols()
-            self._api = HfApi(token=self.token())
+            self._api = HfApi(token=tok)
+            self._api_token = tok
+            self.state["linked"] = False
         return self._api
 
     def status(self) -> dict:

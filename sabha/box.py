@@ -274,21 +274,26 @@ def box_env() -> dict:
     return env
 
 
+def _is_kaggle() -> bool:
+    """True only on an actual Kaggle runtime (Google Colab containers also ship an empty /kaggle dir)."""
+    if any(k.startswith("KAGGLE_") for k in os.environ) or os.environ.get("KAGGLE_KERNEL_RUN_TYPE"):
+        return True
+    return os.path.isdir("/kaggle/working") and not _in_colab()
+
+
 def secret(name: str) -> str:
     """An optional value: environment first, then Kaggle Secrets, then Colab secrets. Never raises."""
     v = (os.environ.get(name) or "").strip()
     if v:
         return v
-    try:
-        from kaggle_secrets import UserSecretsClient  # type: ignore
-        return (UserSecretsClient().get_secret(name) or "").strip()
-    except Exception:
-        pass
-    # A Kaggle box opened through a Colab tab also has google.colab, and there every userdata.get of a name the owner
-    # never set pops a "Secrets Access" dialog that blocks the cell (one per optional secret). On Kaggle the secrets
-    # live in Kaggle only; on Colab worker nodes secrets are never needed. SABHA_COLAB_SECRETS=0 turns lookup off.
-    if (os.path.isdir("/kaggle") or os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
-            or os.environ.get("SABHA_COLAB_SECRETS") == "0" or box_mode() == "worker"):
+    if _is_kaggle():
+        try:
+            from kaggle_secrets import UserSecretsClient  # type: ignore
+            return (UserSecretsClient().get_secret(name) or "").strip()
+        except Exception:
+            return ""
+    # On Colab worker nodes secrets are never needed. SABHA_COLAB_SECRETS=0 turns lookup off.
+    if os.environ.get("SABHA_COLAB_SECRETS") == "0" or box_mode() == "worker":
         return ""
     try:
         from google.colab import userdata  # type: ignore
@@ -299,18 +304,20 @@ def secret(name: str) -> str:
 
 def import_secrets() -> list[str]:
     """Copy optional secrets into empty fields of settings.json. Returns the names that were filled."""
-    # Each lookup in Colab pops a "Secrets access" dialog, and a secret the owner never set stays empty, so without
-    # this every run of the cell asked ~20 times (seen on a real box). Look each name up once per box session;
-    # SABHA_RECHECK_SECRETS=1 looks again (after adding a secret).
+    # Each lookup in Colab can check userdata; cache empty optional lookups once per box session so
+    # re-running Cell 1 stays fast. Always re-check HF_TOKEN if hf_token is still empty so cloud history
+    # auto-hydrates as soon as HF_TOKEN is enabled in Colab/Kaggle secrets.
     checked_p = os.path.join(RUN, "secrets_checked.json")
     checked = set() if os.environ.get("SABHA_RECHECK_SECRETS") == "1" else set(read_json(checked_p, []) or [])
     tried = []
 
     def secret_once(name: str) -> str:
-        if name in checked and not os.environ.get(name):
+        if name in checked and name != "HF_TOKEN" and not os.environ.get(name):
             return ""
-        tried.append(name)
-        return secret(name)
+        v = secret(name)
+        if name != "HF_TOKEN" or v:
+            tried.append(name)
+        return v
     cur = read_json(SETTINGS, {}) or {}
     got = []
     for name, field in SECRET_NAMES.items():

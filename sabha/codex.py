@@ -867,9 +867,15 @@ class CodexManager:
             for r in rows:
                 if isinstance(r, dict) and r.get("id"):
                     next_map[r["id"]] = {**r, "in_cloud": True}
+            changed = set(next_map.keys()) != set(self._remote.keys())
             self._remote = next_map
             self._remote_ts = time.time()
             self._remote_err = ""
+            if changed or next_map:
+                try:
+                    self.hub.bus.emit("codex.updated", {"cloud_count": len(next_map)}, ephemeral=True)
+                except Exception:
+                    pass
         except Exception as e:
             self._remote_err = str(e)[:220]
             log.warning("codex cloud refresh: %s", e)
@@ -3187,7 +3193,7 @@ def add_routes(router, hub_of, body_of) -> None:
 
     async def codex_list(request):
         mgr = cx(request)
-        if mgr._remote_ts == 0 and mgr._sync_token() and not mgr.hub.cfg.demo:
+        if (mgr._remote_ts == 0 or (not mgr._remote and time.time() - mgr._remote_ts > 20)) and mgr._sync_token() and not mgr.hub.cfg.demo:
             await asyncio.to_thread(mgr.refresh_cloud, False)
         return web.json_response(mgr.list())
 
@@ -3266,8 +3272,20 @@ def add_routes(router, hub_of, body_of) -> None:
 
     async def archive_get(request):
         mgr = cx(request)
-        if mgr._remote_ts == 0 and mgr._sync_token() and not mgr.hub.cfg.demo:
-            await asyncio.to_thread(mgr.refresh_cloud, False)
+        hub = hub_of(request)
+        if mgr._sync_token() and not mgr.hub.cfg.demo:
+            if mgr._remote_ts == 0:
+                await asyncio.to_thread(mgr.refresh_cloud, False)
+            if getattr(hub.study, "_remote_ts", 0) == 0:
+                try:
+                    await asyncio.to_thread(hub.study.refresh_cloud, False)
+                except Exception:
+                    pass
+            if getattr(hub.web_research, "_remote_ts", 0) == 0:
+                try:
+                    await asyncio.to_thread(hub.web_research.refresh_cloud, False)
+                except Exception:
+                    pass
         return web.json_response(await asyncio.to_thread(mgr.archive_overview))
 
     async def archive_sync(request):
