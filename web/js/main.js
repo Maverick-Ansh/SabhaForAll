@@ -79,7 +79,8 @@ function setMode(next) {
   topbar.setMode(mode);
   try { localStorage.setItem('sabha.mode', mode); } catch { /* ignore */ }
   const deskLink = mode === 'desk' && /^#\/desk\/dj_[a-z0-9]+(?:\/guide)?$/i.test(location.hash);
-  if (!deskLink && location.hash !== '#/' + mode) history.replaceState(null, '', '#/' + mode);
+  const codexLink = mode === 'codex' && /^#\/codex\/[^/]+\/see(?:\/(?:cell|block)\/[^/?#]+)?$/i.test(location.hash);
+  if (!deskLink && !codexLink && location.hash !== '#/' + mode) history.replaceState(null, '', '#/' + mode);
   const inEl = views[mode].el;
   if (prev) {
     const outEl = views[prev].el;
@@ -95,6 +96,7 @@ const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|
 addEventListener('hashchange', () => {
   const m = modeFromHash();
   if (m === 'desk' && mode === 'desk') views.desk.setActive(true);
+  else if (m === 'codex' && mode === 'codex') views.codex.setActive(true);
   else if (m) setMode(m);
 });
 

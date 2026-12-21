@@ -32,6 +32,7 @@ export function createCodex() {
   let art = null;
   let subView = 'code'; // code | overview | relations | see | ideas
   let constellationInst = null;
+  let pendingSeeFocus = null; // { cellIndex, filePath, blockId } passed directly into SeeEverything
   let search = '';
   let cleanCode = store('sabha.codex.clean') === true;
   let ideaDraft = null;   // { key, scope, file, line_start, line_end, global_line, block_id, label }
@@ -588,6 +589,7 @@ export function createCodex() {
     subView = 'code';
     openBlk.add(bid);
     if (b && isRepo()) openFile = fileOfCell(cellOf(b.cell_index));
+    if (location.hash.startsWith('#/codex/')) history.replaceState(null, '', '#/codex');
     renderWorkspace();
     requestAnimationFrame(() => {
       const target = document.getElementById('cx-blk-' + bid);
@@ -597,6 +599,91 @@ export function createCodex() {
         setTimeout(() => target.classList.remove('flash'), 1400);
       }
     });
+  }
+
+  function jumpToCell({ cellIndex, filePath } = {}) {
+    hideSee();
+    subView = 'code';
+    const c = cellIndex != null ? cellOf(Number(cellIndex)) : null;
+    const fp = filePath || fileOfCell(c);
+    if (isRepo() && fp) openFile = fp;
+    if (location.hash.startsWith('#/codex/')) history.replaceState(null, '', '#/codex');
+    renderWorkspace();
+    requestAnimationFrame(() => {
+      const target = (cellIndex != null && document.getElementById('cx-cell-' + cellIndex))
+        || workspace.querySelector('.cx-file-hd, .cx-cell');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        target.classList.add('cx-flash');
+        setTimeout(() => target.classList.remove('cx-flash'), 1800);
+      }
+    });
+  }
+
+  function openInSee(spec = {}) {
+    if (!art) return;
+    if (!(art.blocks || []).length) {
+      toast('SeeEverything lights up once Rachana brackets the first blocks');
+      return;
+    }
+    const cidx = spec.cellIndex ?? spec.cell_index ?? null;
+    const bid = spec.blockId || spec.block_id || '';
+    const fp = spec.filePath || spec.file || '';
+    if (cidx != null && !bid) {
+      const hasBlocks = (art.blocks || []).some((b) => b.cell_index === Number(cidx))
+        || (fp && (art.blocks || []).some((b) => (b.cell_label || '').split(' · ')[0] === fp));
+      if (!hasBlocks) {
+        toast('No blocks mapped for this cell yet — opening full map');
+      }
+    }
+    const targetSpec = { cellIndex: cidx, filePath: fp, blockId: bid };
+    const hashTarget = bid
+      ? `#/codex/${enc(art.id)}/see/block/${enc(bid)}`
+      : (cidx != null ? `#/codex/${enc(art.id)}/see/cell/${enc(String(cidx))}` : `#/codex/${enc(art.id)}/see`);
+    history.replaceState(null, '', hashTarget);
+    if (subView === 'see' && constellationInst && constellationInst.focusTarget) {
+      constellationInst.focusTarget(targetSpec);
+      return;
+    }
+    pendingSeeFocus = targetSpec;
+    subView = 'see';
+    renderWorkspace();
+    requestAnimationFrame(() => {
+      const st = workspace.querySelector('.se-wrap');
+      if (st) st.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+
+  function parseCodexHash() {
+    const m = location.hash.match(/^#\/codex\/([^/]+)\/see(?:\/(cell|block)\/([^/?#]+))?/i);
+    if (!m) return null;
+    return {
+      jobId: decodeURIComponent(m[1]),
+      kind: m[2] ? m[2].toLowerCase() : '',
+      target: m[3] ? decodeURIComponent(m[3]) : '',
+    };
+  }
+
+  async function applyHashRoute() {
+    const hRoute = parseCodexHash();
+    if (!hRoute) return false;
+    if (!art || art.id !== hRoute.jobId) {
+      await loadJob(hRoute.jobId);
+    }
+    if (!art || art.id !== hRoute.jobId) return false;
+    const spec = hRoute.kind === 'block'
+      ? { blockId: hRoute.target }
+      : hRoute.kind === 'cell'
+        ? { cellIndex: Number(hRoute.target) }
+        : {};
+    if (subView === 'see' && constellationInst && constellationInst.focusTarget) {
+      constellationInst.focusTarget(spec);
+    } else {
+      pendingSeeFocus = (spec.blockId || spec.cellIndex != null) ? spec : null;
+      subView = 'see';
+      renderWorkspace();
+    }
+    return true;
   }
 
   function openArtifactUrl(path) {
@@ -657,7 +744,14 @@ export function createCodex() {
         else renderBody();
       },
     });
-    const viewBtn = (id, label) => h('button', { class: 'cx-tab' + (subView === id ? ' on' : ''), onclick: () => { subView = id; renderWorkspace(); } }, label);
+    const viewBtn = (id, label) => h('button', {
+      class: 'cx-tab' + (subView === id ? ' on' : ''),
+      onclick: () => {
+        if (id !== 'see' && location.hash.startsWith('#/codex/')) history.replaceState(null, '', '#/codex');
+        subView = id;
+        renderWorkspace();
+      },
+    }, label);
     const actions = [];
     if (art.status === 'running' || art.status === 'queued') {
       actions.push(h('button.btn.ghost.sm', { onclick: async () => { await post(`/api/codex/${enc(art.id)}/stop`); await loadJob(art.id); } }, icon('stop', 13), 'Pause'));
@@ -1052,10 +1146,14 @@ export function createCodex() {
       if (!(art.blocks || []).length) {
         return h('div.cx-empty', null, 'The map lights up as soon as Rachana brackets the first blocks.');
       }
+      const focusNow = pendingSeeFocus;
+      pendingSeeFocus = null;
       constellationInst = createConstellation({
         art,
         search,
+        initialFocus: focusNow,
         onJumpBlock: (bid) => jumpToBlock(bid),
+        onJumpCell: (info) => jumpToCell(info),
         onAddIdea: (b) => {
           const c = cellOf(b.cell_index);
           const fp = fileOfCell(c);
@@ -1164,10 +1262,19 @@ export function createCodex() {
       if (skipped.length) {
         main.appendChild(h('div.cx-note', null, `${skipped.length} picked file${skipped.length > 1 ? 's' : ''} could not be read as text (binary/minified): ${skipped.slice(0, 6).join(', ')}${skipped.length > 6 ? '…' : ''}`));
       }
+      const fileBlocks = cells.flatMap((c) => blocksByCell.get(c.index) || []);
+      const fileBlockIds = new Set(fileBlocks.map((b) => b.id));
+      const fileLinks = (art.relations || []).filter((r) => fileBlockIds.has(r.from) || fileBlockIds.has(r.to)).length;
       main.appendChild(h('div.cx-file-hd', null,
         h('div.cx-crumbs', null, ...String(openFile || '').split('/').map((p, i, a) => h('span', { class: i === a.length - 1 ? 'last' : '' }, p))),
         h('div.cx-file-meta', null,
           h('span.cx-blk-span', null, `${fmtN(lines)} lines · ${fmeta.lang || ''}`),
+          h('button.cx-see-btn', {
+            title: fileBlocks.length
+              ? `Jump directly to ${openFile} in SeeEverything (${fileBlocks.length} blocks · ${fileLinks} dependency links)`
+              : 'Open this file in SeeEverything',
+            onclick: () => openInSee({ filePath: openFile, cellIndex: cells[0] ? cells[0].index : null }),
+          }, icon('orbit', 13), h('span', null, 'SeeEverything'), fileLinks ? h('em', null, `${fileLinks}`) : null),
           h('button.btn.ghost.sm', {
             title: 'Write an idea or change note for this file',
             onclick: () => openIdeaComposer({ key: fileKey, scope: 'file', file: openFile, label: openFile }),
@@ -1253,11 +1360,20 @@ export function createCodex() {
         const match = qq && (ln.text.toLowerCase().includes(qq) || (ex && (ex.detail || '').toLowerCase().includes(qq)));
         codeArea.appendChild(renderLocRow(ln, blockForLine(ln.n), ex, ln.text.trim().length > 0, match, off, cell.explain !== false, fileOfCell(cell)));
       }
-      const card = h('article.cx-cell', null,
+      const cellBlockIds = new Set(cBlocks.map((b) => b.id));
+      const cellLinks = (art.relations || []).filter((r) => cellBlockIds.has(r.from) || cellBlockIds.has(r.to)).length;
+      const cellFilePath = fileOfCell(cell);
+      const card = h('article.cx-cell', { id: 'cx-cell-' + cell.index, 'data-cell-index': String(cell.index) },
         withHead ? h('div.cx-cell-hd', null,
           h('div.cx-cell-left', null, h('span.cx-pill', null, local ? cell.label.split(' · ').pop() : cell.label), h('span.cx-cell-title', null, cell.title)),
           h('div.cx-cell-right', null,
             h('span.cx-blk-span', null, local ? `${cell.lines.length} lines` : `L${cell.start_line}–L${cell.end_line} · p.${cell.page_start}`),
+            h('button.cx-see-btn', {
+              title: cBlocks.length
+                ? `Direct link to ${cell.label} in SeeEverything (${cBlocks.length} block${cBlocks.length === 1 ? '' : 's'} · ${cellLinks} dependency link${cellLinks === 1 ? '' : 's'})`
+                : `Open ${cell.label} in SeeEverything`,
+              onclick: () => openInSee({ cellIndex: cell.index, filePath: cellFilePath }),
+            }, icon('orbit', 13), h('span', null, 'SeeEverything'), cellLinks ? h('em', null, `${cellLinks}`) : null),
             cell.explain !== false ? h('button.btn.ghost.sm', {
               onclick: () => {
                 const anyOpen = cell.lines.some((l) => openLoc.has(l.n));
@@ -1307,6 +1423,13 @@ export function createCodex() {
           relEls.length ? h('div', { style: { marginTop: '8px' } }, h('div.cx-kv-k', null, 'Links'), h('div.cx-rels', null, relEls)) : null));
       }
       paintCard();
+      const mapBtn = h('button.cx-blk-map', {
+        title: `Open ${b.id} (${b.title}) directly in SeeEverything to trace its dependencies`,
+        onclick: (e) => {
+          e.stopPropagation();
+          openInSee({ blockId: b.id });
+        },
+      }, icon('orbit', 12), 'Map');
       const ideaBtn = h('button.cx-blk-idea', {
         title: `Write an idea for ${b.id} ${b.title}`,
         onclick: (e) => {
@@ -1326,6 +1449,7 @@ export function createCodex() {
             h('span.cx-blk-name', null, b.title),
             h('span.cx-blk-span', null, `L${b.start_line - off}–L${b.end_line - off}`),
             mb ? h('span.cx-pill.cx-blk-mb', null, mb.title) : null),
+          mapBtn,
           ideaBtn),
         cardHost,
         ...blkNotes.map((bn) => renderInlineNoteCard(bn)),
@@ -1410,7 +1534,7 @@ export function createCodex() {
     active = !!on;
     if (!active) hideSee();
     if (active) {
-      refreshList();
+      refreshList().then(() => applyHashRoute());
       if (subView === 'see' && art && !constellationInst) renderWorkspace();
     }
   }
@@ -1476,12 +1600,10 @@ export function createCodex() {
     if (!art) return false;
     const targetSub = loc.sub_view || loc.subView || 'code';
     if (targetSub === 'see') {
-      subView = 'see';
-      renderWorkspace();
-      if (loc.block_id || loc.blockId) {
-        const bid = loc.block_id || loc.blockId;
-        setTimeout(() => { if (constellationInst && constellationInst.flyToNode) constellationInst.flyToNode(bid); }, 180);
-      }
+      const bid = loc.block_id || loc.blockId || '';
+      const cidx = loc.cell_index ?? loc.cellIndex ?? null;
+      const fp = loc.file || loc.filePath || '';
+      openInSee({ blockId: bid, cellIndex: cidx, filePath: fp });
       return true;
     }
     if (['overview', 'relations', 'ideas'].includes(targetSub)) {

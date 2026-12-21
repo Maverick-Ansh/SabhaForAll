@@ -79,7 +79,7 @@ LAYOUT = os.path.join(RUN, "layout.json")  # which model serves which role on wh
 HUB_MARK = f"-m sabha --host 127.0.0.1 --port {PORT} "
 SUP_MARK = "box.py supervise"
 SESSION_S = 11.5 * 3600
-BEAT_S = 240
+BEAT_S = int(os.environ.get("SABHA_BEAT_S") or (60 if (any(k.startswith("COLAB_") for k in os.environ) or os.path.isdir("/content/sample_data")) else 240))
 SECRET_NAMES = {"TAVILY_API_KEY": "tavily_key", "HF_TOKEN": "hf_token", "BRAVE_API_KEY": "brave_key", "SERPER_API_KEY": "serper_key",
                 "SABHA_GIT_REPO": "git_repo", "SABHA_GIT_TOKEN": "git_token"}
 NOTIFY = os.path.join(DATA, "notify.json")
@@ -582,6 +582,76 @@ def start_hub() -> str:
     return link
 
 
+def _in_colab() -> bool:
+    return any(k.startswith("COLAB_") for k in os.environ) or os.path.isdir("/content/sample_data")
+
+
+def hw_status() -> str:
+    """Clean one-line hardware readout for both GPU and CPU/TPU runtimes (never fails on CPU)."""
+    g = gpus()
+    if g:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout.strip()
+            if out:
+                return out
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    # CPU / TPU readout from /proc (standard library only)
+    cores = os.cpu_count() or 1
+    load_s = ""
+    try:
+        la = open("/proc/loadavg", encoding="utf-8").read().split()[:3]
+        load_s = f" | load {' '.join(la)}"
+    except OSError:
+        pass
+    mem_s = ""
+    try:
+        mi = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                    mi[parts[0]] = int(parts[1]) / 2**20
+        if "MemTotal:" in mi:
+            used = max(0.0, mi["MemTotal:"] - mi.get("MemAvailable:", 0.0))
+            mem_s = f" | RAM {used:.1f}/{mi['MemTotal:']:.1f} GB"
+    except OSError:
+        pass
+    return f"CPU ({cores} cores){load_s}{mem_s}"
+
+
+def ensure_hub_alive(quiet: bool = False) -> str:
+    """Verify the hub & tunnel are still alive; if either died on CPU/GPU, revive them without touching models."""
+    hub_pid = find(HUB_MARK)
+    tunnel_dead = TUNNEL == "cloudflared" and bool(hub_pid) and not find("cloudflared tunnel")
+    hub_unresponsive = False
+    if hub_pid and not tunnel_dead:
+        try:
+            http_json("GET", f"http://127.0.0.1:{PORT}/api/boot", token=get_token(), timeout=5)
+        except Exception:
+            hub_unresponsive = True
+    if not hub_pid or tunnel_dead or hub_unresponsive:
+        reason = "hub stopped" if not hub_pid else ("tunnel dropped" if tunnel_dead else "hub unresponsive")
+        if not quiet:
+            say(f"[keepalive] {reason} — restarting hub & tunnel (models keep running)...")
+        if hub_pid:
+            kill_group(hub_pid, 4.0)
+        link = start_hub()
+        if link:
+            try:
+                with open(os.path.join(DATA, "link.txt"), "w", encoding="utf-8") as f:
+                    f.write(link + "\n")
+            except OSError:
+                pass
+            if not quiet:
+                say("[keepalive] Revived Sabha link: " + link)
+        return link
+    return hub_link()
+
+
 def status_line() -> str:
     b = read_json(BOOT, {}) or {}
     bits = []
@@ -593,8 +663,9 @@ def status_line() -> str:
         bits.append(f"{s.get('short') or s.get('id')}: {st}{mins}")
     if b.get("note"):
         bits.append(b["note"][:100])
+    tok = get_token()
     try:
-        r = http_json("GET", f"http://127.0.0.1:{PORT}/api/research", token=get_token(), timeout=6)
+        r = http_json("GET", f"http://127.0.0.1:{PORT}/api/research", token=tok, timeout=6)
         m = (r or {}).get("mission") or {}
         run = (r or {}).get("run") or {}
         if run.get("running") and m:
@@ -602,8 +673,179 @@ def status_line() -> str:
             bits.append(f"research: {st.get('cards', 0)} cards, {st.get('queued', 0)} queued")
     except Exception:
         if not find(HUB_MARK):
-            bits.append("HUB NOT RUNNING (run the cell again)")
+            bits.append("HUB NOT RUNNING (auto-restarting)")
+    try:
+        cx = http_json("GET", f"http://127.0.0.1:{PORT}/api/codex", token=tok, timeout=5)
+        active_cx = [j for j in ((cx or {}).get("jobs") or []) if j.get("status") in ("running", "queued")]
+        if active_cx:
+            j0 = active_cx[0]
+            c = j0.get("counts") or {}
+            bits.append(f"codex: {len(active_cx)} running ({c.get('lines_done', 0)}/{c.get('lines_total', 0)} LOC)")
+    except Exception:
+        pass
     return " | ".join(bits) or "starting"
+
+
+def install_colab_keepalive(interval_s: int | None = None) -> bool:
+    """Install a non-blocking official Colab frontend<->kernel heartbeat (Web Worker + WakeLock + invokeFunction).
+
+    Why this stops Colab CPU & GPU idle disconnects even after Cell 1 finishes:
+      - Registers `sabha.keepalive` in the Python kernel via `google.colab.output.register_callback`.
+      - Drives a 55 s ping from a Web Worker (resistant to Chrome background-tab timer throttling) that calls
+        `google.colab.kernel.invokeFunction('sabha.keepalive', [], {})`, generating real frontend<->kernel RPCs
+        without blocking the kernel so extra cells or MCP commands still run freely.
+      - Requests Screen Wake Lock when supported and updates a compact live status bar in place.
+    """
+    if not _in_colab() or os.environ.get("SABHA_COLAB_WIDGET", "1") == "0":
+        return False
+    try:
+        from google.colab import output as colab_output  # type: ignore
+        from IPython.display import HTML, display  # type: ignore
+    except Exception:
+        return False
+
+    beat_s = max(25, min(120, int(interval_s or os.environ.get("SABHA_COLAB_PING_S") or 55)))
+    state = {"beats": 0}
+
+    def _heartbeat():
+        state["beats"] += 1
+        # Self-heal hub/tunnel if dropped, every 2nd beat (~2 min)
+        link = ensure_hub_alive(quiet=True) if state["beats"] % 2 == 0 else (hub_link() or "")
+        return {
+            "beats": state["beats"],
+            "utc": time.strftime("%H:%M:%S UTC", time.gmtime()),
+            "hw": hw_status(),
+            "status": status_line(),
+            "link": link,
+        }
+
+    try:
+        colab_output.register_callback("sabha.keepalive", _heartbeat)
+    except Exception:
+        return False
+
+    init_hw = hw_status().replace("&", "&amp;").replace("<", "&lt;")
+    init_st = status_line().replace("&", "&amp;").replace("<", "&lt;")
+    init_link = (hub_link() or "").replace('"', "&quot;")
+    wid = f"sabha-ka-{os.getpid()}-{int(time.time())}"
+    html = f"""
+<div id="{wid}" style="font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;padding:10px 13px;border-radius:10px;border:1px solid #2b2b34;background:#0e0e13;color:#e8e8ee;margin:6px 0">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#3dd68c"></span>
+    <strong>Sabha Anti-Idle Keepalive Active</strong>
+    <span data-role="beat" style="color:#9c9ca8">every {beat_s}s · beat #0</span>
+    <span data-role="wl" style="margin-left:auto;font-size:11px;color:#9c9ca8"></span>
+  </div>
+  <div data-role="hw" style="color:#a78bfa;margin-top:4px">{init_hw}</div>
+  <div data-role="st" style="color:#d4d4dc;margin-top:2px">{init_st}</div>
+  <div style="margin-top:5px">Open Sabha: <a data-role="lnk" href="{init_link}" target="_blank" rel="noopener" style="color:#52a9ff;word-break:break-all">{init_link or '(starting...)'}</a></div>
+</div>
+<script>
+(() => {{
+  const root = document.getElementById("{wid}");
+  if (!root) return;
+  if (window.__sabhaKeepaliveStop) {{ try {{ window.__sabhaKeepaliveStop(); }} catch (e) {{}} }}
+  const q = (r) => root.querySelector('[data-role="' + r + '"]');
+  let inFlight = false, wakeLock = null, dead = false;
+
+  async function reqWakeLock() {{
+    try {{
+      if (!navigator.wakeLock || document.visibilityState !== 'visible') return;
+      wakeLock = await navigator.wakeLock.request('screen');
+      q('wl').textContent = 'wake-lock on';
+      wakeLock.addEventListener('release', () => {{ q('wl').textContent = ''; }});
+    }} catch (e) {{}}
+  }}
+  document.addEventListener('visibilitychange', () => {{ if (document.visibilityState === 'visible') reqWakeLock(); }});
+  reqWakeLock();
+
+  async function ping() {{
+    if (dead || inFlight) return;
+    if (!window.google || !google.colab || !google.colab.kernel) return;
+    inFlight = true;
+    try {{
+      const res = await google.colab.kernel.invokeFunction('sabha.keepalive', [], {{}});
+      const d = (res && res.data && res.data['application/json']) || {{}};
+      if (d.utc) q('beat').textContent = 'every {beat_s}s · beat #' + (d.beats || 0) + ' · ' + d.utc;
+      if (d.hw) q('hw').textContent = d.hw;
+      if (d.status) q('st').textContent = d.status;
+      if (d.link) {{ const a = q('lnk'); a.href = d.link; a.textContent = d.link; }}
+    }} catch (e) {{
+      q('beat').textContent = 'waiting for kernel... (' + new Date().toTimeString().slice(0, 8) + ')';
+    }} finally {{
+      inFlight = false;
+    }}
+  }}
+
+  // Web Worker timer avoids Chrome background-tab setInterval throttling
+  let worker = null, fallbackTimer = null;
+  try {{
+    const blob = new Blob(['setInterval(() => postMessage(1), {beat_s * 1000});'], {{ type: 'application/javascript' }});
+    worker = new Worker(URL.createObjectURL(blob));
+    worker.onmessage = () => ping();
+  }} catch (e) {{
+    fallbackTimer = setInterval(ping, {beat_s * 1000});
+  }}
+  setTimeout(ping, 4000);
+  window.__sabhaKeepaliveStop = () => {{
+    dead = true;
+    if (worker) {{ worker.terminate(); worker = null; }}
+    if (fallbackTimer) {{ clearInterval(fallbackTimer); fallbackTimer = null; }}
+    if (wakeLock) {{ try {{ wakeLock.release(); }} catch (e) {{}} }}
+  }};
+}})();
+</script>"""
+    display(HTML(html))
+    return True
+
+
+def keepalive(once: bool = False) -> None:
+    """Live CPU/GPU status dashboard + anti-idle heartbeat (safe to run anytime in Cell 2)."""
+    try:
+        from IPython.display import Pretty, display  # type: ignore
+        in_nb = True
+    except Exception:
+        Pretty = None
+        display = None
+        in_nb = False
+
+    if not once and os.environ.get("SABHA_KEEPALIVE", "1") != "0" and _in_colab():
+        install_colab_keepalive()
+
+    handle = None
+
+    def show(beat_n: int = 0) -> None:
+        nonlocal handle
+        link = ensure_hub_alive(quiet=False) if beat_n > 0 else (hub_link() or "")
+        text = "\n".join([
+            f"=== Sabha [{time.strftime('%H:%M:%S UTC', time.gmtime())}] (beat #{beat_n}) ===",
+            f"Hardware: {hw_status()}",
+            f"Status:   {status_line()}",
+            f"Open Sabha: {link or '(starting — run Cell 1 first)'}",
+        ])
+        if in_nb and display is not None and Pretty is not None:
+            if handle is None:
+                handle = display(Pretty(text), display_id=True)
+            else:
+                handle.update(Pretty(text))
+        else:
+            print(text, flush=True)
+
+    show(0)
+    if once or os.environ.get("SABHA_KEEPALIVE", "1") == "0":
+        return
+    until = session_start() + SESSION_S
+    beat_s = max(20, int(os.environ.get("SABHA_BEAT_S") or BEAT_S))
+    print(f"\nKeepalive running every {beat_s}s until {time.strftime('%H:%M', time.gmtime(until))} UTC "
+          "(stopping this cell does NOT stop Sabha, Ollama, or your agents).", flush=True)
+    n = 0
+    try:
+        while time.time() < until:
+            time.sleep(beat_s)
+            n += 1
+            show(n)
+    except KeyboardInterrupt:
+        print("Keepalive loop paused. Sabha, models, and the Colab background heartbeat keep running.", flush=True)
 
 
 def up() -> str:
@@ -677,23 +919,13 @@ def up() -> str:
         say("Keep the link private: whoever has it controls this box. The app shows the setup progress.")
     say("")
 
+    if _in_colab():
+        if install_colab_keepalive():
+            say("Colab anti-idle heartbeat installed (pings kernel every ~55s automatically, CPU & GPU safe).")
+
     if os.environ.get("SABHA_KEEPALIVE", "1") == "0":
         return link
-    until = session_start() + SESSION_S
-    say(f"This cell now prints a status line every {BEAT_S // 60} minutes so the session stays alive "
-        f"(until {time.strftime('%H:%M', time.gmtime(until))} UTC). Stopping the cell stops nothing else.")
-    n = 0
-    try:
-        while time.time() < until:
-            time.sleep(BEAT_S)
-            n += 1
-            say(f"[{time.strftime('%H:%M', time.gmtime())} UTC] {status_line()}")
-            if n % 8 == 0:
-                say("Open Sabha:  " + (hub_link() or link))
-    except KeyboardInterrupt:
-        say("Heartbeat stopped. The hub, the models and research keep running. Run the cell again to resume it.")
-        return link
-    say("The session is about to end. Download your research results from the Research tab now.")
+    keepalive(once=False)
     return link
 
 
@@ -980,7 +1212,14 @@ def supervise() -> int:
 
     registered, launched, t_end = False, {}, time.time() + 12 * 3600  # launched: role -> signature of what runs
     layout_mtime = os.path.getmtime(LAYOUT) if os.path.exists(LAYOUT) else 0
+    last_hub_check = time.time()
     while time.time() < t_end:
+        if time.time() - last_hub_check >= 30:
+            last_hub_check = time.time()
+            try:
+                ensure_hub_alive(quiet=False)
+            except Exception as e:
+                say(f"[boot] hub watchdog check error: {type(e).__name__}: {str(e)[:120]}")
         mt = os.path.getmtime(LAYOUT) if os.path.exists(LAYOUT) else 0
         if mt != layout_mtime:  # the app's Models panel switched a model: apply it live
             layout_mtime = mt

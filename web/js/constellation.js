@@ -13,7 +13,7 @@
 // shows the link, dashed means it is the model's reading. Click a block to trace what it gets and what it feeds.
 // "Ask the map" sends a plain question to the model and lights up the blocks that answer it.
 
-import { h, icon, clear } from './dom.js';
+import { h, icon, clear, append } from './dom.js';
 
 const HUE = { sky: '#52A9FF', mint: '#3DD68C', lilac: '#A78BFA', sun: '#FFB224', rose: '#FF6BB5', coral: '#FF6369' };
 const HUES = Object.keys(HUE);
@@ -174,7 +174,7 @@ function buildLens(groups, rels, blockGroup) {
 
 // ---------------------------------------------------------------- component
 
-export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, ask }) {
+export function createConstellation({ art, search = '', initialFocus = null, onJumpBlock, onJumpCell, onAddIdea, ask }) {
   let A = art;
   let blocks = [], blockById = new Map(), cellsByIdx = new Map(), rels = [], mbs = [], mbById = new Map();
   let lenses = { systems: null, files: null };
@@ -191,6 +191,7 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
   let vel = null;           // pan inertia
   let hover = null;         // {kind:'block'|'region', id}
   let selected = null;      // {kind, id}
+  let spotlight = null;     // {kind, id, until} temporary beacon when jumping from code
   let query = (search || '').trim().toLowerCase();
   let askHits = null;       // Map id -> rank (1..)
   let groupsOn = new Set(GROUPS.map((g) => g.id));
@@ -240,12 +241,15 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
     const fileGroups = Array.from(byFile.entries()).map(([key, bl], i) => {
       const label = key.slice(2);
       const sysCol = bl.map((b) => blockSys.get(b.id)).find(Boolean);
+      const cellIndices = Array.from(new Set(bl.map((b) => b.cell_index)));
       return {
-        id: key, raw: null, title: isRepo ? baseName(label) : label, sub: isRepo ? dirName(label) : (cellsByIdx.get(bl[0].cell_index) || {}).title || '',
+        id: key, raw: null, filePath: label, cellIndices,
+        title: isRepo ? baseName(label) : label, sub: isRepo ? dirName(label) : (cellsByIdx.get(bl[0].cell_index) || {}).title || '',
         color: HUE[HUES[hash(isRepo ? dirName(label) || label : label) % 6]], blocks: bl.sort((a, b) => a.start_line - b.start_line),
         order: bl[0].start_line || i, tag: isRepo ? '' : label, sysCol,
       };
     });
+    lensBtns.files.textContent = isRepo ? 'Files' : 'Cells';
     if (!sysGroups) {
       sysGroups = fileGroups.map((g) => ({ ...g, id: 'S:' + g.id }));
       for (const g of sysGroups) for (const b of g.blocks) blockSys.set(b.id, g.id);
@@ -402,15 +406,99 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
     return lens === 'systems' ? d.tx0 : d.tx1;
   }
 
-  function setLens(next) {
+  function setLensInstant(next) {
+    lens = next;
+    lensT = next === 'files' ? 1 : 0;
+    lensAnim = null;
+    for (const k of Object.keys(lensBtns)) lensBtns[k].classList.toggle('on', k === lens);
+    for (const d of disp.values()) {
+      const p = next === 'files' ? d.tx1 : d.tx0;
+      if (p) { d.x = p.x; d.y = p.y; }
+    }
+    dirty = true;
+  }
+
+  function setLens(next, { skipAutoFit = false } = {}) {
     if (next === lens) return;
     lens = next;
     lensAnim = { from: lensT, to: next === 'files' ? 1 : 0, t0: performance.now(), dur: 700 };
     for (const k of Object.keys(lensBtns)) lensBtns[k].classList.toggle('on', k === lens);
+    if (selected && selected.kind === 'region') {
+      selected = null;
+      renderInsp();
+    }
     dirty = true;
-    setTimeout(() => { if (!selected) fitAll(); else if (selected.kind === 'block') fitBlocks(neighbors(selected.id)); }, 60);
+    if (!skipAutoFit) {
+      setTimeout(() => { if (!selected) fitAll(); else if (selected.kind === 'block') fitBlocks(neighbors(selected.id)); }, 60);
+    }
   }
   lensBtns.systems.classList.add('on');
+
+  function findCellRegion(cellIndex, filePath) {
+    const regs = (lenses.files && lenses.files.regs) || [];
+    if (cellIndex != null) {
+      const hit = regs.find((r) => (r.cellIndices || []).includes(Number(cellIndex)));
+      if (hit) return hit;
+    }
+    if (filePath) {
+      const norm = String(filePath).split(' · ')[0];
+      const hit = regs.find((r) => r.filePath === norm || r.id === 'F:' + norm);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function regionDepBounds(reg) {
+    const regs = curRegs();
+    const own = new Set(reg.blocks.map((b) => b.id));
+    const depIds = new Set([reg.id]);
+    for (const r of rels) {
+      if (!visibleRel(r)) continue;
+      if (own.has(r.from)) { const toR = regionOf(r.to); if (toR) depIds.add(toR); }
+      if (own.has(r.to)) { const frR = regionOf(r.from); if (frR) depIds.add(frR); }
+    }
+    return boundsOf(regs.filter((x) => depIds.has(x.id)));
+  }
+
+  function focusTarget(spec, { instant = false } = {}) {
+    if (!spec) return false;
+    const bid = spec.blockId || spec.block_id;
+    if (bid && blockById.has(bid)) {
+      if (spec.lens === 'files') setLensInstant('files');
+      select({ kind: 'block', id: bid });
+      spotlight = { kind: 'block', id: bid, until: performance.now() + 2800 };
+      const nb = neighbors(bid);
+      if (instant) {
+        const rects = nb.map((id) => { const p = target(id); return p ? { x: p.x, y: p.y, w: CW, h: CH } : null; }).filter(Boolean);
+        fitRect(boundsOf(rects), 1.25, true);
+        userMoved = true;
+      } else {
+        fitBlocks(nb, 1.25);
+      }
+      const b = blockById.get(bid);
+      hud.textContent = `Focused ${b.id} · ${b.title} (${nb.length - 1} direct link${nb.length - 1 === 1 ? '' : 's'})`;
+      return true;
+    }
+    const cidx = spec.cellIndex ?? spec.cell_index;
+    const fp = spec.filePath || spec.file || '';
+    const reg = findCellRegion(cidx, fp);
+    if (reg) {
+      if (instant || lens !== 'files') setLensInstant('files');
+      select({ kind: 'region', id: reg.id });
+      spotlight = { kind: 'region', id: reg.id, until: performance.now() + 2800 };
+      const pad = 90;
+      const bb = { x0: reg.x - pad, y0: reg.y - 60, x1: reg.x + reg.w + pad, y1: reg.y + reg.h + 60 };
+      if (instant) {
+        fitRect(bb, 1.05, true);
+        userMoved = true;
+      } else {
+        fitRect(bb, 1.05, false);
+      }
+      hud.textContent = `Focused ${reg.title} · ${reg.blocks.length} block${reg.blocks.length === 1 ? '' : 's'} — click any block to trace individual links`;
+      return true;
+    }
+    return false;
+  }
 
   // ------------------------------------------------------------ focus sets
 
@@ -558,6 +646,10 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
       alphaMap.set(b.id, Math.abs(nv - want) < 0.004 ? want : nv);
     }
     if (fs.edges && fs.edges.size) { pulse = (pulse + dt * 0.55) % 1; animating = true; }
+    if (spotlight) {
+      if (now < spotlight.until) animating = true;
+      else { spotlight = null; dirty = true; }
+    }
 
     if (!dirty && !animating) return;
     dirty = false;
@@ -608,6 +700,19 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
         ctx.lineWidth = (isSel ? 2.4 : isHov ? 1.8 : 1.2) / Math.max(0.35, z);
         ctx.strokeStyle = rgba(r.color, isSel ? 0.95 : isHov ? 0.7 : 0.38);
         ctx.stroke();
+        if (spotlight && spotlight.kind === 'region' && spotlight.id === r.id) {
+          const left = clamp((spotlight.until - performance.now()) / 2800, 0, 1);
+          const wave = 0.5 + 0.5 * Math.sin(performance.now() * 0.011);
+          const grow = (8 + wave * 12) / Math.max(0.45, z);
+          ctx.save();
+          ctx.globalAlpha = a * left * (0.45 + 0.45 * wave);
+          rr(r.x - grow, r.y - grow, r.w + grow * 2, r.h + grow * 2, 26);
+          ctx.lineWidth = 3.2 / Math.max(0.45, z);
+          ctx.strokeStyle = r.color;
+          ctx.stroke();
+          ctx.restore();
+          ctx.globalAlpha = a * (dimR ? 0.45 : 1);
+        }
         // header band
         ctx.save();
         ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, HEAD - 14, [22, 22, 0, 0]); ctx.clip();
@@ -791,6 +896,18 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
       ctx.lineWidth = (isSel ? 2.2 : isHov ? 1.6 : 1) / Math.max(0.5, z);
       ctx.strokeStyle = rank ? HUE.sun : isSel ? stripe : isHov ? rgba(stripe, 0.8) : C.cardLine;
       ctx.stroke();
+      if (spotlight && spotlight.kind === 'block' && spotlight.id === b.id) {
+        const left = clamp((spotlight.until - performance.now()) / 2800, 0, 1);
+        const wave = 0.5 + 0.5 * Math.sin(performance.now() * 0.012);
+        const grow = (5 + wave * 8) / Math.max(0.5, z);
+        ctx.save();
+        ctx.globalAlpha = left * (0.5 + 0.5 * wave);
+        rr(d.x - grow, d.y - grow, CW + grow * 2, CH + grow * 2, 16);
+        ctx.lineWidth = 2.8 / Math.max(0.5, z);
+        ctx.strokeStyle = stripe;
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.save();
       ctx.beginPath(); ctx.roundRect(d.x, d.y, 5, CH, [12, 0, 0, 12]); ctx.clip();
       ctx.fillStyle = stripe;
@@ -1097,17 +1214,30 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
       }
       const name = (rid) => { const x = curRegs().find((q) => q.id === rid); return x ? x.title : rid; };
       const raw = reg.raw;
-      insp.append(
-        h('div.se-insp-hd', null, h('span.se-tag', { style: { color: reg.color, borderColor: reg.color } }, reg.tag || (lens === 'files' ? 'File' : 'Group')), close),
+      const isRepo = A.doc && A.doc.source_type === 'repo';
+      const firstCellIdx = (reg.cellIndices && reg.cellIndices.length) ? reg.cellIndices[0] : (reg.blocks[0] ? reg.blocks[0].cell_index : null);
+      append(insp, [
+        h('div.se-insp-hd', null, h('span.se-tag', { style: { color: reg.color, borderColor: reg.color } }, reg.tag || (lens === 'files' ? (isRepo ? 'File' : 'Cell') : 'Group')), close),
         h('h3', null, reg.title),
         reg.sub ? h('p.se-insp-p', null, raw ? raw.core_purpose || reg.sub : reg.sub) : null,
         raw && raw.architecture_role ? h('p.se-insp-p.dim', null, raw.architecture_role) : null,
         raw && raw.key_outcomes ? h('div.se-kv', null, h('b', null, 'Produces'), raw.key_outcomes) : null,
-        ins.size ? h('div.se-sec', null, h('div.se-sec-h', null, 'Gets from'),
-          ...Array.from(ins.entries()).sort((a, b) => b[1] - a[1]).map(([rid, n]) => h('button.se-chip.reg', { onclick: () => select({ kind: 'region', id: rid }) }, h('span', null, name(rid)), h('em', null, `${n} link${n > 1 ? 's' : ''}`)))) : null,
-        outs.size ? h('div.se-sec', null, h('div.se-sec-h', null, 'Feeds into'),
-          ...Array.from(outs.entries()).sort((a, b) => b[1] - a[1]).map(([rid, n]) => h('button.se-chip.reg', { onclick: () => select({ kind: 'region', id: rid }) }, h('span', null, name(rid)), h('em', null, `${n} link${n > 1 ? 's' : ''}`)))) : null,
-        h('div.se-sec', null, h('div.se-sec-h', null, `Blocks (${reg.blocks.length})`), ...reg.blocks.map((b) => chipFor(b.id))));
+        h('div.se-acts', null,
+          onJumpCell && firstCellIdx != null ? h('button.btn.brand.sm', {
+            onclick: () => onJumpCell({ cellIndex: firstCellIdx, filePath: reg.filePath || '', region: reg }),
+          }, isRepo && lens === 'files' ? 'Open file in code' : 'Open cell in code') : null,
+          (ins.size || outs.size) ? h('button.btn.ghost.sm', {
+            onclick: () => fitRect(regionDepBounds(reg), 1.05),
+          }, 'Zoom to dependencies') : null,
+          h('button.btn.ghost.sm', {
+            onclick: () => fitRect({ x0: reg.x - 40, y0: reg.y - 30, x1: reg.x + reg.w + 40, y1: reg.y + reg.h + 30 }, 1.25),
+          }, 'Center')),
+        ins.size ? h('div.se-sec', null, h('div.se-sec-h', null, `Gets from (${ins.size})`),
+          ...Array.from(ins.entries()).sort((a, b) => b[1] - a[1]).map(([rid, n]) => h('button.se-chip.reg', { onclick: () => { select({ kind: 'region', id: rid }); const t = curRegs().find((q) => q.id === rid); if (t) fitRect({ x0: t.x - 60, y0: t.y - 40, x1: t.x + t.w + 60, y1: t.y + t.h + 40 }, 1.1); } }, h('span', null, name(rid)), h('em', null, `${n} link${n > 1 ? 's' : ''}`)))) : null,
+        outs.size ? h('div.se-sec', null, h('div.se-sec-h', null, `Feeds into (${outs.size})`),
+          ...Array.from(outs.entries()).sort((a, b) => b[1] - a[1]).map(([rid, n]) => h('button.se-chip.reg', { onclick: () => { select({ kind: 'region', id: rid }); const t = curRegs().find((q) => q.id === rid); if (t) fitRect({ x0: t.x - 60, y0: t.y - 40, x1: t.x + t.w + 60, y1: t.y + t.h + 40 }, 1.1); } }, h('span', null, name(rid)), h('em', null, `${n} link${n > 1 ? 's' : ''}`)))) : null,
+        h('div.se-sec', null, h('div.se-sec-h', null, `Blocks (${reg.blocks.length})`), ...reg.blocks.map((b) => chipFor(b.id))),
+      ]);
       return;
     }
     const b = blockById.get(selected.id);
@@ -1119,7 +1249,7 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
     const sys = mbById.get(b.multiblock_id);
     const code = cell ? cell.lines.filter((l) => l.n >= b.start_line && l.n <= b.end_line) : [];
     const src = (r) => (r.src === 'code' ? 'in the code' : r.src === 'both' ? 'in the code and the model' : "model's reading");
-    insp.append(
+    append(insp, [
       h('div.se-insp-hd', null,
         h('span.se-tag', { style: { color: HUE[b.hue] || HUE.sky, borderColor: HUE[b.hue] || HUE.sky } }, b.id),
         sys ? h('button.se-tag.link', { onclick: () => { setLens('systems'); select({ kind: 'region', id: 'S:' + sys.id }); } }, sys.title) : null,
@@ -1138,7 +1268,8 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
         ...outs.map((r) => h('div.se-rel', null, chipFor(r.to, (KIND[r.kind] || KIND.feeds).verb, r.kind), r.why ? h('div.se-why', null, r.why, h('span.se-src', null, ' · ' + src(r))) : null))) : null,
       !ins.length && !outs.length ? h('p.se-insp-p.dim', null, 'No links to other blocks were found for this one.') : null,
       code.length ? h('div.se-sec', null, h('div.se-sec-h', null, `Code (${code.length} lines)`),
-        h('pre.se-code', null, code.slice(0, 18).map((l) => `${String(l.n - off).padStart(4)}  ${l.text}`).join('\n') + (code.length > 18 ? `\n   … ${code.length - 18} more lines` : ''))) : null);
+        h('pre.se-code', null, code.slice(0, 18).map((l) => `${String(l.n - off).padStart(4)}  ${l.text}`).join('\n') + (code.length > 18 ? `\n   … ${code.length - 18} more lines` : ''))) : null,
+    ]);
   }
 
   // ------------------------------------------------------------ ask the map
@@ -1175,7 +1306,7 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
     clear(insp);
     insp.hidden = false;
     const res = lastAsk;
-    insp.append(
+    append(insp, [
       h('div.se-insp-hd', null, h('span.se-tag', { style: { color: HUE.sun, borderColor: HUE.sun } }, res.via === 'model' ? 'Answer' : 'Word matches'),
         h('button.se-insp-x', { title: 'Clear', onclick: () => clearAsk() }, icon('x', 14))),
       h('h3', null, res.q),
@@ -1184,7 +1315,8 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
         ...res.hits.map((x, i) => h('div.se-rel', null,
           h('button.se-chip.hit', { onclick: () => { askHits = null; select({ kind: 'block', id: x.id }); fitBlocks(neighbors(x.id)); askIn.value = ''; askClear.hidden = true; } },
             h('span.se-rank', null, String(i + 1)), h('b', null, x.id), h('span', null, x.title)),
-          h('div.se-why', null, x.why ? x.why + ' · ' : '', h('span.se-src', null, x.where))))) : h('p.se-insp-p.dim', null, 'Nothing in the map matches that. Try other words.'));
+          h('div.se-why', null, x.why ? x.why + ' · ' : '', h('span.se-src', null, x.where))))) : h('p.se-insp-p.dim', null, 'Nothing in the map matches that. Try other words.'),
+    ]);
   }
   function clearAsk() {
     askHits = null; lastAsk = null;
@@ -1200,7 +1332,9 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
   ro.observe(stage);
   requestAnimationFrame(() => {
     resize();
-    fitAll(true);
+    if (!initialFocus || !focusTarget(initialFocus, { instant: true })) {
+      fitAll(true);
+    }
     raf = requestAnimationFrame(frame);
   });
   const themeObs = new MutationObserver(() => { dirty = true; });
@@ -1209,13 +1343,17 @@ export function createConstellation({ art, search = '', onJumpBlock, onAddIdea, 
   return {
     el,
     setSearch(q) { query = (q || '').trim().toLowerCase(); dirty = true; },
+    fit() { fitAll(false); },
     update(next) {
       const nb = (next.blocks || []).length, nr = (next.relations || []).length, nm = (next.multiblocks || []).length;
       if (nb === blocks.length && nr === (A.relations || []).length && nm === mbs.length) { A = next; return; }
       ingest(next);
       if (selected) renderInsp();
     },
-    flyToNode(id) { if (blockById.has(id)) { select({ kind: 'block', id }); fitBlocks(neighbors(id)); } },
+    flyToNode(id) { return focusTarget({ blockId: id }); },
+    flyToCell(cellIndex, opts = {}) { return focusTarget({ cellIndex, filePath: opts.filePath || '' }); },
+    flyToFile(filePath) { return focusTarget({ filePath }); },
+    focusTarget(spec) { return focusTarget(spec); },
     destroy() {
       destroyed = true;
       cancelAnimationFrame(raf);

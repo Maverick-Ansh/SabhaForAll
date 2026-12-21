@@ -113,8 +113,11 @@ code,pre,.mono{{font-family:ui-monospace,"SF Mono",Consolas,monospace}}
 .se-node{{position:relative;z-index:4;width:100%;padding:8px 10px;border-radius:10px;border:1px solid var(--line);border-left:3px solid var(--h);background:var(--bg);color:var(--ink);text-align:left;cursor:pointer;transition:opacity .15s,border-color .15s}}
 .se-board.hv .se-node{{opacity:.26}}
 .se-board.hv .se-node.hot,.se-board.hv .se-node.ru,.se-board.hv .se-node.rd{{opacity:1}}
-.se-node.hot{{border-color:var(--h)}}.se-node.ru{{border-color:var(--mint)}}.se-node.rd{{border-color:var(--sky)}}
+.se-node.hot{{border-color:var(--h);box-shadow:0 0 0 2px color-mix(in srgb,var(--h) 55%,transparent)}}.se-node.ru{{border-color:var(--mint)}}.se-node.rd{{border-color:var(--sky)}}
 .se-pop{{position:fixed;z-index:80;width:min(350px,90vw);padding:12px 14px;border-radius:12px;background:var(--card);border:1px solid var(--ink3);box-shadow:0 18px 50px rgba(0,0,0,.55);pointer-events:none;font-size:12.5px;line-height:1.45}}
+.se-pin-bar{{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;margin-bottom:10px;border-radius:12px;background:var(--card);border:1px solid var(--line);font-size:12.5px}}
+.see-jump{{border:1px solid color-mix(in srgb,var(--lilac) 45%,var(--line));background:color-mix(in srgb,var(--lilac) 13%,var(--card));color:var(--lilac);padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}}
+.see-jump:hover{{border-color:var(--lilac);color:var(--ink);background:color-mix(in srgb,var(--lilac) 24%,var(--card))}}
 </style>
 </head>
 <body>
@@ -147,6 +150,7 @@ const openBlk = new Set();
 const openMb = new Set((ART.multiblocks||[]).map(m => m.id));
 let query = '';
 let mode = 'code';
+let seeFocus = null; // {{ kind: 'cell'|'block', cellIndex, blockId }}
 let popEl = null;
 const hidePop = () => {{ if (popEl) {{ popEl.remove(); popEl = null; }} }};
 
@@ -155,6 +159,7 @@ const mbById = new Map((ART.multiblocks||[]).map(m => [m.id, m]));
 
 function jumpBlock(bid) {{
   hidePop();
+  seeFocus = null;
   mode = 'code';
   document.getElementById('b-code').classList.add('on');
   document.getElementById('b-see').classList.remove('on');
@@ -166,6 +171,37 @@ function jumpBlock(bid) {{
     el.classList.add('flash');
     setTimeout(() => el.classList.remove('flash'), 1500);
   }}
+}}
+
+function jumpCell(cellIdx) {{
+  hidePop();
+  seeFocus = null;
+  mode = 'code';
+  document.getElementById('b-code').classList.add('on');
+  document.getElementById('b-see').classList.remove('on');
+  renderMain();
+  const el = document.getElementById('cell-' + cellIdx);
+  if (el) {{
+    el.scrollIntoView({{behavior:'smooth', block:'start'}});
+    el.classList.add('flash');
+    setTimeout(() => el.classList.remove('flash'), 1600);
+  }}
+}}
+
+function jumpToSeeCell(cellIdx) {{
+  seeFocus = {{ kind: 'cell', cellIndex: Number(cellIdx) }};
+  mode = 'see';
+  document.getElementById('b-see').classList.add('on');
+  document.getElementById('b-code').classList.remove('on');
+  renderMain();
+}}
+
+function jumpToSeeBlock(bid) {{
+  seeFocus = {{ kind: 'block', blockId: bid }};
+  mode = 'see';
+  document.getElementById('b-see').classList.add('on');
+  document.getElementById('b-code').classList.remove('on');
+  renderMain();
 }}
 
 function renderHeader() {{
@@ -213,7 +249,19 @@ function renderSee() {{
   const main = document.getElementById('main');
   const mbs = (ART.multiblocks || []).length ? ART.multiblocks : [{{id:'ALL',title:'All Brackets',hue:'sky',core_purpose:'',block_ids:(ART.blocks||[]).map(b=>b.id)}}];
   const rels = ART.relations || [];
-  let html = '<div class="se-stage" id="se-stage"><div class="se-board" id="se-board"><svg class="se-svg" id="se-svg"></svg>';
+  let pinHtml = '';
+  if (seeFocus) {{
+    if (seeFocus.kind === 'cell') {{
+      const cell = ((ART.doc && ART.doc.cells) || []).find(c => c.index === seeFocus.cellIndex);
+      const lbl = cell ? `${{cell.label}} — ${{cell.title || ''}}` : `Cell ${{seeFocus.cellIndex}}`;
+      pinHtml = `<div class="se-pin-bar"><span class="pill" style="border-color:var(--lilac);color:var(--lilac)">Focused Cell</span><strong>${{esc(lbl)}}</strong><span style="margin-left:auto;display:flex;gap:6px"><button class="btn" id="se-back-cell">← Back to cell</button><button class="btn" id="se-clr-pin">Show all</button></span></div>`;
+    }} else if (seeFocus.kind === 'block') {{
+      const fb = blockById.get(seeFocus.blockId);
+      const lbl = fb ? `${{fb.id}} · ${{fb.title}}` : seeFocus.blockId;
+      pinHtml = `<div class="se-pin-bar"><span class="pill" style="border-color:var(--lilac);color:var(--lilac)">Focused Block</span><strong>${{esc(lbl)}}</strong><span style="margin-left:auto;display:flex;gap:6px"><button class="btn" id="se-back-blk">← Back to code</button><button class="btn" id="se-clr-pin">Show all</button></span></div>`;
+    }}
+  }}
+  let html = pinHtml + '<div class="se-stage" id="se-stage"><div class="se-board" id="se-board"><svg class="se-svg" id="se-svg"></svg>';
   for (const mb of mbs) {{
     html += `<div class="se-col" style="--h:${{hueOf(mb.hue)}}"><div style="border-bottom:1px solid var(--line);padding-bottom:6px"><span class="pill" style="border-color:var(--h);color:var(--h)">${{esc(mb.id)}}</span> <strong style="font-size:12.5px">${{esc(mb.title)}}</strong></div>`;
     for (const bid of (mb.block_ids||[])) {{
@@ -238,6 +286,26 @@ function renderSee() {{
   }};
   const clr = () => {{ board.classList.remove('hv'); nodes.forEach(n=>n.classList.remove('hot','ru','rd')); edges.forEach(e=>e.el.classList.remove('up','dn','ae')); hidePop(); }};
   const posOf = el => {{ let x=0,y=0,c=el; while(c&&c!==board){{x+=c.offsetLeft;y+=c.offsetTop;c=c.offsetParent;}} return {{x,y,w:el.offsetWidth,h:el.offsetHeight}}; }};
+  const applyPin = (scrollIt) => {{
+    clr();
+    if (!seeFocus) return;
+    const hotIds = new Set();
+    if (seeFocus.kind === 'cell') {{
+      for (const b of (ART.blocks || [])) if (b.cell_index === seeFocus.cellIndex) hotIds.add(b.id);
+    }} else if (seeFocus.kind === 'block' && nodes.has(seeFocus.blockId)) {{
+      hotIds.add(seeFocus.blockId);
+    }}
+    if (!hotIds.size) return;
+    board.classList.add('hv');
+    let firstEl = null;
+    hotIds.forEach(id => {{ const ne = nodes.get(id); if (ne) {{ ne.classList.add('hot'); if (!firstEl) firstEl = ne; }} }});
+    edges.forEach(it => {{
+      if (hotIds.has(it.r.to) && !hotIds.has(it.r.from)) {{ it.el.classList.add('up'); if (nodes.get(it.r.from)) nodes.get(it.r.from).classList.add('ru'); }}
+      else if (hotIds.has(it.r.from) && !hotIds.has(it.r.to)) {{ it.el.classList.add('dn'); if (nodes.get(it.r.to)) nodes.get(it.r.to).classList.add('rd'); }}
+      else if (hotIds.has(it.r.from) && hotIds.has(it.r.to)) {{ it.el.classList.add('ae'); }}
+    }});
+    if (scrollIt && firstEl) firstEl.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'center' }});
+  }};
   requestAnimationFrame(() => {{
     svg.setAttribute('viewBox', `0 0 ${{board.scrollWidth}} ${{board.scrollHeight}}`);
     svg.style.width = board.scrollWidth + 'px'; svg.style.height = board.scrollHeight + 'px';
@@ -250,9 +318,16 @@ function renderSee() {{
       const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       p.setAttribute('d', d); p.setAttribute('class', 'se-edge');
       p.onmouseenter = ev => {{ clr(); board.classList.add('hv'); p.classList.add('ae'); fe.classList.add('ru'); te.classList.add('rd'); showP(ev.clientX, ev.clientY, `<div><strong>${{esc(r.from)}}</strong> — ${{esc(r.kind)}} → <strong>${{esc(r.to)}}</strong></div><div style="color:var(--ink2);margin-top:4px">${{esc(r.why)}}</div>`); }};
-      p.onmouseleave = clr; p.onclick = () => jumpBlock(r.to);
+      p.onmouseleave = () => {{ if (seeFocus) applyPin(false); else clr(); }}; p.onclick = () => jumpBlock(r.to);
       edges.push({{el:p, r}}); svg.appendChild(p);
     }});
+    if (seeFocus) applyPin(true);
+    const backCell = document.getElementById('se-back-cell');
+    if (backCell) backCell.onclick = () => jumpCell(seeFocus.cellIndex);
+    const backBlk = document.getElementById('se-back-blk');
+    if (backBlk) backBlk.onclick = () => jumpBlock(seeFocus.blockId);
+    const clrPin = document.getElementById('se-clr-pin');
+    if (clrPin) clrPin.onclick = () => {{ seeFocus = null; renderSee(); }};
   }});
   nodes.forEach((n, bid) => {{
     const b = blockById.get(bid);
@@ -261,7 +336,7 @@ function renderSee() {{
       edges.forEach(it => {{ if (it.r.to===bid){{it.el.classList.add('up'); if(nodes.get(it.r.from)) nodes.get(it.r.from).classList.add('ru');}} else if(it.r.from===bid){{it.el.classList.add('dn'); if(nodes.get(it.r.to)) nodes.get(it.r.to).classList.add('rd');}} }});
       showP(ev.clientX, ev.clientY, `<div style="font-weight:600;margin-bottom:4px">${{esc(b.id)}} · ${{esc(b.title)}}</div><div style="color:var(--ink2)">${{esc(b.core_purpose)}}</div>${{b.codebase_role?`<div style="margin-top:5px">${{esc(b.codebase_role)}}</div>`:''}}<div style="margin-top:6px;color:var(--sky);font-size:11px">Click to jump to ${{esc(b.cell_label)}} (L${{b.start_line}}–L${{b.end_line}}) →</div>`);
     }};
-    n.onmouseleave = clr; n.onclick = () => jumpBlock(bid);
+    n.onmouseleave = () => {{ if (seeFocus) applyPin(false); else clr(); }}; n.onclick = () => jumpBlock(bid);
   }});
 }}
 
@@ -302,10 +377,15 @@ function renderMain() {{
       if (!cellMatch) continue;
     }}
 
+    const cBlockIds = new Set(cBlocks.map(b => b.id));
+    const cLinks = (ART.relations || []).filter(r => cBlockIds.has(r.from) || cBlockIds.has(r.to)).length;
     html += `<article class="cell" id="cell-${{cell.index}}">
       <div class="cell-hd">
         <div><span class="pill">${{esc(cell.label)}}</span> <span class="cell-title">${{esc(cell.title)}}</span></div>
-        <span class="mono" style="font-size:11px;color:var(--ink3)">L${{cell.start_line}}–L${{cell.end_line}} · p.${{cell.page_start}}</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="mono" style="font-size:11px;color:var(--ink3)">L${{cell.start_line}}–L${{cell.end_line}} · p.${{cell.page_start}}</span>
+          <button class="see-jump" data-see-cell="${{cell.index}}" title="Jump directly to this cell in SeeEverything to see its dependencies">SeeEverything${{cLinks ? ` · ${{cLinks}}` : ''}} ↗</button>
+        </div>
       </div><div class="code-wrap">`;
 
     for (const ln of cell.lines) {{
@@ -314,13 +394,16 @@ function renderMain() {{
         const isOpen = openBlk.has(bStart.id);
         const mb = mbById.get(bStart.multiblock_id);
         html += `<div class="blk-banner ${{isOpen?'open':''}}" id="blk-${{esc(bStart.id)}}" style="--h:${{hueOf(bStart.hue)}}">
-          <button class="blk-btn" data-blk="${{esc(bStart.id)}}">
+          <div style="display:flex;align-items:center;gap:8px">
+          <button class="blk-btn" style="flex:1;min-width:0" data-blk="${{esc(bStart.id)}}">
             <span>${{isOpen?'▾':'▸'}}</span>
             <span class="pill" style="border-color:var(--h);color:var(--h)">${{esc(bStart.id)}}</span>
             <strong style="font-size:12.5px">${{esc(bStart.title)}}</strong>
             <span class="mono" style="font-size:11px;color:var(--ink3)">L${{bStart.start_line}}–L${{bStart.end_line}}</span>
             ${{mb ? `<span class="pill" style="margin-left:auto">${{esc(mb.id)}} · ${{esc(mb.title)}}</span>` : ''}}
           </button>
+          <button class="see-jump" style="padding:2px 8px;font-size:11px" data-see-blk="${{esc(bStart.id)}}" title="Trace this block directly in SeeEverything">Map ↗</button>
+          </div>
           <div class="blk-card">
             <div style="margin-bottom:6px"><strong>Core Purpose:</strong> ${{esc(bStart.core_purpose)}}</div>
             ${{bStart.codebase_role ? `<div style="margin-bottom:6px;color:var(--ink2)"><strong>Role in Codebase (Pass 2/3):</strong> ${{esc(bStart.codebase_role)}}</div>` : ''}}
@@ -377,6 +460,8 @@ function renderMain() {{
     renderMain();
   }});
   main.querySelectorAll('[data-jump]').forEach(el => el.onclick = () => jumpBlock(el.dataset.jump));
+  main.querySelectorAll('[data-see-cell]').forEach(el => el.onclick = () => jumpToSeeCell(el.dataset.seeCell));
+  main.querySelectorAll('[data-see-blk]').forEach(el => el.onclick = e => {{ e.stopPropagation(); jumpToSeeBlock(el.dataset.seeBlk); }});
   main.querySelectorAll('[data-out]').forEach(el => el.onclick = () => el.parentElement.classList.toggle('open'));
 }}
 

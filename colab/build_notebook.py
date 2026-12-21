@@ -117,8 +117,8 @@ if link:
 """
 
 CELL_2 = """
-# CELL 2 — Phone-Friendly Live Status, Link & Keepalive Heartbeat (safe to re-run anytime)
-import os, subprocess, sys, time
+# CELL 2 — Phone-Friendly Live Status, Link & Anti-Idle Keepalive (CPU & GPU safe, re-run anytime)
+import importlib, os, sys
 
 BASE = ("/kaggle/working" if any(k.startswith("KAGGLE_") for k in os.environ) else "/content" if any(k.startswith("COLAB_") for k in os.environ)
         else next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)), os.path.expanduser("~")))
@@ -126,26 +126,12 @@ APP = os.path.join(BASE, "sabha")
 if APP not in sys.path:
     sys.path.insert(0, APP)
 import sabha.box as box
+box = importlib.reload(box)
 
-def show_status():
-    print(f"=== Sabha [{time.strftime('%H:%M:%S UTC', time.gmtime())}] ===", flush=True)
-    print(subprocess.getoutput("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader"), flush=True)
-    print("Status:", box.status_line(), flush=True)
-    link = box.hub_link()
-    print("Open Sabha:", link or "(starting — run Cell 1 first)", flush=True)
-
-show_status()
-
-# Keep session alive (prints a status line every 4 min; set SABHA_KEEPALIVE=0 to check once and exit)
-if os.environ.get("SABHA_KEEPALIVE", "1") != "0":
-    until = box.session_start() + box.SESSION_S
-    print(f"\\nKeepalive running every {box.BEAT_S // 60} min (stopping this cell does NOT stop Sabha or the models).", flush=True)
-    try:
-        while time.time() < until:
-            time.sleep(box.BEAT_S)
-            show_status()
-    except KeyboardInterrupt:
-        print("Keepalive paused. Sabha and your 2 agents keep running in the background.")
+# Works on both CPU (Ollama) and GPU (vLLM): prints live CPU/RAM or GPU telemetry, active Codex/Research
+# progress, auto-revives the hub/tunnel if dropped, and keeps Colab/Kaggle from idling out.
+# Set SABHA_KEEPALIVE=0 to print status once and exit; default keeps the session alive cleanly.
+box.keepalive(once=os.environ.get("SABHA_KEEPALIVE", "1") == "0")
 """
 
 KAGGLE_META = {"accelerator": "nvidiaTeslaT4", "isGpuEnabled": True, "isInternetEnabled": True,
