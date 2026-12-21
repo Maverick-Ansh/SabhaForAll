@@ -736,12 +736,14 @@ export function createFloats({ views, getMode }) {
       : { left: b.maxX, top: Math.round(innerHeight * 0.5 - b.sz - 6) }
   ), () => togglePanel('idea'));
 
-  // Keep badge & live context fresh subtly without overhead
+  // Keep badge & live context fresh subtly without overhead (never run while typing)
   setInterval(() => {
+    const ae = document.activeElement;
+    if (ae && /^(TEXTAREA|INPUT)$/.test(ae.tagName)) return;
     const cx = activeCodexCtx();
     if (cx.jobId) updateIdeaBadge(cx.notesCount);
     if (openPanel === 'idea') { latestCtx = cx; paintLocPill(); }
-  }, 2000);
+  }, 3000);
 
   // Close on Escape
   addEventListener('keydown', (e) => { if (e.key === 'Escape' && openPanel) closeAll(); });

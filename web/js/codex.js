@@ -1170,14 +1170,10 @@ export function createCodex() {
       let kind = 'idea';
       const kinds = [['idea', 'Idea'], ['change', 'Change'], ['bug', 'Bug'], ['question', 'Question']];
       const ta = h('textarea.cx-idea-ta', {
-        rows: 2,
+        rows: 3,
+        spellcheck: 'false',
         placeholder: `Write your idea or requested change for ${anchor.label || 'this codebase'}…`,
       });
-      const autoGrow = () => {
-        ta.style.height = 'auto';
-        ta.style.height = Math.max(58, Math.min(240, ta.scrollHeight)) + 'px';
-      };
-      ta.addEventListener('input', autoGrow);
       const cancelNow = () => {
         ideaDraft = null;
         if (onCancel) onCancel(); else renderBody();
@@ -1992,15 +1988,16 @@ export function createCodex() {
     let lineStart = null;
     let globalLine = null;
     if (subView === 'code' && active) {
+      // O(1) hit-test at the reading line (never iterate 5,000 .cx-loc rows with getBoundingClientRect!)
       const mr = mainCol.getBoundingClientRect();
-      const targetY = mr.top + Math.min(180, mr.height * 0.28);
-      const rows = workspace.querySelectorAll('.cx-loc');
-      let best = null, bestD = Infinity;
-      for (const r of rows) {
-        const rc = r.getBoundingClientRect();
-        if (rc.bottom < mr.top || rc.top > mr.bottom) continue;
-        const d = Math.abs(rc.top - targetY);
-        if (d < bestD) { bestD = d; best = r; }
+      const sampleX = mr.left + Math.min(mr.width * 0.5, 420);
+      const baseY = mr.top + Math.min(180, mr.height * 0.28);
+      let best = null;
+      for (const dy of [0, 32, -32, 72, 120]) {
+        const y = Math.max(mr.top + 8, Math.min(mr.bottom - 8, baseY + dy));
+        const hit = document.elementFromPoint(sampleX, y);
+        const loc = hit && hit.closest ? hit.closest('.cx-loc') : null;
+        if (loc && workspace.contains(loc)) { best = loc; break; }
       }
       if (best) {
         if (best.dataset.file) file = best.dataset.file;

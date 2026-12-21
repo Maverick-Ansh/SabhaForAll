@@ -323,6 +323,8 @@
   border-radius: var(--r-card);
   margin-bottom: 16px;
   overflow: clip;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 380px;
   contain: style;
   transition: box-shadow .35s ease, border-color .35s ease;
 }
@@ -1814,7 +1816,7 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
   padding: 10px 12px;
   margin: 6px 0 10px;
   box-shadow: var(--shadow-sm);
-  contain: layout style;
+  contain: content;
 }
 .cx-idea-fhd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .cx-idea-anchor { font: 600 11.5px var(--f-mono); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
@@ -1840,10 +1842,12 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
   background: var(--paper, var(--field));
   color: var(--ink);
   padding: 10px 12px;
-  min-height: 58px;
+  min-height: 76px;
+  height: 84px;
   font: 13.5px/1.55 var(--f-ui, inherit);
   resize: vertical;
   outline: none;
+  contain: content;
   transition: border-color .14s ease, box-shadow .14s ease;
 }
 .cx-idea-ta:focus {
