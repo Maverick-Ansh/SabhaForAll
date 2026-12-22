@@ -687,7 +687,7 @@ class CodexManager:
             dp = self._doc_path(cid)
             if not dp.is_file():
                 dp.parent.mkdir(parents=True, exist_ok=True)
-                tmp_d = dp.with_suffix(".tmp")
+                tmp_d = dp.with_name(f"{dp.stem}.{os.getpid()}.{time.time_ns()}.tmp")
                 tmp_d.write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
                 os.replace(tmp_d, dp)
             slim = {k: v for k, v in art.items() if k != "doc"}
@@ -701,7 +701,7 @@ class CodexManager:
         d = self._job_dir(cid)
         d.mkdir(parents=True, exist_ok=True)
         p = self._artifact_path(cid)
-        tmp = p.with_suffix(".tmp")
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.{time.time_ns()}.tmp")
         tmp.write_text(payload, "utf-8")
         os.replace(tmp, p)
 
