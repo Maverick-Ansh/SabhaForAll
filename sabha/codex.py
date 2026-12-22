@@ -3434,8 +3434,10 @@ class CodexManager:
         )
 
         msgs: list[dict] = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "system", "content": f"ACTIVE READING CONTEXT ({anchor_label}):\n\n{ctx_text}"},
+            {
+                "role": "system",
+                "content": f"{sys_prompt}\n\n---\n\nACTIVE READING CONTEXT ({anchor_label}):\n\n{ctx_text}",
+            },
         ]
         for turn in history_in[-10:]:
             if not isinstance(turn, dict):
