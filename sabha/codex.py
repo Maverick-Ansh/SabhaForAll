@@ -48,6 +48,8 @@ NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0
 LINE_CHUNK = 16          # tuned for vLLM --max-num-seqs 8 continuous batching: zero truncation retries, 16+ parallel waves across 2 GPUs
 BLOCK_CHUNK = 140        # parallel Pass-1 windows snapped to function/class boundaries
 SLOTS_PER_MODEL = 8      # matches vLLM --max-num-seqs 8 so overflow balances cleanly across GPUs
+BG_SLOTS_NORMAL = 6      # keep 2 vLLM slots hot & open so interactive user doubts enter immediately (0 queue wait)
+BG_SLOTS_YIELD = 2       # while user is actively asking a doubt, throttle new bg dispatches without stopping bg jobs
 SEATS = ("auto", "deep", "reader")
 BIG_PASS2_BLOCKS = 80    # above this, Pass 2 groups files/packages into systems first, then relates blocks per system
 MEGA_LINES = 25_000      # above this (up to 1.5M LOC), auto-tiers: deep LLM on core hubs + static AST + package LLM
@@ -620,6 +622,9 @@ class CodexManager:
         self.repos = RepoCache(self.home / "_repos", token_of=lambda: hub.settings.get("git_token") or "")
         self.slots: dict[str, asyncio.Semaphore] = {}
         self.in_flight: dict[str, int] = {}
+        self._bg_in_flight: dict[str, int] = {}
+        self._interactive_active: int = 0
+        self._bg_cond: asyncio.Condition | None = None
         self._last_disk_save: dict[str, float] = {}
         self._last_emit: dict[str, float] = {}
         self._find_index: dict[tuple[str, int], tuple[dict[str, set[str]], dict[str, list[str]]]] = {}
@@ -1865,6 +1870,37 @@ class CodexManager:
             self.slots[key] = asyncio.Semaphore(SLOTS_PER_MODEL)
         return self.slots[key]
 
+    def _cond(self) -> asyncio.Condition:
+        if self._bg_cond is None:
+            self._bg_cond = asyncio.Condition()
+        return self._bg_cond
+
+    def _bg_limit(self) -> int:
+        return BG_SLOTS_YIELD if self._interactive_active > 0 else BG_SLOTS_NORMAL
+
+    async def _acquire_bg_slot(self, mkey: str) -> None:
+        cond = self._cond()
+        async with cond:
+            await cond.wait_for(lambda: self._bg_in_flight.get(mkey, 0) < self._bg_limit())
+            self._bg_in_flight[mkey] = self._bg_in_flight.get(mkey, 0) + 1
+
+    async def _release_bg_slot(self, mkey: str) -> None:
+        cond = self._cond()
+        async with cond:
+            self._bg_in_flight[mkey] = max(0, self._bg_in_flight.get(mkey, 1) - 1)
+            cond.notify_all()
+
+    async def _begin_interactive(self) -> None:
+        cond = self._cond()
+        async with cond:
+            self._interactive_active += 1
+
+    async def _end_interactive(self) -> None:
+        cond = self._cond()
+        async with cond:
+            self._interactive_active = max(0, self._interactive_active - 1)
+            cond.notify_all()
+
     @staticmethod
     def _seat_of(seats: dict, model: dict) -> str:
         """Which seat a model sits in ('deep' or 'reader'); both, when one model fills both seats, counts as deep."""
@@ -1911,15 +1947,25 @@ class CodexManager:
             if len(cands) > 1:
                 model = min(cands, key=lambda m: self.in_flight.get(self._model_key(m), 0))
         mkey = self._model_key(model)
+        interactive = agent in ("finder", "doubt", "idea_scribe")
         self.in_flight[mkey] = self.in_flight.get(mkey, 0) + 1
         try:
-            async with self._sem(model):
+            if interactive:
+                await self._begin_interactive()
+                try:
+                    return await self._llm_json(model, system, prompt, max_tokens=max_tokens)
+                finally:
+                    await self._end_interactive()
+            await self._acquire_bg_slot(mkey)
+            try:
                 ag = art["agents"].get(agent)
                 if ag is not None:
                     used = ag.setdefault("used", {})
                     st = self._seat_of(seats, model)
                     used[st] = used.get(st, 0) + 1
                 return await self._llm_json(model, system, prompt, max_tokens=max_tokens)
+            finally:
+                await self._release_bg_slot(mkey)
         finally:
             self.in_flight[mkey] = max(0, self.in_flight.get(mkey, 1) - 1)
 
@@ -3203,7 +3249,7 @@ class CodexManager:
                     f"Location: {file_ctx or '(general)'} {blk_ctx}\n"
                     f"Developer said/wrote:\n{raw[:2000]}"
                 )
-                parsed = await self._call(art, "line_explainer", sys_p, usr_p, 320, borrow=True, seat="reader")
+                parsed = await self._call(art, "idea_scribe", sys_p, usr_p, 320, borrow=True, seat="reader")
                 if isinstance(parsed, dict) and str(parsed.get("text") or "").strip():
                     text_out = str(parsed["text"]).strip()[:6000]
                     if not forced_kind and str(parsed.get("kind") or "").lower() in ("idea", "change", "bug", "question"):
@@ -3258,8 +3304,11 @@ class CodexManager:
 
         parts: list[str] = [f"DOCUMENT / CODEBASE: {art.get('title') or art['id']}"]
         arch = art.get("architecture") or {}
-        if arch.get("headline") or arch.get("summary"):
-            parts.append(f"OVERALL ARCHITECTURE: {arch.get('headline') or ''}\n{(arch.get('summary') or '')[:900]}")
+        if scope == "codebase":
+            if arch.get("headline") or arch.get("summary"):
+                parts.append(f"OVERALL ARCHITECTURE: {arch.get('headline') or ''}\n{(arch.get('summary') or '')[:900]}")
+        elif arch.get("headline"):
+            parts.append(f"CODEBASE HEADLINE: {arch['headline'][:220]}")
 
         label_parts: list[str] = []
         if scope == "codebase":
@@ -3373,7 +3422,7 @@ class CodexManager:
                 if out_txt:
                     parts.append("CELL OUTPUT SNIPPET:\n" + out_txt[:1400])
 
-        # Compact global map of systems & blocks so cross-codebase conceptual doubts work too
+        # Compact global map ONLY when user explicitly selects "Whole codebase" scope (keeps per-cell context laser-focused & fast!)
         if scope == "codebase":
             mbs = art.get("multiblocks") or []
             if mbs:
@@ -3386,10 +3435,6 @@ class CodexManager:
                     "BLOCKS INDEX:\n"
                     + "\n".join(f"- {b['id']} ({b.get('cell_label') or ''}) {b.get('title') or ''}: {(b.get('core_purpose') or '')[:140]}" for b in blocks[:65])
                 )
-        elif blocks:
-            # Tiny 1-line neighbor map (up to 35 blocks) so model knows what else exists
-            map_lines = [f"{b['id']}: {b.get('title') or ''}" for b in blocks[:35]]
-            parts.append("OTHER BLOCKS IN CODEBASE: " + " | ".join(map_lines))
 
         # User's saved notes on this anchor (if any)
         notes = art.get("notes") or []
@@ -3439,13 +3484,13 @@ class CodexManager:
                 "content": f"{sys_prompt}\n\n---\n\nACTIVE READING CONTEXT ({anchor_label}):\n\n{ctx_text}",
             },
         ]
-        for turn in history_in[-10:]:
+        for turn in history_in[-6:]:
             if not isinstance(turn, dict):
                 continue
             role = turn.get("role")
             content = str(turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
-                msgs.append({"role": role, "content": content[:2600]})
+                msgs.append({"role": role, "content": content[:2200]})
         msgs.append({"role": "user", "content": q[:3000]})
 
         demo = self.hub.cfg.demo or self._all_mock()
@@ -3474,6 +3519,7 @@ class CodexManager:
 
         mkey = self._model_key(model)
         self.in_flight[mkey] = self.in_flight.get(mkey, 0) + 1
+        await self._begin_interactive()
         try:
             text, thinking, usage = await stream_chat(
                 self.hub.http,
@@ -3486,6 +3532,7 @@ class CodexManager:
         except ChatError as e:
             raise ApiError(502, f"Model error: {e}") from e
         finally:
+            await self._end_interactive()
             self.in_flight[mkey] = max(0, self.in_flight.get(mkey, 1) - 1)
 
         clean_text = strip_think(text or "").strip() or (text or "").strip()

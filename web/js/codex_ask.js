@@ -63,9 +63,9 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
     },
   }, deepThink ? 'Deep' : 'Fast');
 
-  const clearBtn = h('button.cx-ask-ic-btn', {
+  const clearBtn = h('button.cx-ask-pill-btn', {
     type: 'button',
-    title: 'New chat',
+    title: 'Clear this doubt chat & start fresh',
     'aria-label': 'Clear chat',
     onclick: (e) => {
       e.stopPropagation();
@@ -75,7 +75,7 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
       renderMessages();
       inputTa.focus();
     },
-  }, icon('refresh', 13));
+  }, 'Clear');
 
   const expandBtn = h('button.cx-ask-ic-btn', {
     type: 'button',
@@ -107,8 +107,11 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
     type: 'button',
     title: 'Switch between this section and whole codebase context',
     onclick: () => {
+      stopStream();
       scopeOverride = scopeOverride === 'here' ? 'codebase' : 'here';
+      loadHistory();
       paintContextBar();
+      renderMessages();
     },
   }, 'This spot');
   const ctxBar = h('div.cx-ask-ctx', null,
@@ -332,19 +335,28 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
     if (open && rect && !isPhone()) applyRect(rect, false);
   });
 
-  // ---------------------------------------------------------------- history & context
+  // ---------------------------------------------------------------- history & context (strictly isolated per cell/block)
 
+  function anchorKeyOf(a, scope) {
+    if (scope === 'codebase' || !a) return 'codebase';
+    if (a.block_id) return `blk:${a.block_id}`;
+    if (a.cell_index != null) return `cell:${a.cell_index}`;
+    if (a.file) return `file:${a.file}`;
+    return 'codebase';
+  }
   function histKey() {
-    return jobId ? `sabha.codex.ask.hist.${jobId}` : '';
+    if (!jobId) return '';
+    return `sabha.codex.ask.hist.${jobId}.${anchorKeyOf(anchor, scopeOverride)}`;
   }
   function saveHistory() {
     const k = histKey();
     if (!k) return;
-    const trimmed = messages.filter((m) => !m.streaming).slice(-24);
+    const trimmed = messages.filter((m) => !m.streaming && m.role !== 'context').slice(-16);
     ssSet(k, trimmed);
   }
-  function loadHistory(id) {
-    const saved = id ? ssGet(`sabha.codex.ask.hist.${id}`) : null;
+  function loadHistory() {
+    const k = histKey();
+    const saved = k ? ssGet(k) : null;
     messages = Array.isArray(saved) ? saved : [];
   }
 
@@ -485,7 +497,7 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
     const usedSel = anchor && anchor.selection ? anchor.selection.trim() : '';
     const histPayload = messages
       .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text)
-      .slice(-10)
+      .slice(-6)
       .map((m) => ({ role: m.role, content: m.text }));
 
     messages.push({ role: 'user', text: q, selection: usedSel });
@@ -616,13 +628,9 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
   // ---------------------------------------------------------------- public API
 
   function openFor({ jobId: id, jobTitle: title, anchor: nextAnchor, triggerEl }) {
-    const jobChanged = id && id !== jobId;
+    const prevKey = histKey();
     jobId = id || jobId;
     jobTitle = title || jobTitle;
-    if (jobChanged) {
-      stopStream();
-      loadHistory(jobId);
-    }
 
     // Grab any user-selected text on the page as bonus context if not already provided
     let sel = (nextAnchor && nextAnchor.selection) || '';
@@ -631,15 +639,13 @@ export function createCodexDoubtWindow({ onSaveAsIdea } = {}) {
       if (s && s.length <= 1500 && !win.contains(window.getSelection().anchorNode)) sel = s;
     }
 
-    const prevLabel = anchor && anchor.label;
     anchor = nextAnchor ? { ...nextAnchor, selection: sel } : { scope: 'codebase', label: jobTitle || 'Codebase', selection: sel };
     scopeOverride = anchor.scope === 'codebase' ? 'codebase' : 'here';
 
-    if (open && prevLabel && anchor.label && prevLabel !== anchor.label && messages.length > 0) {
-      const last = messages[messages.length - 1];
-      if (!last || last.role !== 'context' || last.text !== anchor.label) {
-        messages.push({ role: 'context', text: anchor.label });
-      }
+    const nextKey = histKey();
+    if (nextKey !== prevKey) {
+      stopStream();
+      loadHistory();
     }
 
     if (!open) {

@@ -113,6 +113,8 @@ def test_doubt_context_and_ask_demo() -> None:
     assert "Tree-sitter instead of ast" in ctx
     assert "nx.DiGraph()" in ctx
     assert "Graph initialized: 12 nodes" in ctx
+    assert "OTHER BLOCKS IN CODEBASE" not in ctx
+    assert "BLOCKS INDEX:" not in ctx
 
     pieces: list[tuple[str, str]] = []
     res = asyncio.run(cm.ask_doubt(cid, {
@@ -130,3 +132,23 @@ def test_doubt_context_and_ask_demo() -> None:
     assert "SIVA Core Architecture" in label_all
     assert "Training & Optimization Pipeline" in ctx_all
     assert "BLOCKS INDEX:" in ctx_all
+
+
+def test_interactive_priority_throttles_without_stopping_bg() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="sabha-prio-"))
+    cm = _make_manager(tmp)
+
+    async def run() -> None:
+        assert cm._bg_limit() == 6
+        await cm._begin_interactive()
+        assert cm._bg_limit() == 2  # throttled for user speed, never 0 so bg keeps moving
+        await cm._acquire_bg_slot("m1")
+        await cm._acquire_bg_slot("m1")
+        assert cm._bg_in_flight["m1"] == 2
+        await cm._end_interactive()
+        assert cm._bg_limit() == 6
+        await cm._release_bg_slot("m1")
+        await cm._release_bg_slot("m1")
+        assert cm._bg_in_flight["m1"] == 0
+
+    asyncio.run(run())
