@@ -278,17 +278,17 @@ export function initSmoothCaret() {
 
   // Re-anchor smoothly if the user scrolls any container or resizes the window
   document.addEventListener('scroll', (e) => {
-    if (!activeEl || !visible) return;
+    if (!activeEl) return;
     if (e.target === activeEl) {
       schedule(true, false);
-    } else {
+    } else if (document.activeElement === activeEl) {
       cacheMetrics(activeEl);
       paintNow(true, false);
     }
   }, true);
 
   window.addEventListener('resize', () => {
-    if (activeEl && visible) {
+    if (activeEl && document.activeElement === activeEl) {
       cacheMetrics(activeEl);
       paintNow(true, false);
     }

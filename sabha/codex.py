@@ -3226,6 +3226,275 @@ class CodexManager:
         reply = ai_reply or f"Saved [{kind_out.upper()}] on {loc}."
         return {"note": note, "assistant_reply": reply, "total_notes": len(art.get("notes") or [])}
 
+    # ---------------------------------------------------------------- Fast Context-Aware AI Doubt Assistant
+
+    def _build_doubt_context(self, art: dict, body: dict) -> tuple[str, str]:
+        """Build a tight, high-signal context pack for the anchored cell/block/file/codebase so answers are sharp & fast."""
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        cells_by_idx = {int(c["index"]): c for c in cells if "index" in c}
+        blocks = art.get("blocks") or []
+        blocks_by_id = {str(b["id"]): b for b in blocks if b.get("id")}
+        mbs_by_id = {str(m["id"]): m for m in (art.get("multiblocks") or []) if m.get("id")}
+        lex = art.get("line_explanations") or {}
+        is_repo = doc.get("source_type") == "repo"
+
+        scope = str(body.get("scope") or "").strip().lower()
+        block_id = str(body.get("block_id") or "").strip()
+        file_path = str(body.get("file") or "").strip()
+        cell_index = body.get("cell_index")
+        try:
+            cell_index = int(cell_index) if cell_index is not None and cell_index != "" else None
+        except (TypeError, ValueError):
+            cell_index = None
+        selection = str(body.get("selection") or "").strip()[:1600]
+
+        blk = blocks_by_id.get(block_id) if block_id else None
+        if blk is not None and cell_index is None:
+            cell_index = int(blk["cell_index"]) if blk.get("cell_index") is not None else None
+        cell = cells_by_idx.get(cell_index) if cell_index is not None else None
+        if cell is None and file_path:
+            cell = next((c for c in cells if (c.get("path") or c.get("label")) == file_path), None)
+
+        parts: list[str] = [f"DOCUMENT / CODEBASE: {art.get('title') or art['id']}"]
+        arch = art.get("architecture") or {}
+        if arch.get("headline") or arch.get("summary"):
+            parts.append(f"OVERALL ARCHITECTURE: {arch.get('headline') or ''}\n{(arch.get('summary') or '')[:900]}")
+
+        label_parts: list[str] = []
+        if scope == "codebase":
+            label_parts.append(art.get("title") or "Whole codebase")
+        elif blk is not None:
+            label_parts.append(f"{blk['id']} · {blk.get('title') or ''}")
+        elif cell is not None:
+            c_lbl = cell.get("label") or f"Cell {cell.get('index')}"
+            c_ttl = cell.get("title") or ""
+            label_parts.append(f"{c_lbl} — {c_ttl}".strip(" —"))
+        elif file_path:
+            label_parts.append(file_path)
+        else:
+            label_parts.append(art.get("title") or "Codebase")
+        anchor_label = " · ".join(p for p in label_parts if p)[:140]
+
+        # System / Multi-block context
+        mb = mbs_by_id.get(str(blk.get("multiblock_id") or "")) if blk else None
+        if mb is None and cell is not None:
+            cell_blks = [b for b in blocks if b.get("cell_index") == cell.get("index")]
+            if cell_blks and cell_blks[0].get("multiblock_id"):
+                mb = mbs_by_id.get(str(cell_blks[0]["multiblock_id"]))
+        if mb is not None and scope != "codebase":
+            parts.append(
+                f"SYSTEM ({mb['id']} {mb.get('title') or ''}): "
+                f"{(mb.get('core_purpose') or '')[:350]}"
+                + (f"\nRole: {mb['architecture_role'][:250]}" if mb.get("architecture_role") else "")
+            )
+
+        # Focused block details + upstream/downstream links
+        if blk is not None and scope != "codebase":
+            b_lines = [
+                f"FOCUSED BLOCK: {blk['id']} — {blk.get('title') or ''} ({blk.get('cell_label') or ''} {self._span(art, blk)})",
+            ]
+            if blk.get("core_purpose"):
+                b_lines.append(f"Purpose: {blk['core_purpose'][:500]}")
+            if blk.get("codebase_role"):
+                b_lines.append(f"Role in codebase: {blk['codebase_role'][:400]}")
+            if blk.get("how"):
+                b_lines.append(f"Mechanics: {blk['how'][:500]}")
+            if blk.get("inputs"):
+                b_lines.append("Inputs: " + ", ".join(str(x) for x in blk["inputs"][:10]))
+            if blk.get("outputs"):
+                b_lines.append("Outputs: " + ", ".join(str(x) for x in blk["outputs"][:10]))
+            if blk.get("output_evidence"):
+                b_lines.append(f"Observed output: {blk['output_evidence'][:320]}")
+            up = [f"<- {r.get('kind', '')} from {r.get('id', '')} ({r.get('title', '')}): {str(r.get('why') or '')[:120]}" for r in (blk.get("upstream") or [])[:6]]
+            dn = [f"-> {r.get('kind', '')} {r.get('id', '')} ({r.get('title', '')}): {str(r.get('why') or '')[:120]}" for r in (blk.get("downstream") or [])[:6]]
+            if up:
+                b_lines.append("Upstream links:\n  " + "\n  ".join(up))
+            if dn:
+                b_lines.append("Downstream links:\n  " + "\n  ".join(dn))
+            parts.append("\n".join(b_lines))
+
+        # Source code slice (block-focused or cell/file-focused)
+        code_budget = 6800
+        if scope != "codebase":
+            target_cells: list[dict] = []
+            if cell is not None:
+                target_cells = [cell]
+            elif file_path:
+                target_cells = [c for c in cells if (c.get("path") or c.get("label")) == file_path][:3]
+            if target_cells:
+                c0 = target_cells[0]
+                off = (c0["start_line"] - 1) if is_repo else 0
+                c_lines = [ln for c in target_cells for ln in (c.get("lines") or [])]
+                if blk is not None:
+                    # Include block lines plus small surrounding context (12 lines before/after)
+                    lo_n = max(1, int(blk["start_line"]) - 12)
+                    hi_n = int(blk["end_line"]) + 12
+                    picked = [ln for ln in c_lines if lo_n <= int(ln["n"]) <= hi_n]
+                else:
+                    picked = c_lines
+                rendered: list[str] = []
+                used_c = 0
+                for ln in picked:
+                    ln_num = int(ln["n"]) - off
+                    line_s = f"L{ln_num}: {ln['text']}"
+                    if used_c + len(line_s) + 1 > code_budget:
+                        rendered.append(f"... ({len(picked) - len(rendered)} more lines omitted for speed)")
+                        break
+                    rendered.append(line_s)
+                    used_c += len(line_s) + 1
+                if rendered:
+                    hdr = f"SOURCE CODE ({c0.get('label') or c0.get('path') or 'cell'} — {c0.get('title') or ''}):"
+                    parts.append(hdr + "\n```" + (c0.get("lang") or "") + "\n" + "\n".join(rendered) + "\n```")
+                # Include line explanations for picked lines if concise
+                ex_items: list[str] = []
+                ex_used = 0
+                for ln in picked[:120]:
+                    ex = lex.get(str(ln["n"]))
+                    if not ex:
+                        continue
+                    s = f"L{int(ln['n']) - off}: {ex.get('short') or ''} — {ex.get('detail') or ''}".strip(" —")
+                    if ex_used + len(s) > 2200:
+                        break
+                    ex_items.append(s)
+                    ex_used += len(s)
+                if ex_items:
+                    parts.append("LINE EXPLANATIONS:\n" + "\n".join(ex_items))
+                # Include blocks inside this cell when anchored to a cell (not a single block)
+                if blk is None:
+                    c_blks = [b for b in blocks if b.get("cell_index") == c0.get("index")]
+                    if c_blks:
+                        parts.append(
+                            "BLOCKS IN THIS CELL:\n"
+                            + "\n".join(f"- {b['id']} {b.get('title') or ''} ({self._span(art, b)}): {(b.get('core_purpose') or '')[:180]}" for b in c_blks[:18])
+                        )
+                # Cell execution output snippet
+                out_txt = str(c0.get("output") or "").strip()
+                if out_txt:
+                    parts.append("CELL OUTPUT SNIPPET:\n" + out_txt[:1400])
+
+        # Compact global map of systems & blocks so cross-codebase conceptual doubts work too
+        if scope == "codebase":
+            mbs = art.get("multiblocks") or []
+            if mbs:
+                parts.append(
+                    "SYSTEMS:\n"
+                    + "\n".join(f"- {m['id']} {m.get('title') or ''}: {(m.get('core_purpose') or '')[:220]}" for m in mbs[:24])
+                )
+            if blocks:
+                parts.append(
+                    "BLOCKS INDEX:\n"
+                    + "\n".join(f"- {b['id']} ({b.get('cell_label') or ''}) {b.get('title') or ''}: {(b.get('core_purpose') or '')[:140]}" for b in blocks[:65])
+                )
+        elif blocks:
+            # Tiny 1-line neighbor map (up to 35 blocks) so model knows what else exists
+            map_lines = [f"{b['id']}: {b.get('title') or ''}" for b in blocks[:35]]
+            parts.append("OTHER BLOCKS IN CODEBASE: " + " | ".join(map_lines))
+
+        # User's saved notes on this anchor (if any)
+        notes = art.get("notes") or []
+        rel_notes = [
+            n for n in notes
+            if (blk and n.get("block_id") == blk["id"])
+            or (file_path and n.get("file") == file_path)
+        ][:6]
+        if rel_notes:
+            parts.append("USER'S SAVED NOTES HERE:\n" + "\n".join(f"- [{(n.get('kind') or 'idea').upper()}] {str(n.get('text') or '')[:240]}" for n in rel_notes))
+
+        if selection:
+            parts.append(f"HIGHLIGHTED SNIPPET THE USER SELECTED:\n\"\"\"\n{selection}\n\"\"\"")
+
+        return "\n\n".join(parts), anchor_label
+
+    async def ask_doubt(self, cid: str, body: dict, *, on_piece=None) -> dict:
+        """Fast, context-aware conversational doubt solver for any cell, block, file, or whole codebase."""
+        art = self.jobs.get(cid)
+        if art is None:
+            art = self.get_or_pull(cid)
+            art = self.jobs[cid]
+        q = str(body.get("question") or body.get("q") or "").strip()
+        if not q:
+            raise ApiError(400, "ask a question first")
+        deep_think = bool(body.get("think", False))
+        history_in = body.get("history") if isinstance(body.get("history"), list) else []
+
+        ctx_text, anchor_label = self._build_doubt_context(art, body)
+        sys_prompt = (
+            "You are Sabha's Doubt Solver — a sharp, warm, crystal-clear engineering & research tutor embedded "
+            "right inside Code Codex.\n"
+            "The user is reading code or a technical document and has a doubt about a concept, formula, line, "
+            "design choice, or how pieces fit together.\n"
+            "Rules:\n"
+            "1. Answer the doubt DIRECTLY in the first 1-2 sentences with clear intuition, then give exact mechanics.\n"
+            "2. Ground explanations in the provided code/context (cite line numbers like `L677` or block IDs like `B22` when relevant), "
+            "and also explain underlying CS/ML/math concepts clearly from first principles when the user asks conceptual questions.\n"
+            "3. Keep responses tight, scannable, and fast to read: short paragraphs, crisp bullet points, `$...$` / `$$...$$` for math, "
+            "and tiny code snippets only when they clarify.\n"
+            "4. Never invent behavior that contradicts the code shown. If something is outside the visible snippet, say so briefly and still explain the general concept."
+        )
+
+        msgs: list[dict] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "system", "content": f"ACTIVE READING CONTEXT ({anchor_label}):\n\n{ctx_text}"},
+        ]
+        for turn in history_in[-10:]:
+            if not isinstance(turn, dict):
+                continue
+            role = turn.get("role")
+            content = str(turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                msgs.append({"role": role, "content": content[:2600]})
+        msgs.append({"role": "user", "content": q[:3000]})
+
+        demo = self.hub.cfg.demo or self._all_mock()
+        if demo:
+            answer = (
+                f"**Context:** `{anchor_label}`\n\n"
+                f"*(Demo mode — no live GPU model loaded.)* You asked: _{q[:220]}_\n\n"
+                "Once a GPU model (`deep` or `reader`) is ready, I'll stream full grounded explanations using the exact code, block links, and concepts here."
+            )
+            if on_piece:
+                on_piece("text", answer)
+            return {"answer": answer, "anchor": anchor_label, "model": "demo-mock"}
+
+        seats = self._seat_models()
+        cands = [m for m in (seats.get("reader"), seats.get("deep"), *self._pool_models()) if m and m.get("status") != "starting"]
+        if not cands:
+            raise ApiError(503, "No ready model yet — wait a moment for the GPU model to finish loading.")
+        # Pick the least-loaded ready model for lowest latency
+        model = min(cands, key=lambda m: self.in_flight.get(self._model_key(m), 0))
+        extra = dict(model.get("extra_body") or {})
+        if not deep_think:
+            extra.update({"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0.25})
+        else:
+            extra.setdefault("temperature", 0.35)
+        req_model = {**model, "extra_body": extra}
+
+        mkey = self._model_key(model)
+        self.in_flight[mkey] = self.in_flight.get(mkey, 0) + 1
+        try:
+            text, thinking, usage = await stream_chat(
+                self.hub.http,
+                req_model,
+                msgs,
+                on_piece=on_piece,
+                max_tokens=1400 if deep_think else 900,
+                timeout_s=180,
+            )
+        except ChatError as e:
+            raise ApiError(502, f"Model error: {e}") from e
+        finally:
+            self.in_flight[mkey] = max(0, self.in_flight.get(mkey, 1) - 1)
+
+        clean_text = strip_think(text or "").strip() or (text or "").strip()
+        return {
+            "answer": clean_text,
+            "thinking": (thinking or "").strip()[:3000],
+            "anchor": anchor_label,
+            "model": model.get("name") or model.get("served_name") or "model",
+            "usage": usage,
+        }
+
     # ---------------------------------------------------------------- explain more files, line by line, on demand
 
     def _explain_total(self, art: dict) -> int:
@@ -3366,6 +3635,66 @@ def add_routes(router, hub_of, body_of) -> None:
         b = await body_of(request)
         return web.json_response(await cx(request).idea_assist(request.match_info["id"], b), status=201)
 
+    async def codex_ask(request):
+        b = await body_of(request)
+        cid = request.match_info["id"]
+        mgr = cx(request)
+        if b.get("stream", True) is False:
+            return web.json_response(await mgr.ask_doubt(cid, b))
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+        await resp.prepare(request)
+
+        loop = asyncio.get_running_loop()
+        q_ev: asyncio.Queue = asyncio.Queue()
+
+        def on_piece(kind: str, piece: str) -> None:
+            loop.call_soon_threadsafe(q_ev.put_nowait, (kind, piece))
+
+        async def run_ask() -> None:
+            try:
+                res = await mgr.ask_doubt(cid, b, on_piece=on_piece)
+                await q_ev.put(("done", res))
+            except ApiError as e:
+                await q_ev.put(("error", {"error": e.message, "status": e.status}))
+            except Exception as e:
+                log.exception("codex_ask failed")
+                await q_ev.put(("error", {"error": str(e) or "Could not answer right now"}))
+
+        task = asyncio.create_task(run_ask())
+        try:
+            while True:
+                kind, payload = await q_ev.get()
+                if kind in ("text", "thinking"):
+                    chunk = json.dumps({"type": kind, "delta": payload}, ensure_ascii=False)
+                    await resp.write(f"data: {chunk}\n\n".encode("utf-8"))
+                elif kind == "done":
+                    chunk = json.dumps({"type": "done", **payload}, ensure_ascii=False)
+                    await resp.write(f"data: {chunk}\n\n".encode("utf-8"))
+                    break
+                elif kind == "error":
+                    chunk = json.dumps({"type": "error", **payload}, ensure_ascii=False)
+                    await resp.write(f"data: {chunk}\n\n".encode("utf-8"))
+                    break
+        except (asyncio.CancelledError, ConnectionResetError):
+            task.cancel()
+        finally:
+            if not task.done():
+                task.cancel()
+        try:
+            await resp.write_eof()
+        except Exception:
+            pass
+        return resp
+
     async def codex_explain(request):
         b = await body_of(request)
         return web.json_response(cx(request).explain_cells(request.match_info["id"], b.get("cells") or []))
@@ -3494,6 +3823,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/codex/{id}/find", codex_find)
     router.add_post("/api/codex/{id}/navigate", codex_navigate)
     router.add_post("/api/codex/{id}/idea-assist", codex_idea_assist)
+    router.add_post("/api/codex/{id}/ask", codex_ask)
     router.add_post("/api/codex/{id}/remap", codex_remap)
     router.add_post("/api/codex/{id}/explain", codex_explain)
     router.add_post("/api/codex/{id}/explanations/clear", codex_clear_explanations)
