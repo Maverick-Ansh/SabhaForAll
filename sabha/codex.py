@@ -1953,7 +1953,7 @@ class CodexManager:
             if interactive:
                 await self._begin_interactive()
                 try:
-                    return await self._llm_json(model, system, prompt, max_tokens=max_tokens)
+                    return await self._llm_json(model, system, prompt, max_tokens=max_tokens, priority="high")
                 finally:
                     await self._end_interactive()
             await self._acquire_bg_slot(mkey)
@@ -1963,7 +1963,7 @@ class CodexManager:
                     used = ag.setdefault("used", {})
                     st = self._seat_of(seats, model)
                     used[st] = used.get(st, 0) + 1
-                return await self._llm_json(model, system, prompt, max_tokens=max_tokens)
+                return await self._llm_json(model, system, prompt, max_tokens=max_tokens, priority="bg")
             finally:
                 await self._release_bg_slot(mkey)
         finally:
@@ -1990,14 +1990,16 @@ class CodexManager:
 
     # ---------------------------------------------------------------- LLM helper
 
-    async def _llm_json(self, model: dict, system: str, prompt: str, max_tokens: int = 3200) -> dict | None:
+    async def _llm_json(self, model: dict, system: str, prompt: str, max_tokens: int = 3200, *,
+                        priority: str = "bg") -> dict | None:
         if self.hub.cfg.demo or not model or model.get("kind") == "mock":
             return None
         req_model = {**model, "extra_body": {**(model.get("extra_body") or {}), **NO_THINK}}
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         for attempt in range(2):
             try:
-                text, _, _ = await stream_chat(self.hub.http, req_model, msgs, max_tokens=max_tokens, timeout_s=600)
+                text, _, _ = await stream_chat(self.hub.http, req_model, msgs, max_tokens=max_tokens,
+                                               timeout_s=600, priority=priority)
                 obj = _parse_json_obj(text)
                 if obj is not None:
                     return obj
@@ -3528,6 +3530,7 @@ class CodexManager:
                 on_piece=on_piece,
                 max_tokens=1400 if deep_think else 900,
                 timeout_s=180,
+                priority="high",
             )
         except ChatError as e:
             raise ApiError(502, f"Model error: {e}") from e

@@ -885,9 +885,11 @@ class StudyManager:
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         path = exchanges.path_for(self.hub.cfg.data_dir, "study", st["id"])
         on_piece = (lambda kind, piece: on_delta(piece) if kind == "text" and piece else None) if on_delta else None
+        prio = "high" if (step == "ask" or step.startswith("paragraph")) else "bg"
         with exchanges.recording(path, track=NAMES[guide], asked=NAMES[guide], step=step, round=0,
                                  title=(st.get("title") or "")[:120]):
-            text, thinking, _ = await stream_chat(self.hub.http, model, msgs, on_piece=on_piece, max_tokens=max_tokens, timeout_s=600)
+            text, thinking, _ = await stream_chat(self.hub.http, model, msgs, on_piece=on_piece,
+                                                  max_tokens=max_tokens, timeout_s=600, priority=prio)
         text = strip_think(text).strip()
         if not text and thinking:
             raise ChatError("the model spent its whole turn thinking and said nothing")

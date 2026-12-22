@@ -172,22 +172,81 @@ def strip_think(text: str) -> str:
     return text.replace("</think>", "").replace("<think>", "")
 
 
+# ---------------------------------------------------------------- Hub-wide LLM priority lane (per GPU base_url)
+# Interactive user calls (priority="high": Ask Doubt, Talk, Ira, Study Ask/Explain, Find, Idea Scribe)
+# bypass background queues and enter vLLM immediately, while background batch jobs (priority="bg":
+# Codex line/block analysis, Study background guides) share a bounded concurrency pool that yields
+# cleanly during user turns without ever stopping or cancelling background work.
+
+_BG_MAX_NORMAL = 4
+_BG_MAX_YIELD = 1
+
+
+class _ModelLane:
+    __slots__ = ("high_active", "bg_active", "cond")
+
+    def __init__(self) -> None:
+        self.high_active = 0
+        self.bg_active = 0
+        self.cond = asyncio.Condition()
+
+
+_LANES: dict[tuple[int, str], _ModelLane] = {}
+
+
+def _lane_for(base_url: str) -> _ModelLane:
+    key = (id(asyncio.get_running_loop()), (base_url or "default").rstrip("/"))
+    lane = _LANES.get(key)
+    if lane is None:
+        if len(_LANES) > 32:
+            _LANES.clear()
+        lane = _ModelLane()
+        _LANES[key] = lane
+    return lane
+
+
 # ---------------------------------------------------------------- OpenAI-compatible client
 
 
-async def stream_chat(http, model, messages, on_piece=None, **kw):
+async def stream_chat(http, model, messages, on_piece=None, *, priority: str = "high", **kw):
     """Stream one chat completion (see _stream_chat). When the caller marked the call with exchanges.recording(...),
     the whole exchange (system, input, answer, thinking, tokens, seconds, error) is written for Conversations."""
-    if exchanges.RECORD.get() is None:
-        return await _stream_chat(http, model, messages, on_piece, **kw)
-    t0 = time.time()
-    try:
-        text, thinking, usage = await _stream_chat(http, model, messages, on_piece, **kw)
-    except ChatError as e:
-        exchanges.write(model, messages, "", "", None, t0, error=str(e))
-        raise
-    exchanges.write(model, messages, text, thinking, usage, t0, calls=kw.get("calls"))
-    return text, thinking, usage
+    lane = _lane_for((model or {}).get("base_url") or "")
+    is_bg = priority == "bg"
+
+    async def _run():
+        if exchanges.RECORD.get() is None:
+            return await _stream_chat(http, model, messages, on_piece, **kw)
+        t0 = time.time()
+        try:
+            text, thinking, usage = await _stream_chat(http, model, messages, on_piece, **kw)
+        except ChatError as e:
+            exchanges.write(model, messages, "", "", None, t0, error=str(e))
+            raise
+        exchanges.write(model, messages, text, thinking, usage, t0, calls=kw.get("calls"))
+        return text, thinking, usage
+
+    if is_bg:
+        async with lane.cond:
+            await lane.cond.wait_for(
+                lambda: lane.bg_active < (_BG_MAX_YIELD if lane.high_active > 0 else _BG_MAX_NORMAL)
+            )
+            lane.bg_active += 1
+        try:
+            return await _run()
+        finally:
+            async with lane.cond:
+                lane.bg_active = max(0, lane.bg_active - 1)
+                lane.cond.notify_all()
+    else:
+        async with lane.cond:
+            lane.high_active += 1
+        try:
+            return await _run()
+        finally:
+            async with lane.cond:
+                lane.high_active = max(0, lane.high_active - 1)
+                lane.cond.notify_all()
 
 
 async def _stream_chat(
