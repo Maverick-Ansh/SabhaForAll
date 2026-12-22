@@ -27,6 +27,10 @@ RE_CELL_A = re.compile(
     r"^\s*Cell\s*\[(?P<num>\d+)\]\s*\|\s*id:\s*(?P<cid>[^\s|]+)\s*\|\s*type:\s*(?P<ctype>\w+)",
     re.I,
 )
+# Table of Contents dot-leader lines like "Cell 01 · Probe the box . . . . . . 16"
+RE_TOC_LEADER = re.compile(r"(?:\.\s*){4,}\d*\s*$")
+RE_TOC_ONLY = re.compile(r"^(?:[\s.·•…0-9\-–—]+|Cell\s+\d+\b.*(?:\.\s*){3,}\d*)$", re.I)
+
 # Style B: "Cell 00 • In [2] import subprocess..." or "Cell 00 · In [2] ..."
 RE_CELL_B = re.compile(
     r"^\s*Cell\s+(?P<num>\d+)\s*[•·|\-–—]\s*(?:In\s*\[(?P<ec>\d+|\s*)\])?\s*(?P<title>.*)$",
@@ -203,13 +207,13 @@ def _extract_structured_cells(cleaned_pages: list[list[str]]) -> list[dict]:
             out.pop(0)
         while out and not out[-1].strip():
             out.pop()
-        if code:
+        if code and not RE_TOC_ONLY.fullmatch(code[0].strip()) and any(ln.strip() and not RE_TOC_ONLY.fullmatch(ln.strip()) for ln in code):
             cells.append(cur)
         cur = None
 
     for pno, line in stream:
         m_a = RE_CELL_A.match(line)
-        m_b = RE_CELL_B.match(line) if not m_a else None
+        m_b = RE_CELL_B.match(line) if (not m_a and not RE_TOC_LEADER.search(line)) else None
         m_c = RE_CELL_C.match(line) if not (m_a or m_b) else None
 
         if m_a or m_b or m_c:
