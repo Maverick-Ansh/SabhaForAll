@@ -125,7 +125,7 @@ class Bare(Base):
             from .. import webtools
 
             try:
-                page = await asyncio.to_thread(webtools.read_url, arg)
+                page = await asyncio.to_thread(webtools.fetch_live_page, arg, max_chars=6000)
                 text = (page.get("text") or "")[:6000] if isinstance(page, dict) else str(page)[:6000]
                 ms = int((time.perf_counter() - t0) * 1000)
                 a.log("web", c=call_id, query=arg, queries=[arg], intent="webread", engines=["webread"],
