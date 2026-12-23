@@ -249,6 +249,10 @@
 .bf-web-src small { display: block; color: var(--ink-3); font-size: 11px; margin-top: 1px; }
 .bf-web-link { color: var(--sky-deep); font-weight: 600; text-decoration: none; }
 .bf-web-link:hover { text-decoration: underline; }
+.bf-xray-det { margin-top: 4px; border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; background: rgba(var(--ink-rgb), .03); }
+.bf-xray-det summary { cursor: pointer; font: 600 11px var(--f-mono); color: var(--ink-2); user-select: none; }
+.bf-xray-det summary:hover { color: var(--ink); }
+.bf-xray-pre { margin: 6px 0 2px; font: 11px/1.45 var(--f-mono); color: var(--ink-2); white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
 .bf-node.web rect { stroke: var(--sky); stroke-width: 2; }
 .bf-ikind.web { background: var(--sky-soft); color: var(--sky-deep); }
 .bf-swm-mode { font: 600 9.5px var(--f-mono); color: var(--ink-3); }

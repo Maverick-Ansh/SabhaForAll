@@ -948,7 +948,7 @@ export function createBattlefield() {
           spokenIds.push(rec.id);
         }
       }
-      const spokenText = f.text(spokenIds).trim();
+      const spokenText = f.text(spokenIds).replace(/^\s*`{3,}(?=\s*[A-Za-z#*\-0-9])/, '').trim();
       const atEnd = cur >= f.ticks.length - 1;
       const displayMd = spokenText || (atEnd && A.final ? A.final : '');
 

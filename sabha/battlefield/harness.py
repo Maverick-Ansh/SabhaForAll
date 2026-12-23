@@ -46,7 +46,7 @@ webread "https://example.com/article"
 ```
 or any shell command. One block per turn; it runs immediately and returns the output. Every block starts in the same folder; files stay, shell variables do not. To write a file, use cat with a quoted heredoc.
 
-Verify with websearch or shell commands whenever you are unsure. When finished, answer in polished Markdown without a bash block."""
+Verify with websearch or shell commands whenever you are unsure. When looking up multiple people, companies, or distinct topics, run a focused `websearch` for each separately so results stay sharp. When finished, answer in polished Markdown without a bash block."""
 
 TEAM = """
 
@@ -145,33 +145,36 @@ class Bare(Base):
         runner.engine = hub.web_research.engine
         runner.atlas = hub.web_research.atlas
         q_eff = f"arxiv paper {arg}" if tool == "papers" else arg
-        res = await asyncio.to_thread(runner.search, q_eff, include_web=True, include_github_atlas=True, limit=6)
+        res = await asyncio.to_thread(runner.search, q_eff, include_web=True, include_github_atlas=True, limit=8)
         atoms = res.get("atoms") or []
         ms = int((time.perf_counter() - t0) * 1000)
+        lines = [f"[Sabha WebSearch v3 · {len(atoms)} grounded results in {ms}ms across {', '.join(res.get('engines') or ['v3'])}]"]
+        for i, x in enumerate(atoms[:8], 1):
+            lines.append(f"[{i}] {x.get('title') or x.get('url')} ({x.get('url') or ''})")
+            snip = (x.get("excerpt") or x.get("passage") or x.get("snippet") or "").strip()
+            if snip:
+                lines.append("    " + snip[:520].replace("\n", " "))
+        out = "\n".join(lines)
         a.log(
             "web", c=call_id, query=arg, queries=[q_eff],
+            initiator="Model Autonomous Tool Call",
             intent="research_paper" if tool == "papers" else "agent_search",
             engines=res.get("engines") or [], fetched=len(atoms), dropped=0, elapsed_ms=ms,
+            injected_text=out[:4500],
             sources=[
                 {
-                    "title": (x.get("title") or "")[:90],
+                    "title": (x.get("title") or "")[:110],
                     "url": x.get("url") or "",
                     "domain": x.get("domain") or "",
-                    "utility": round(float(x.get("score") or 0.8), 2),
+                    "via": x.get("via") or x.get("kind") or "web",
+                    "utility": round(float(x.get("utility") or x.get("score") or 0.8), 2),
                     "verdict": "high_value",
-                    "snippet": (x.get("snippet") or x.get("passage") or "")[:220],
+                    "snippet": (x.get("excerpt") or x.get("passage") or x.get("snippet") or "")[:360],
                 }
-                for x in atoms[:6]
+                for x in atoms[:8]
             ],
         )
-        lines = [f"[Sabha WebSearch v3 · {len(atoms)} grounded results in {ms}ms across {', '.join(res.get('engines') or ['v3'])}]"]
-        for i, x in enumerate(atoms[:6], 1):
-            lines.append(f"[{i}] {x.get('title') or x.get('url')} ({x.get('url') or ''})")
-            snip = (x.get("passage") or x.get("snippet") or "").strip()
-            if snip:
-                lines.append("    " + snip[:450].replace("\n", " "))
-        out = "\n".join(lines)
-        a.log("run", c=call_id, out=out[:2500], code=0, ms=ms)
+        a.log("run", c=call_id, out=out[:5000], code=0, ms=ms)
         return out
 
     async def work(self, text: str) -> str:

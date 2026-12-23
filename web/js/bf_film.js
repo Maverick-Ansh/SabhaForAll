@@ -313,12 +313,12 @@ export class Film {
     T.said.push(ev.id); C.said.push(rec); A.said.push(rec);
     const key = norm(w);
     if (key) { if (!A.saidAt.has(key)) A.saidAt.set(key, []); A.saidAt.get(key).push(rec.n); }
-    if (w === '<|im_end|>' || w === '<|endoftext|>') { T.block = null; return; }
-    if (w === '<think>') { T.mode = 'thinks'; return; }
-    if (w === '</think>') { T.mode = 'says'; T.block = null; return; }
-    if (w === '<tool_call>') { this.open(A, tick, 'runs'); T.mode = 'runs'; return; }
-    if (w === '</tool_call>') { T.mode = 'says'; T.block = null; return; }
-    if (A.harness === 'bare' && T.mode === 'says' && /^\s*```/.test(w)) { T.block = null; T.mode = 'fence'; T.lang = ''; T.code = ''; return; }
+    if (w === '<|im_end|>' || w === '<|endoftext|>') { rec.mode = 'ctrl'; T.block = null; return; }
+    if (w === '<think>') { rec.mode = 'thinks'; T.mode = 'thinks'; return; }
+    if (w === '</think>') { rec.mode = 'thinks'; T.mode = 'says'; T.block = null; return; }
+    if (w === '<tool_call>') { rec.mode = 'runs'; this.open(A, tick, 'runs'); T.mode = 'runs'; return; }
+    if (w === '</tool_call>') { rec.mode = 'runs'; T.mode = 'says'; T.block = null; return; }
+    if (A.harness === 'bare' && T.mode === 'says' && /^\s*```/.test(w)) { rec.mode = 'fence'; T.block = null; T.mode = 'fence'; T.lang = ''; T.code = ''; return; }
     if (T.mode === 'fence') {
       if (T.lang !== null) {
         if (!w.includes('\n')) { T.lang += w; return; }
@@ -385,26 +385,35 @@ export class Film {
   on_web(ev, tick, A) {
     A.webs.push({ tick, ev });
     const srcs = ev.sources || [];
-    const engs = (ev.engines || []).slice(0, 6).join(', ') || 'sabha-inhouse-v3';
+    const engs = (ev.engines || []).slice(0, 8).join(', ') || 'sabha-inhouse-v3';
     const qs = (ev.queries || (ev.query ? [ev.query] : [])).join(' · ');
+    const inj = ev.injected_text || '';
+    let injEl = null;
+    if (inj) {
+      injEl = h('details', 'bf-xray-det',
+        h('summary', '', `Exact extra text fed back into model (${num(inj.length)} chars)`),
+        h('pre', 'bf-xray-pre', inj));
+    }
     const card = h('div', 'bf-web-card',
       h('div', 'bf-swm-h',
         h('span', 'bf-zbadge web', `WEBSEARCH v3 · ${ev.intent || 'web'}`),
+        ev.initiator ? h('span', 'bf-swm-mode', ev.initiator) : null,
         h('span', 'bf-swm-mode', `${engs}`),
         h('span', 'bf-swm-e', `${srcs.length} sources · ${Math.round(ev.elapsed_ms || 0)}ms`)),
       qs ? h('div', 'bf-swm-meta', `Queries: ${qs}`) : null,
-      srcs.length ? h('div', 'bf-web-srcs', ...srcs.slice(0, 5).map((s) => {
+      srcs.length ? h('div', 'bf-web-srcs', ...srcs.slice(0, 8).map((s) => {
         const aEl = h('a', 'bf-web-link', s.title || s.url);
         aEl.href = s.url || '#'; aEl.target = '_blank'; aEl.rel = 'noopener';
         return h('div', 'bf-web-src',
           aEl,
-          h('span', 'bf-mono bf-dim', s.domain ? ` (${s.domain})` : ''),
+          h('span', 'bf-mono bf-dim', s.domain ? ` (${s.domain}${s.via ? ' · ' + s.via : ''})` : ''),
           s.snippet ? h('small', '', s.snippet) : null);
-      })) : h('div', 'bf-swm-meta', 'No live hits returned.'));
+      })) : h('div', 'bf-swm-meta', 'No live hits returned.'),
+      injEl);
     const bl = this.open(A, tick, 'web', 'swm');
     bl.t.append(card);
     if (A.T) A.T.block = null;
-    A.wire.push({ tick, who: 'WebSearch v3', text: `${ev.intent || 'web'} [${engs}] -> ${srcs.length} sources (${Math.round(ev.elapsed_ms || 0)}ms)\n${qs}` });
+    A.wire.push({ tick, who: 'WebSearch v3', text: `${ev.intent || 'web'} [${engs}] -> ${srcs.length} sources (${Math.round(ev.elapsed_ms || 0)}ms)\n${qs}\n\n${inj || ''}`.trim() });
   }
 
   on_swm_sculpt(ev, tick, A) {
@@ -431,8 +440,12 @@ export class Film {
   on_run(ev, tick, A) {
     if (ev.start) { A.wire.push({ tick, who: 'runs', text: ev.cmd }); return; }
     const ok = ev.code === 0;
+    const outTxt = (ev.out || '').trim();
+    const det = outTxt ? h('details', 'bf-xray-det',
+      h('summary', '', `Inspect returned tool output (${num(outTxt.length)} chars)`),
+      h('pre', 'bf-xray-pre', outTxt)) : null;
     const m = h('div', 'bf-b line ' + (ok ? '' : 'bad'), h('div', 'bf-v', ok ? 'ok' : 'fail'),
-      h('div', 'bf-t', ...(ok ? [`took ${secs((ev.ms || 0) / 1000)}`] : [h('b', '', `failed, exit ${ev.code}`), `, ${secs((ev.ms || 0) / 1000)}`])));
+      h('div', 'bf-t', ...(ok ? [`took ${secs((ev.ms || 0) / 1000)}`] : [h('b', '', `failed, exit ${ev.code}`), `, ${secs((ev.ms || 0) / 1000)}`]), det));
     A.scroll.append(m); tick.els.push(m);
     tick.fail = !ok;
     A.wire.push({ tick, who: 'result', text: `exit ${ev.code}, ${secs((ev.ms || 0) / 1000)}\n${ev.out || ''}` });

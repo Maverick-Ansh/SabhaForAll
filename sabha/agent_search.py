@@ -757,16 +757,34 @@ class AgentSearch:
                 })
 
         if include_web:
-            web_res = self.engine.search(query, target_good=min(6, limit), max_fetch_total=8)
+            web_res = self.engine.search(query, target_good=min(8, limit), max_fetch_total=8)
             for pg in web_res.get("kept") or []:
+                ex = (pg.get("best_excerpt") or pg.get("snippet") or "")[:900]
+                util = float(pg.get("utility") or 0.55)
                 atoms.append({
-                    "kind": "web_page",
+                    "kind": "web_snippet" if str(pg.get("via") or "").startswith("search_snippet") else "web_page",
                     "title": pg.get("title") or pg.get("domain"),
                     "url": pg.get("url"),
                     "domain": pg.get("domain"),
                     "via": pg.get("via"),
-                    "utility": float(pg.get("utility") or 0.5),
-                    "excerpt": (pg.get("best_excerpt") or "")[:900],
+                    "utility": util,
+                    "score": util,
+                    "snippet": (pg.get("snippet") or ex)[:300],
+                    "excerpt": ex,
+                })
+            for sn in (web_res.get("snippet_only") or [])[:4]:
+                ex = (sn.get("snippet") or "")[:600]
+                util = float(sn.get("utility_pred") or 0.48)
+                atoms.append({
+                    "kind": "web_snippet",
+                    "title": sn.get("title") or sn.get("domain"),
+                    "url": sn.get("url"),
+                    "domain": sn.get("domain"),
+                    "via": "search_snippet",
+                    "utility": util,
+                    "score": util,
+                    "snippet": ex[:300],
+                    "excerpt": ex,
                 })
 
         # Deduplicate by URL & rank by utility
