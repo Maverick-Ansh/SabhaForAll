@@ -70,6 +70,20 @@ export function createWatch() {
   const stat = (label) => { const v = h('div.stat-v.display.italic', null, '0'); return { el: h('div.stat', null, v, h('div.micro', null, label)), v }; };
   const stats = { running: stat('Running'), steps: stat('Steps'), tools: stat('Tool calls'), tokens: stat('Tokens') };
   const focusChip = h('button.chip.focus-chip', { hidden: true, onclick: () => focus(null) });
+  const bfCount = h('span.bf-entry-cnt', { hidden: true });
+  const bfEntry = h('button.bf-entry-pill', {
+    title: 'Enter BattleField: glass-box agent telemetry, model energy & discomfort, and ADITI SWM forensics',
+    onclick: () => nav.openBattlefield(),
+  }, h('span.bf-entry-dot'), h('span.bf-entry-txt', null, 'seeTheBattleField'), bfCount, icon('chev-right', 13));
+  const refreshBfPill = () => {
+    get('/api/battlefield/state').then((st) => {
+      const n = (st && st.runs && st.runs.length) || 0;
+      const liveN = (st && st.runs || []).filter((r) => r.status === 'running').length;
+      if (liveN > 0) { setText(bfCount, `${liveN} live`); bfCount.hidden = false; bfEntry.classList.add('live'); }
+      else if (n > 0) { setText(bfCount, `${n}`); bfCount.hidden = false; bfEntry.classList.remove('live'); }
+      else { bfCount.hidden = true; bfEntry.classList.remove('live'); }
+    }).catch(() => {});
+  };
   const empty = h('div.stage-empty', { hidden: true },
     h('div.qe-mark', { 'aria-hidden': 'true' }, lotusGlyph(28)),
     h('div.qe-text', null, h('div.qe-title', null, 'The sabha is quiet.'),
@@ -78,6 +92,7 @@ export function createWatch() {
   const stage = h('section.stage', null,
     h('div.orbit-wrap', null, canvas),
     h('div.stage-top', null, focusChip),
+    bfEntry,
     h('div.stage-stats', null, Object.values(stats).map((s) => s.el)),
     empty);
 
@@ -94,6 +109,7 @@ export function createWatch() {
   // ---------- research, code codex & desk (polled) ----------
   let rTlAt = 0;
   async function pollAll() {
+    refreshBfPill();
     await Promise.all([pollResearch(), pollCodex(), pollDesk()]);
   }
   async function pollCodex() {

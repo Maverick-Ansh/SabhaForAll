@@ -6,5 +6,6 @@ export const nav = {
   openMission(id, tab) { void id; void tab; },
   watchMission(id) { void id; },
   openCrew(tab) { void tab; },
+  openBattlefield() {},
   openPalette() {},
 };
