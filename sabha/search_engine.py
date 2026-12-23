@@ -2485,10 +2485,11 @@ def _prov_ddgs_meta(query: str, n: int) -> list[dict]:
             body = str(r.get("body") or r.get("snippet") or "").strip()
             if not title or not href:
                 continue
-            # Skip unresolved Brave relative redirects (/go/v1/...) unless we can't get direct URLs
-            if href.startswith("/"):
+            # Skip unresolved Brave relative redirects (/go/v1/...) and sponsored ad click trackers
+            if href.startswith("/") or not href.startswith("http"):
                 continue
-            if not href.startswith("http"):
+            hl = href.lower()
+            if any(ad in hl for ad in ("bing.com/aclick", "duckduckgo.com/y.js", "doubleclick.net", "googleadservices.com", "/cbclk?")):
                 continue
             key = webtools.normalize_url(href) or href.lower()
             if key in seen:
@@ -2795,15 +2796,129 @@ def _prov_hn(query: str, n: int) -> list[dict]:
     return webtools._hn(q_hn, min(n, 6))
 
 
+_YC_CACHE: dict[str, object] = {"ts": 0.0, "data": []}
+_YC_LOCK = threading.Lock()
+_STARTUP_RX = re.compile(r"\b(startup|startups|crunchbase|y\s*combinator|yc\s+batch|yc\b|funding|seed\s+round|series\s+[a-d]|founders?|venture\s+capital)\b", re.I)
+
+
+def _prov_yc_startups(query: str, n: int) -> list[dict]:
+    """Zero-key Open-Source Y Combinator Startups Directory (6,400+ companies, cached 6h)."""
+    now_t = time.time()
+    data: list[dict] = []
+    with _YC_LOCK:
+        if _YC_CACHE["data"] and (now_t - float(_YC_CACHE["ts"])) < 6 * 3600:
+            data = _YC_CACHE["data"]  # type: ignore
+    if not data:
+        raw, _, _, _ = _http_get("https://yc-oss.github.io/api/companies/all.json", timeout=12, max_bytes=16_000_000)
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            with _YC_LOCK:
+                _YC_CACHE["ts"] = now_t
+                _YC_CACHE["data"] = parsed
+            data = parsed
+    if not data:
+        return []
+    skip_words = {"startup", "startups", "crunchbase", "list", "lists", "scrape", "yc", "combinator", "company", "companies", "funding", "2025", "2026"}
+    terms = [t for t in _content_terms(query) if t not in skip_words][:6]
+    scored: list[tuple[float, dict]] = []
+    for c in data:
+        name = str(c.get("name") or "")
+        one = str(c.get("one_liner") or "")
+        desc = str(c.get("long_description") or "")
+        tags = " ".join(str(x) for x in (c.get("tags") or []))
+        ind = str(c.get("industry") or "") + " " + str(c.get("subindustry") or "")
+        blob = f"{name} {one} {tags} {ind} {desc[:300]}".lower()
+        if terms:
+            hits_t = sum(1 for t in terms if t in blob)
+            if hits_t == 0:
+                continue
+            sc = hits_t / len(terms)
+            if any(t in (name + " " + one).lower() for t in terms):
+                sc += 0.35
+        else:
+            sc = 0.5
+        batch = str(c.get("batch") or "")
+        if any(y in batch for y in ("2026", "2027", "2025", "W26", "S26", "W25", "S25", "F25", "X25")):
+            sc += 0.25
+        if str(c.get("status") or "").lower() == "active":
+            sc += 0.08
+        scored.append((sc, c))
+    scored.sort(key=lambda x: (-x[0], -(x[1].get("launched_at") or 0)))
+    out: list[dict] = []
+    for _sc, c in scored[:n]:
+        name = str(c.get("name") or "")
+        url = str(c.get("website") or c.get("url") or "").strip()
+        if not url.startswith("http"):
+            url = f"https://www.ycombinator.com/companies/{c.get('slug') or name.lower()}"
+        batch = str(c.get("batch") or "")
+        one = str(c.get("one_liner") or "").strip()
+        ind = str(c.get("subindustry") or c.get("industry") or "").strip()
+        tsize = c.get("team_size")
+        st = str(c.get("status") or "")
+        bits = [b for b in (f"YC {batch}" if batch else "", ind, f"Team: {tsize}" if tsize else "", st, one) if b]
+        out.append({
+            "title": f"{name} ({batch}) — YC Startup Directory" if batch else f"{name} — YC Startup Directory",
+            "url": url,
+            "snippet": " · ".join(bits)[:380],
+            "date": batch,
+        })
+    return out
+
+
 def _prov_arxiv(query: str, n: int) -> list[dict]:
-    q_clean = " ".join(_content_terms(query)[:5]) or query
-    hits = webtools.papers(q_clean, min(n, 6))
-    return [{
-        "title": p["title"],
-        "url": p["url"],
-        "snippet": (p.get("abstract") or "")[:340],
-        "date": webtools.fmt_date(p.get("date")),
-    } for p in hits]
+    """Zero-key arXiv search: uses live Daily RSS (`rss.arxiv.org`) for 'today/latest' queries + Atom API."""
+    want_today = bool(re.search(r"\b(today|today'?s|daily|latest|newest|just\s+published|recent|this\s+week)\b", query, re.I))
+    stop_q = {"today", "todays", "daily", "latest", "newest", "recent", "arxiv", "paper", "papers", "research", "new", "2025", "2026"}
+    terms = [t for t in _content_terms(query) if t not in stop_q][:6]
+    out: list[dict] = []
+    seen: set[str] = set()
+    if want_today:
+        try:
+            raw, _, _, _ = _http_get("https://rss.arxiv.org/rss/cs.AI", timeout=10, max_bytes=4_000_000, headers={"User-Agent": "SabhaSearch/3.0"})
+            rroot = ET.fromstring(raw)
+            pub_dt = webtools.fmt_date(rroot.findtext(".//channel/pubDate") or "")
+            scored_rss = []
+            for it in rroot.findall(".//item"):
+                title = " ".join((it.findtext("title") or "").split())
+                link = (it.findtext("link") or "").strip()
+                desc = webtools._strip(it.findtext("description") or "")
+                desc = re.sub(r"^arXiv:\S+\s+Announce\s+Type:\s+\S+\s+Abstract:\s*", "", desc, flags=re.I)
+                if not title or not link:
+                    continue
+                blob = f"{title} {desc}".lower()
+                if terms:
+                    m_cnt = sum(1 for t in terms if t in blob)
+                    if m_cnt == 0:
+                        continue
+                    score = m_cnt + (0.6 if any(t in title.lower() for t in terms) else 0.0)
+                else:
+                    score = 1.0
+                scored_rss.append((score, title, link, desc))
+            scored_rss.sort(key=lambda x: -x[0])
+            for _sc, title, link, desc in scored_rss[:n]:
+                seen.add(link)
+                out.append({
+                    "title": f"[arXiv Today] {title}",
+                    "url": link,
+                    "snippet": desc[:360],
+                    "date": pub_dt,
+                })
+        except Exception:
+            pass
+    if len(out) < n:
+        q_clean = " ".join(terms[:5]) or " ".join(_content_terms(query)[:5]) or query
+        hits = webtools.papers(q_clean, min(n, 6), newest=want_today)
+        for p in hits:
+            u = p.get("url") or ""
+            if u and u not in seen:
+                seen.add(u)
+                out.append({
+                    "title": p["title"],
+                    "url": u,
+                    "snippet": (p.get("abstract") or "")[:340],
+                    "date": webtools.fmt_date(p.get("date")),
+                })
+    return out[:n]
 
 
 # ---------------------------------------------------------------- Provider Half-Open Circuit Breaker (v2)
@@ -3114,12 +3229,15 @@ class DecisionHead:
                 ("news_rss", 0.98), ("ddg_lite", 0.95), ("hn", 0.90), ("local_index", 1.00),
             ],
         }
+        provs = list(recipes[intent])
+        if _STARTUP_RX.search(q) and not any(p[0] == "yc_startups" for p in provs):
+            provs.insert(1, ("yc_startups", 1.52))
         res = {
             "intent": intent,
             "freshness": freshness,
             "entities": _extract_entities(q),
             "terms": _content_terms(q),
-            "providers": recipes[intent],
+            "providers": provs,
         }
         self._route_cache.set(rkey, res, 3600.0)
         return res
@@ -3483,6 +3601,8 @@ class SabhaSearchEngine:
                 hits = _prov_ddgs_meta(query, per_engine)
             elif name == "github_users":
                 hits = _prov_github_users(query, per_engine)
+            elif name == "yc_startups":
+                hits = _prov_yc_startups(query, per_engine)
             elif name == "bing_rss":
                 hits = _prov_bing_rss(query, per_engine)
             elif name == "amazon_in":
