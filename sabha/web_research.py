@@ -466,7 +466,17 @@ class WebResearchManager:
             return rec
 
         # Stage 0: Front-Head Intent & Source Routing + Orthogonal Query Decomposition
+        wr_id = new_id("wr")
         route = self.engine.head.route(q, mode_in)
+        bf_obs = getattr(getattr(self.hub, "battlefield", None), "observer", None)
+        bf_rid = ""
+        if bf_obs is not None:
+            try:
+                m_pick = self._pick("deep") or self._pick("reader")
+                m_lbl = (m_pick.get("name") if isinstance(m_pick, dict) else "") or "Sabha WebScout"
+                bf_rid = bf_obs.start_web_research(wr_id, q, inferred_mode, route, model_name=m_lbl)
+            except Exception:
+                bf_rid = ""
         step(f"Front-Head routing ({route['intent']} · {route['freshness']}) & planning search angles…")
         if seed_queries:
             queries = [str(x).strip()[:150] for x in seed_queries if str(x or "").strip()][:5]
@@ -583,6 +593,18 @@ class WebResearchManager:
                         kept_pages[nu] = pg
                         all_offers.extend(pg.get("offers") or [])
                     rejected_audit.extend(fj["rejected"])
+            if bf_obs is not None and bf_rid:
+                try:
+                    bf_obs.log_web_round(
+                        wr_id, rd, cur_queries, sorted(engines_used),
+                        list(kept_pages.values())[:8] or fresh_cands[:6],
+                        {"intent": route["intent"], "freshness": route["freshness"],
+                         "candidates_triaged": total_triaged, "pre_dropped": total_pre_dropped,
+                         "fetched_total": total_fetched, "rejected_useless": len(rejected_audit)},
+                        elapsed_ms=(time.time() - t0) * 1000.0,
+                    )
+                except Exception:
+                    pass
 
             if rd >= max_rounds:
                 break
@@ -691,8 +713,15 @@ class WebResearchManager:
         if not report:
             report = self._deterministic_report(q, inferred_mode, merged_offers, sources)
 
+        if bf_obs is not None and bf_rid:
+            try:
+                await bf_obs.finish_web_research(wr_id, report)
+            except Exception:
+                pass
+
         rec = {
-            "id": new_id("wr"),
+            "id": wr_id,
+            "battlefield_id": bf_rid,
             "query": q,
             "mode": inferred_mode,
             "depth": depth,

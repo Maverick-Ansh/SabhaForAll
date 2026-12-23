@@ -16,6 +16,7 @@ from ..util import ApiError
 from . import harness as H
 from . import wire
 from .arena import DOWN, Arena
+from .observer import SabhaObserver
 from .store import Store
 from .tasks import TASKS
 
@@ -32,12 +33,14 @@ class BattlefieldManager:
         engine_key = os.environ.get("BW_ENGINE_KEY", "")
         window = int(os.environ.get("SABHA_BATTLEFIELD_WINDOW", "32768"))
         self.arena = Arena(hub, self.dir, engine_urls, engine_key, self.store, window=window)
+        self.observer = SabhaObserver(self)
         self._started = False
 
     def start(self) -> None:
         if self._started:
             return
         self._started = True
+        self.observer.start()
         loop = asyncio.get_running_loop()
         loop.create_task(self._boot())
 
@@ -48,6 +51,7 @@ class BattlefieldManager:
             asyncio.create_task(self.store.open())
 
     async def close(self) -> None:
+        await self.observer.close()
         await self.arena.close()
 
 
@@ -358,6 +362,36 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
         await resp.write(text.encode())
         return resp
 
+    async def agent_websearch(request):
+        """Zero-key Sabha In-House v3 WebSearch endpoint for BattleField shell agents."""
+        a = _actor(request)
+        if not a:
+            return web.json_response({"error": "unknown key"}, status=401)
+        b = await request.json()
+        q = str(b.get("query") or "").strip()
+        if not q:
+            return web.json_response({"error": "query required"}, status=400)
+        hub = _hub(request)
+        from ..agent_search import AgentSearch
+
+        runner = AgentSearch(hub.cfg.data_dir, atlas_path=hub.web_research.atlas.path)
+        runner.engine = hub.web_research.engine
+        runner.atlas = hub.web_research.atlas
+        res = await asyncio.to_thread(runner.search, q, include_web=True, include_github_atlas=True, limit=int(b.get("limit") or 6))
+        atoms = res.get("atoms") or []
+        a.log(
+            "web", c=f"{a.id}{a.calls}", query=q, queries=[q], intent="agent_search",
+            engines=res.get("engines") or [], fetched=len(atoms), dropped=0,
+            elapsed_ms=res.get("elapsed_ms", 0),
+            sources=[
+                {"title": (x.get("title") or "")[:90], "url": x.get("url") or "", "domain": x.get("domain") or "",
+                 "utility": round(float(x.get("score") or 0.8), 2), "verdict": "high_value",
+                 "snippet": (x.get("snippet") or x.get("passage") or "")[:200]}
+                for x in atoms[:6]
+            ],
+        )
+        return web.json_response(res)
+
     r.add_get("/api/battlefield/state", get_state)
     r.add_post("/api/battlefield/runs", create_run)
     r.add_post("/api/battlefield/runs/cleanup", post_cleanup)
@@ -371,3 +405,4 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
     r.add_post("/api/battlefield/v1/chat/completions", v1_chat)
     r.add_post("/api/battlefield/v1/responses", v1_responses)
     r.add_post("/api/battlefield/agent/ask", agent_ask)
+    r.add_post("/api/battlefield/agent/websearch", agent_websearch)

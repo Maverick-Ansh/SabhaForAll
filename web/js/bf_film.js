@@ -115,7 +115,7 @@ export class Film {
     for (const c of ev.actors) {
       const A = {
         ...c, ticks: [], calls: {}, talks: [], T: null, said: [], reads: [],
-        files: [], wire: [], sents: [], saidAt: new Map(), swm: [],
+        files: [], wire: [], sents: [], saidAt: new Map(), swm: [], webs: [],
       };
       if (c.harness === 'world') A.steps = [];
       const st = h('span', 'bf-st'), ml = h('div', 'bf-ml'), mood = h('span', 'bf-mood-pill'), scroll = h('div', 'bf-scroll');
@@ -380,6 +380,31 @@ export class Film {
     bl.t.append(card);
     if (A.T) A.T.block = null;
     A.wire.push({ tick, who: 'SWM · ADITI', text: `${zone} (H=${ev.allowed_horizon}) E_prod=${ev.E_prod} E_man=${ev.E_manifold} σ_ep=${ev.E_epistemic_std} -> ${ev.verdict}\n${ev.action || ''}` });
+  }
+
+  on_web(ev, tick, A) {
+    A.webs.push({ tick, ev });
+    const srcs = ev.sources || [];
+    const engs = (ev.engines || []).slice(0, 6).join(', ') || 'sabha-inhouse-v3';
+    const qs = (ev.queries || (ev.query ? [ev.query] : [])).join(' · ');
+    const card = h('div', 'bf-web-card',
+      h('div', 'bf-swm-h',
+        h('span', 'bf-zbadge web', `WEBSEARCH v3 · ${ev.intent || 'web'}`),
+        h('span', 'bf-swm-mode', `${engs}`),
+        h('span', 'bf-swm-e', `${srcs.length} sources · ${Math.round(ev.elapsed_ms || 0)}ms`)),
+      qs ? h('div', 'bf-swm-meta', `Queries: ${qs}`) : null,
+      srcs.length ? h('div', 'bf-web-srcs', ...srcs.slice(0, 5).map((s) => {
+        const aEl = h('a', 'bf-web-link', s.title || s.url);
+        aEl.href = s.url || '#'; aEl.target = '_blank'; aEl.rel = 'noopener';
+        return h('div', 'bf-web-src',
+          aEl,
+          h('span', 'bf-mono bf-dim', s.domain ? ` (${s.domain})` : ''),
+          s.snippet ? h('small', '', s.snippet) : null);
+      })) : h('div', 'bf-swm-meta', 'No live hits returned.'));
+    const bl = this.open(A, tick, 'web', 'swm');
+    bl.t.append(card);
+    if (A.T) A.T.block = null;
+    A.wire.push({ tick, who: 'WebSearch v3', text: `${ev.intent || 'web'} [${engs}] -> ${srcs.length} sources (${Math.round(ev.elapsed_ms || 0)}ms)\n${qs}` });
   }
 
   on_swm_sculpt(ev, tick, A) {

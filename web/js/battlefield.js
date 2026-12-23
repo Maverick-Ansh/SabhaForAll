@@ -962,6 +962,7 @@ export function createBattlefield() {
         return pill;
       });
       const filesNow = A.files.filter((x) => x.tick.i <= cur);
+      const websNow = (A.webs || []).filter((x) => x.tick.i <= cur);
       const checkTick = [...A.ticks].reverse().find((t) => t.i <= cur && t.k === 'check');
 
       const head = h('div', 'bf-out-head',
@@ -993,6 +994,15 @@ export function createBattlefield() {
       }
 
       const footBits = [];
+      if (websNow.length) {
+        const allSrcs = websNow.flatMap((w) => w.ev.sources || []).slice(0, 6);
+        footBits.push(h('div', 'bf-out-pills', h('small', 'bf-dim', `WebSearch v3 (${websNow.length} round${websNow.length === 1 ? '' : 's'}): `),
+          ...allSrcs.map((s) => {
+            const lk = h('a', 'bf-zbadge web bf-click-pill', (s.domain || s.title || 'source').slice(0, 32));
+            lk.href = s.url || '#'; lk.target = '_blank'; lk.rel = 'noopener'; lk.title = s.title || s.url;
+            return lk;
+          })));
+      }
       if (swmPills.length) footBits.push(h('div', 'bf-out-pills', h('small', 'bf-dim', 'SWM Gates: '), ...swmPills));
       if (filesNow.length) {
         footBits.push(h('div', 'bf-out-pills', h('small', 'bf-dim', 'Files touched: '),
@@ -1019,11 +1029,13 @@ export function createBattlefield() {
     const swms = idx.swm_events || [];
     const ints = idx.interactions || [];
 
-    const W = 720, H = Math.max(190, 80 + actors.length * 64);
+    const hasWeb = edges.some((e) => e.from === 'web:v3' || e.to === 'web:v3') || (idx.web_count || 0) > 0;
+    const W = 740, H = Math.max(210, 90 + actors.length * 64);
     const nodes = [
       ...actors.map((a, i) => ({ id: `agent:${a.id}`, label: a.name, sub: short(a.model_name || a.model), x: 115, y: 55 + i * 68, kind: 'agent' })),
-      { id: 'harness', label: 'Harness', sub: 'Wire · Tools · Box', x: 360, y: H / 2, kind: 'harness' },
-      { id: 'swm:aditi', label: 'ADITI SWM', sub: '3-Band Energy · H=12/3/1', x: 605, y: H / 2, kind: 'swm' },
+      { id: 'harness', label: 'Harness', sub: 'Wire · Tools · Box', x: 365, y: hasWeb ? H * 0.34 : H / 2, kind: 'harness' },
+      ...(hasWeb ? [{ id: 'web:v3', label: 'WebSearch v3', sub: '16-Provider Zero-Key Mesh', x: 365, y: H * 0.76, kind: 'web' }] : []),
+      { id: 'swm:aditi', label: 'ADITI SWM', sub: '3-Band Energy · H=12/3/1', x: 615, y: H / 2, kind: 'swm' },
     ];
     const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
     const svg = domH('svg.bf-graph-svg', { viewBox: `0 0 ${W} ${H}` },
@@ -1044,6 +1056,7 @@ export function createBattlefield() {
 
     const kpis = h('div', 'bf-kpis',
       h('div', 'bf-kpi', h('b', '', num(idx.interactions_count || ints.length)), h('small', '', 'Interactions')),
+      h('div', 'bf-kpi', h('b', '', num(idx.web_count || 0)), h('small', '', 'WebSearch v3')),
       h('div', 'bf-kpi', h('b', '', num(idx.swm_count || swms.length)), h('small', '', 'SWM Gates')),
       h('div', 'bf-kpi', h('b', '', num(idx.swm_blocks || 0)), h('small', '', 'Hard Blocks (H=1)')),
       h('div', 'bf-kpi', h('b', '', `${Math.round((idx.peak_discomfort || 0) * 100)}%`), h('small', '', 'Peak Discomfort')),

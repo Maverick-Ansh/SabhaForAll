@@ -1,6 +1,7 @@
-"""BattleField Harnesses with native Sabha World Model (ADITI SWM) Gating.
+"""BattleField Harnesses with native Sabha World Model (ADITI SWM) Gating & Live WebSearch v3.
 
-    bare      transparent single-page harness with SWM energy gating + Q2 blindspot tracking
+    bare      transparent harness with SWM energy gating, Q2 blindspot tracking,
+              and native zero-key Sabha WebSearch v3 (`websearch`, `papers`, `webread`)
     deepseek  DeepSeek Harness (`dsh`), unmodified, routed through BattleField wire proxy
     sakana    Sakana Code (`sakana`), unmodified, routed through BattleField wire proxy
 """
@@ -9,13 +10,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import shlex
 import shutil
+import time
 
 from .box import kill
 from .wire import bash_block, parse
 
 KINDS = {
-    "bare": "Bare (SWM-Gated)",
+    "bare": "Bare (SWM-Gated + WebSearch)",
     "deepseek": "DeepSeek Harness",
     "sakana": "Sakana Code",
 }
@@ -23,19 +27,26 @@ KINDS = {
 OPEN = "<|im_end|>\n<|im_start|>user\n<tool_response>\n"
 CLOSE = "</tool_response>"
 
-BARE = """You are {name}. You can talk, and you have a shell in the folder {cwd}.
+BARE = """You are {name}. You can talk, search the live web, read web pages/papers, and run shell commands in {cwd}.
 
-If a message only needs an answer, answer in plain words straight away. Nothing has to be run.
+If a message only needs an answer you already know with high confidence, answer directly in polished Markdown.
 
-If it needs something done, write one bash block:
+Whenever you need current 2025/2026 facts, research papers, benchmarks, or anything done, write one bash block:
 
 ```bash
-the command
+websearch "your search query"
 ```
+or
+```bash
+papers "arxiv or research topic"
+```
+or
+```bash
+webread "https://example.com/article"
+```
+or any shell command. One block per turn; it runs immediately and returns the output. Every block starts in the same folder; files stay, shell variables do not. To write a file, use cat with a quoted heredoc.
 
-It runs at once and you get back what it printed. One block per turn. Every block starts in the same folder; files stay, shell variables do not. To write a file, use cat with a quoted heredoc.
-
-Look before you change things, and test what you made. When the task is finished, answer in plain words without a bash block."""
+Verify with websearch or shell commands whenever you are unsure. When finished, answer in polished Markdown without a bash block."""
 
 TEAM = """
 
@@ -80,13 +91,88 @@ class Base:
 
 
 class Bare(Base):
-    """Transparent SWM-gated harness: ask model -> score with ADITI SWM -> run -> track Q2 blindspots."""
+    """Transparent SWM-gated harness with built-in Sabha In-House v3 WebSearch."""
 
     MAX_TURNS = 40
 
     def __init__(self, actor):
         super().__init__(actor)
         self.messages: list[dict] = []
+
+    async def _maybe_builtin_web(self, cmd: str, call_id: str) -> str | None:
+        """Intercept `websearch`, `papers`, and `webread` directly through Sabha's 16-provider v3 engine."""
+        first_line = cmd.strip().splitlines()[0].strip() if cmd.strip() else ""
+        if "\n" in cmd.strip():
+            return None
+        m = re.match(r"^(websearch|papers|webread)\s+(.+)$", first_line)
+        if not m:
+            return None
+        tool, raw_arg = m.group(1), m.group(2).strip()
+        try:
+            parts = shlex.split(raw_arg)
+            arg = " ".join(p for p in parts if not p.startswith("--")).strip() or raw_arg.strip("\"'")
+        except ValueError:
+            arg = raw_arg.strip("\"'")
+        if not arg:
+            return "(empty query)"
+
+        a = self.a
+        hub = a.run.arena.hub
+        t0 = time.perf_counter()
+        a.log("run", c=call_id, cmd=first_line, start=True)
+
+        if tool == "webread":
+            from .. import webtools
+
+            try:
+                page = await asyncio.to_thread(webtools.read_url, arg)
+                text = (page.get("text") or "")[:6000] if isinstance(page, dict) else str(page)[:6000]
+                ms = int((time.perf_counter() - t0) * 1000)
+                a.log("web", c=call_id, query=arg, queries=[arg], intent="webread", engines=["webread"],
+                      fetched=1, dropped=0, elapsed_ms=ms,
+                      sources=[{"title": (page.get("title") if isinstance(page, dict) else arg)[:90], "url": arg,
+                                "domain": webtools.domain_of(arg), "utility": 0.9, "verdict": "high_value", "snippet": text[:200]}])
+                a.log("run", c=call_id, out=text[:2000], code=0, ms=ms)
+                return text or "(empty page)"
+            except Exception as e:
+                ms = int((time.perf_counter() - t0) * 1000)
+                a.log("run", c=call_id, out=f"webread error: {e}", code=1, ms=ms)
+                return f"webread error: {e}"
+
+        from ..agent_search import AgentSearch
+
+        runner = AgentSearch(hub.cfg.data_dir, atlas_path=hub.web_research.atlas.path)
+        runner.engine = hub.web_research.engine
+        runner.atlas = hub.web_research.atlas
+        q_eff = f"arxiv paper {arg}" if tool == "papers" else arg
+        res = await asyncio.to_thread(runner.search, q_eff, include_web=True, include_github_atlas=True, limit=6)
+        atoms = res.get("atoms") or []
+        ms = int((time.perf_counter() - t0) * 1000)
+        a.log(
+            "web", c=call_id, query=arg, queries=[q_eff],
+            intent="research_paper" if tool == "papers" else "agent_search",
+            engines=res.get("engines") or [], fetched=len(atoms), dropped=0, elapsed_ms=ms,
+            sources=[
+                {
+                    "title": (x.get("title") or "")[:90],
+                    "url": x.get("url") or "",
+                    "domain": x.get("domain") or "",
+                    "utility": round(float(x.get("score") or 0.8), 2),
+                    "verdict": "high_value",
+                    "snippet": (x.get("snippet") or x.get("passage") or "")[:220],
+                }
+                for x in atoms[:6]
+            ],
+        )
+        lines = [f"[Sabha WebSearch v3 · {len(atoms)} grounded results in {ms}ms across {', '.join(res.get('engines') or ['v3'])}]"]
+        for i, x in enumerate(atoms[:6], 1):
+            lines.append(f"[{i}] {x.get('title') or x.get('url')} ({x.get('url') or ''})")
+            snip = (x.get("passage") or x.get("snippet") or "").strip()
+            if snip:
+                lines.append("    " + snip[:450].replace("\n", " "))
+        out = "\n".join(lines)
+        a.log("run", c=call_id, out=out[:2500], code=0, ms=ms)
+        return out
 
     async def work(self, text: str) -> str:
         a = self.a
@@ -144,13 +230,19 @@ class Bare(Base):
                     self.messages.append({"role": "user", "content": f"<tool_response>\n{msg}\n</tool_response>"})
                     continue
 
+            # ---- Native Sabha In-House v3 WebSearch / Papers / WebRead
+            web_out = await self._maybe_builtin_web(cmd, got["c"])
+            if web_out is not None:
+                last_valid_cmd = cmd
+                self.messages.append({"role": "user", "content": f"<tool_response>\n{web_out}\n</tool_response>"})
+                continue
+
             slow = 1800 if a.role == "lead" and "ask " in cmd else 120
             a.log("run", c=got["c"], cmd=cmd, start=True)
             r = await a.box.sh(cmd, timeout=slow, env=self.env())
             a.log("run", c=got["c"], **r)
             a.files()
 
-            # ---- Q2 Blindspot Detection + Auto-Sculpt option (when FAST_GEODESIC failed!)
             if r["code"] == 0:
                 last_valid_cmd = cmd
             elif (

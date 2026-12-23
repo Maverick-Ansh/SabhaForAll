@@ -242,6 +242,15 @@
 .bf-zbadge.delib { background: var(--sun-soft); color: var(--sun-deep); }
 .bf-zbadge.block { background: rgba(239, 68, 68, .22); color: var(--coral-deep); }
 .bf-zbadge.sculpt { background: rgba(var(--lilac-rgb), .24); color: var(--lilac-deep); }
+.bf-zbadge.web { background: var(--sky-soft); color: var(--sky-deep); text-decoration: none; }
+.bf-web-card { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); border-left: 3px solid var(--sky); background: var(--card-strong); display: flex; flex-direction: column; gap: 6px; }
+.bf-web-srcs { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+.bf-web-src { font-size: 12px; line-height: 1.4; }
+.bf-web-src small { display: block; color: var(--ink-3); font-size: 11px; margin-top: 1px; }
+.bf-web-link { color: var(--sky-deep); font-weight: 600; text-decoration: none; }
+.bf-web-link:hover { text-decoration: underline; }
+.bf-node.web rect { stroke: var(--sky); stroke-width: 2; }
+.bf-ikind.web { background: var(--sky-soft); color: var(--sky-deep); }
 .bf-swm-mode { font: 600 9.5px var(--f-mono); color: var(--ink-3); }
 .bf-swm-e { margin-left: auto; font: 700 12px var(--f-mono); }
 .bf-swm-meta { font: 11px var(--f-mono); color: var(--ink-2); }

@@ -32,7 +32,7 @@ WAVE_BINS = 512
 IMPORTANT_KINDS = {
     "begin", "ctx", "stop", "dream0", "dream", "run", "h", "file",
     "ask", "answer", "world", "deep", "check", "say", "done", "end",
-    "crown", "note", "swm", "swm_sculpt", "hotspot", "voc", "span",
+    "crown", "note", "swm", "swm_sculpt", "web", "hotspot", "voc", "span",
 }
 
 
@@ -54,6 +54,7 @@ class Log:
         self.hotspots: list[dict] = []
         self.edges: dict[str, dict] = {}
         self.swm_events: list[dict] = []
+        self.web_events: list[dict] = []
         self._actor_swm: dict[str, tuple[str, Optional[float]]] = {}
         self._tok_count = 0
         self._discomfort_sum = 0.0
@@ -161,6 +162,24 @@ class Log:
                 "i": idx, "t": t_ms, "a": a, "kind": "swm_sculpt",
                 "summary": f"Titans Sculpt: E_bad {ev.get('E_bad_before')} -> {ev.get('E_bad_after')}",
             })
+        elif k == "web":
+            srcs = ev.get("sources") or []
+            engs = ev.get("engines") or []
+            qs = ev.get("queries") or ([ev.get("query")] if ev.get("query") else [])
+            bad = len(srcs) == 0
+            self._bump_edge(f"agent:{a}", "web:v3", "websearch", bad=bad)
+            self._bump_edge("web:v3", f"agent:{a}", f"{len(srcs)} sources", bad=bad)
+            rec = {
+                "i": idx, "t": t_ms, "a": a, "c": ev.get("c"),
+                "intent": ev.get("intent"), "engines": engs, "queries": qs,
+                "fetched": ev.get("fetched", len(srcs)), "dropped": ev.get("dropped", 0),
+                "elapsed_ms": ev.get("elapsed_ms", 0), "sources": srcs,
+            }
+            self.web_events.append(rec)
+            self.interactions.append({
+                "i": idx, "t": t_ms, "a": a, "kind": "web",
+                "summary": f"WebSearch ({ev.get('intent') or 'web'}): {len(srcs)} sources via {', '.join(engs[:4]) or 'v3'} · {(qs[0] if qs else '')[:65]}",
+            })
         elif k == "run":
             if ev.get("start"):
                 self._bump_edge(f"agent:{a}", "harness", "exec")
@@ -238,6 +257,7 @@ class Log:
             "interactions_count": len(self.interactions),
             "hotspots_count": len(self.hotspots),
             "swm_count": len(self.swm_events),
+            "web_count": len(self.web_events),
             "swm_blocks": swm_blocks,
             "swm_deliberate": swm_delib,
             "mean_discomfort": round(self._discomfort_sum / max(1, self._tok_count), 3),
@@ -247,6 +267,7 @@ class Log:
             "interactions": self.interactions[-1500:],
             "hotspots": self.hotspots[-400:],
             "swm_events": self.swm_events[-400:],
+            "web_events": self.web_events[-200:],
             "edges": edges_out,
             "waveform": self._downsample_waveform(),
         }
@@ -256,6 +277,7 @@ class Log:
             "interactions": len(self.interactions),
             "hotspots": len(self.hotspots),
             "swm_events": len(self.swm_events),
+            "web_events": len(self.web_events),
             "swm_blocks": sum(1 for x in self.swm_events if x.get("zone") == "HARD_BLOCK_H1_PROBE"),
             "peak_discomfort": round(self._discomfort_peak, 3),
             "mean_discomfort": round(self._discomfort_sum / max(1, self._tok_count), 3),
