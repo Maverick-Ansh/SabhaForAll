@@ -11,7 +11,7 @@ export const h = (tag, cls, ...kids) => {
 export const num = (n) => Number(n || 0).toLocaleString('en-US');
 export const secs = (s) => (s < 59.95 ? `${Math.round(s * 10) / 10}s` : `${Math.floor(Math.round(s) / 60)}m ${Math.round(s) % 60}s`);
 export const clock = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`.replace(':60.0', ':59.9');
-export const short = (m) => (m || '').replace(/^fleet:/, '').split('/').pop();
+export const short = (m) => (m || '').replace(/^fleet:/, '').replace(/\s*\(Sabha Fleet\)\s*$/i, '').split('/').pop();
 
 const ROLE = { bare: 'Bare (SWM-Gated)', deepseek: 'DeepSeek Harness', sakana: 'Sakana Code', world: 'World Model' };
 const GAP = 700;
@@ -119,9 +119,10 @@ export class Film {
       };
       if (c.harness === 'world') A.steps = [];
       const st = h('span', 'bf-st'), ml = h('div', 'bf-ml'), mood = h('span', 'bf-mood-pill'), scroll = h('div', 'bf-scroll');
+      const dispModel = short(c.model_name || c.model);
       const head = h('header', '',
         h('b', 'bf-nm', c.name),
-        h('span', 'bf-mod', A.steps ? c.model : `${short(c.model)} · ${ROLE[c.harness] || c.harness}`),
+        h('span', 'bf-mod', A.steps ? dispModel : `${dispModel} · ${ROLE[c.harness] || c.harness}`),
         mood, st, ml);
       A.col = h('section', 'bf-col', head, scroll);
       A.head = head; A.st = st; A.ml = ml; A.moodEl = mood; A.shown = new Set(); A.scroll = scroll;
@@ -443,7 +444,11 @@ export class Film {
     b.b.classList.toggle('bad', !ev.ok);
     tick.fail = !ev.ok;
   }
-  on_done(ev, tick, A) { A.wire.push({ tick, who: 'done', text: `${ev.state} after ${secs(ev.s || 0)}, ${num(ev.tokens)} tok in ${ev.calls} turns` }); if (A.T) A.T.block = null; }
+  on_done(ev, tick, A) {
+    A.final = ev.final || A.final || '';
+    A.wire.push({ tick, who: 'done', text: `${ev.state} after ${secs(ev.s || 0)}, ${num(ev.tokens)} tok in ${ev.calls} turns` });
+    if (A.T) A.T.block = null;
+  }
   on_deep(ev, tick, A) { (A.deep = A.deep || []).push(ev); }
   on_crown(ev) { this.crown = ev.a; }
 

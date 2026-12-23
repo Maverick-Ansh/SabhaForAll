@@ -35,8 +35,9 @@ NAMES = "Ash Birch Cedar Elm Fir Hazel Juniper Larch Maple Oak Pine Rowan Sage T
 
 
 class Actor:
-    def __init__(self, run: "Run", aid: str, name: str, model: str, harness: str, box: Box, role: str = "solo"):
+    def __init__(self, run: "Run", aid: str, name: str, model: str, harness: str, box: Box, role: str = "solo", model_name: str = ""):
         self.run, self.id, self.name, self.model, self.harness_name = run, aid, name, model, harness
+        self.model_name = model_name or model
         self.box, self.role = box, role
         self.key = secrets.token_urlsafe(18)
         self.calls = 0
@@ -60,7 +61,7 @@ class Actor:
             self.log("note", text=text, bad=True)
 
     def card(self):
-        return {"id": self.id, "name": self.name, "model": self.model, "harness": self.harness_name, "role": self.role}
+        return {"id": self.id, "name": self.name, "model": self.model, "model_name": self.model_name, "harness": self.harness_name, "role": self.role}
 
     def files(self):
         for ch in self.box.changes():
@@ -344,7 +345,7 @@ class Run:
             else:
                 box = Box(slot, self.id, slot, base_dir=box_base)
             role = "solo" if m["mode"] == "alone" else ("rival" if m["mode"] == "battle" else ("lead" if n == 0 else "helper"))
-            self.actors[slot] = Actor(self, slot, a["name"], a["model"], a["harness"], box, role)
+            self.actors[slot] = Actor(self, slot, a["name"], a["model"], a["harness"], box, role, model_name=a.get("model_name") or a["model"])
             self.arena.keys[self.actors[slot].key] = self.actors[slot]
         for box in {id(x.box): x.box for x in self.actors.values()}.values():
             box.put(m.get("files") or {})
@@ -550,8 +551,9 @@ class Arena:
         self.models: list[dict] = []
         self.http: aiohttp.ClientSession | None = None
         self.swm = SWMBridge(hub)
-        # Ensure user never lands on an empty blank page on first entry!
-        ensure_seed_runs(self.data / "runs", self.store.gone)
+        # Seed demo forensic sessions ONLY in demo mode (keeps real sessions decluttered from day 1!)
+        if getattr(hub.cfg, "demo", False):
+            ensure_seed_runs(self.data / "runs", self.store.gone)
 
     async def open(self):
         self.http = aiohttp.ClientSession(headers={"x-key": self.engine_key}, read_bufsize=1 << 22)
@@ -642,7 +644,12 @@ class Arena:
                 raise ValueError(DOWN)
             if w.get("harness") not in H.KINDS:
                 raise ValueError(f"Unknown harness {w.get('harness')}.")
-            actors.append({"model": w["model"], "harness": w["harness"], "name": NAMES[n]})
+            actors.append({
+                "model": w["model"],
+                "model_name": m_info.get("label") or w["model"],
+                "harness": w["harness"],
+                "name": NAMES[n],
+            })
         rid = time.strftime("%y%m%d-%H%M%S-", time.gmtime()) + secrets.token_hex(2)
         title = (ready["title"] if ready else re.sub(r"\s+", " ", task))[:90]
         swm_policy = body.get("swm_policy") if body.get("swm_policy") in ("gate", "observe", "off") else "gate"

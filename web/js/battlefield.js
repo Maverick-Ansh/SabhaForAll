@@ -1,15 +1,18 @@
 // BattleField: Glass-Box Agent & Sabha World Model (ADITI SWM) Transparency Arena.
-// Zero blank page on entry (auto-loads active/latest run), full Energy/Unsureness/Discomfort/
-// 5-Axis Model Feeling inspector, Jacobian Lens, ADITI SWM interaction topology & failure autopsy,
-// 1,000+ interaction sparse-indexed scale, and 1-click analyzed-session cleanup.
+// - Auto-collapsing sessions sidebar (hover left edge or click Sessions; decluttered)
+// - Default "Output" view shows the agent's polished Markdown answer live at the cursor,
+//   while "Thinking & Story" exposes every raw thinking/acting token under the glass
+// - Slow-motion 0.25x / 0.5x / 1x / 2x / 4x / 8x playback, explicit Play/Pause, and
+//   instant zero-lag Keyboard Left/Right (←/→) stepping through every single moment!
 
 import { h as domH, icon, clear } from './dom.js';
 import { get, post, getToken } from './api.js';
 import { nav } from './nav.js';
 import { toast } from './notify.js';
+import { md } from './md.js';
 import { Film, h, num, secs, clock, short, norm, onMind } from './bf_film.js';
 
-const SPEEDS = [1, 2, 4, 8, 16];
+const SPEEDS = [0.25, 0.5, 1, 2, 4, 8];
 const MODES = {
   alone: 'One agent under full glass-box + ADITI SWM telemetry',
   battle: 'Rivals on the same task in isolated rooms — see exactly where each turns',
@@ -44,16 +47,20 @@ const seen = (w) => (w || '').replace(/[\p{Co}\p{Cn}\p{Cc}\ufffd]/gu, (c) => (c 
 export function createBattlefield() {
   const S = {
     state: null, film: null, index: null, id: null, next: 0, open: false, live: false,
-    playing: false, speed: 1, view: 'story', focus: null, hover: null, pick: null,
-    token: 0, filter: 'all', mode: 'battle', swmPolicy: 'gate', roster: [],
+    playing: false, speed: 0.5, view: 'output', focus: null, hover: null, pick: null,
+    token: 0, filter: 'all', mode: 'alone', swmPolicy: 'gate', roster: [],
     inkMode: 'discomfort', active: false, dirty: false, drawn: 0, at: 0,
     reading: null, moment: null, momentA: null, pollTimer: 0, raf: 0, then: 0,
-    intSearch: '', intKind: 'all',
+    intSearch: '', intKind: 'all', sideCollapsed: false, sidePinned: false,
   };
 
-  // ---- Layout Shell
+  // ---- Auto-Collapsing Sidebar + Hover Edge
   const backBtn = domH('button.btn.ghost.sm.bf-back', { onclick: () => nav.go('watch'), title: 'Return to Sabha Lotus' },
     icon('chev-left', 14), domH('span', null, 'Sabha'));
+  const pinBtn = domH('button.btn.ghost.sm.bf-pin', {
+    title: 'Pin/unpin sidebar (auto-collapses when unpinned)',
+    onclick: () => { S.sidePinned = !S.sidePinned; applySideState(); },
+  }, icon('panel', 13));
   const newBtn = domH('button.btn.brand.sm', { onclick: () => openComposer() }, icon('plus', 13), 'New');
 
   const filterBar = h('div', 'bf-filters',
@@ -75,10 +82,32 @@ export function createBattlefield() {
     h('div', 'bf-clean-row', purgeBtn, clearBtn));
 
   const sidebar = h('aside', 'bf-side',
-    h('div', 'bf-side-top', backBtn, h('h1', '', 'BattleField'), newBtn),
+    h('div', 'bf-side-top', backBtn, h('h1', '', 'BattleField'), pinBtn, newBtn),
     filterBar,
     runsBox,
     sideFoot);
+
+  let sideHoverT = 0;
+  const openDrawerTemp = () => { clearTimeout(sideHoverT); el.classList.add('bf-side-peek'); };
+  const closeDrawerSoon = () => {
+    clearTimeout(sideHoverT);
+    sideHoverT = setTimeout(() => { el.classList.remove('bf-side-peek'); }, 220);
+  };
+  const edgeRail = h('div', 'bf-edge-rail');
+  edgeRail.title = 'Hover or click to open BattleField sessions';
+  edgeRail.onmouseenter = openDrawerTemp;
+  edgeRail.onclick = () => { S.sideCollapsed = false; applySideState(); };
+  sidebar.onmouseenter = () => { if (S.sideCollapsed) openDrawerTemp(); };
+  sidebar.onmouseleave = () => { if (S.sideCollapsed) closeDrawerSoon(); };
+
+  function applySideState() {
+    const collapsed = S.sideCollapsed && !S.sidePinned;
+    el.classList.toggle('bf-collapsed', collapsed);
+    if (!collapsed) el.classList.remove('bf-side-peek');
+    pinBtn.classList.toggle('on', S.sidePinned);
+    pinBtn.title = S.sidePinned ? 'Sidebar pinned open (click to auto-collapse)' : 'Sidebar auto-collapses (click to pin open)';
+    S.dirty = true;
+  }
 
   // ---- Composer (Ask)
   const taskIn = h('textarea', 'bf-task-in');
@@ -129,7 +158,11 @@ export function createBattlefield() {
       h('div', 'bf-ready', h('h2', '', 'Curated Forensic Benchmarks (each has a hidden check)'), readyBox)));
   askSection.hidden = true;
 
-  // ---- Film Stage
+  // ---- Film Stage Header & Tabs (Default: Polished Output!)
+  const sessionsBtn = domH('button.btn.ghost.sm.bf-sess-btn', {
+    title: 'Toggle sessions sidebar',
+    onclick: () => { S.sideCollapsed = !S.sideCollapsed; applySideState(); },
+  }, icon('panel', 14), domH('span', null, 'Sessions'));
   const titleEl = h('h2', 'bf-title', '');
   const analyzeBtn = domH('button.btn.ghost.sm', { title: 'Mark this session as analyzed (eligible for Purge Analyzed)', onclick: () => toggleAnalyzed() }, icon('check', 13), domH('span', null, 'Mark Analyzed'));
   const compactBtn = domH('button.btn.ghost.sm', { title: 'Store the importants: prune pale boilerplate vectors to save disk space', onclick: () => compactCurrent() }, icon('zap', 13), 'Compact');
@@ -139,13 +172,21 @@ export function createBattlefield() {
     ...[['discomfort', 'Ink: Discomfort'], ['surprise', 'Ink: Surprise'], ['conflict', 'Ink: Conflict (JSD/Rev)'], ['energy', 'Ink: Free Energy']].map(([v, l]) => {
       const o = h('option', '', l); o.value = v; return o;
     }));
-  inkSel.onchange = () => { S.inkMode = inkSel.value; S.film?.setInkMode(S.inkMode); };
+  inkSel.onchange = () => { S.inkMode = inkSel.value; S.film?.setInkMode(S.inkMode); inkSel.blur(); };
 
   const viewTabs = h('div', 'bf-tabs',
-    ...[['story', 'Story'], ['swm', 'SWM & Graph'], ['failures', 'Failures'], ['context', 'Context'], ['wire', 'Harness'], ['files', 'Files']].map(([v, l]) => {
-      const b = h('button', v === 'story' ? 'on' : '', l);
+    ...[
+      ['output', 'Output'],
+      ['story', 'Thinking & Story'],
+      ['swm', 'SWM & Graph'],
+      ['failures', 'Failures'],
+      ['context', 'Context'],
+      ['wire', 'Harness'],
+      ['files', 'Files'],
+    ].map(([v, l]) => {
+      const b = h('button', v === 'output' ? 'on' : '', l);
       b.dataset.v = v;
-      b.onclick = () => setView(v);
+      b.onclick = () => { setView(v); b.blur(); };
       return b;
     }));
   const colsEl = h('div', 'bf-cols');
@@ -165,7 +206,7 @@ export function createBattlefield() {
 
   const filmSection = h('section', 'bf-film',
     h('header', 'bf-head',
-      h('div', 'bf-head-row', titleEl, h('div', 'bf-head-act', inkSel, analyzeBtn, compactBtn, delCurBtn)),
+      h('div', 'bf-head-row', sessionsBtn, titleEl, h('div', 'bf-head-act', inkSel, analyzeBtn, compactBtn, delCurBtn)),
       h('div', 'bf-head-row2', viewTabs)),
     h('div', 'bf-body', colsEl, sheetEl),
     sayForm);
@@ -206,27 +247,58 @@ export function createBattlefield() {
     h('section', '', ctxLine, ctxBar));
   mindPanel.hidden = true;
 
-  // ---- Bottom Multi-Track Timeline Strip
-  const playBtn = h('button', 'bf-tbtn', 'Play'); playBtn.onclick = () => play();
-  const prevHsBtn = h('button', 'bf-tbtn', '◀ Hotspot'); prevHsBtn.onclick = () => jumpHotspot(-1);
-  const nextHsBtn = h('button', 'bf-tbtn', 'Hotspot ▶'); nextHsBtn.onclick = () => jumpHotspot(1);
+  // ---- Bottom Multi-Track Timeline Strip (Play/Pause, ←/→ Step, 0.25x/0.5x Speed, Hotspots)
+  const playBtn = h('button', 'bf-tbtn bf-play-btn', '▶ Play');
+  playBtn.title = 'Play / Pause replay (Space)';
+  playBtn.onclick = () => { play(); playBtn.blur(); };
+
+  const stepPrevBtn = h('button', 'bf-tbtn bf-step-btn', '◀');
+  stepPrevBtn.title = 'Previous moment / token (Left Arrow ←)';
+  stepPrevBtn.onclick = () => { step(-1, false); stepPrevBtn.blur(); };
+
+  const stepNextBtn = h('button', 'bf-tbtn bf-step-btn', '▶');
+  stepNextBtn.title = 'Next moment / token (Right Arrow →)';
+  stepNextBtn.onclick = () => { step(1, false); stepNextBtn.blur(); };
+
+  const prevHsBtn = h('button', 'bf-tbtn', '◀ Hotspot');
+  prevHsBtn.title = 'Previous failure/discomfort hotspot';
+  prevHsBtn.onclick = () => { jumpHotspot(-1); prevHsBtn.blur(); };
+
+  const nextHsBtn = h('button', 'bf-tbtn', 'Hotspot ▶');
+  nextHsBtn.title = 'Next failure/discomfort hotspot (H)';
+  nextHsBtn.onclick = () => { jumpHotspot(1); nextHsBtn.blur(); };
+
   const reelCanvas = h('canvas');
   const reelTip = h('output', 'bf-tip'); reelTip.hidden = true;
   const reelEl = h('div', 'bf-reel', reelCanvas, reelTip);
-  const speedBtn = h('button', 'bf-tbtn', '1x');
-  speedBtn.onclick = () => { S.speed = SPEEDS[(SPEEDS.indexOf(S.speed) + 1) % SPEEDS.length]; speedBtn.textContent = S.speed + 'x'; };
+
+  const speedSel = h('select', 'bf-speed-sel',
+    ...SPEEDS.map((sp) => {
+      const o = h('option', '', `${sp}x`);
+      o.value = String(sp);
+      if (sp === S.speed) o.selected = true;
+      return o;
+    }));
+  speedSel.title = 'Playback speed (0.25x slow-motion up to 8x)';
+  speedSel.onchange = () => { S.speed = Number(speedSel.value) || 0.5; speedSel.blur(); };
+
+  const posReadout = h('span', 'bf-pos-readout', '');
+
   const liveBtn = h('button', 'bf-tbtn bf-live', 'Live');
-  liveBtn.onclick = () => { S.playing = false; for (const A of S.film?.order || []) A.follow = true; go((S.film?.ticks.length || 1) - 1, { live: true, jump: true }); };
+  liveBtn.onclick = () => { S.playing = false; for (const A of S.film?.order || []) A.follow = true; go((S.film?.ticks.length || 1) - 1, { live: true, jump: true }); liveBtn.blur(); };
   const stopBtn = h('button', 'bf-tbtn bf-stop', 'Stop');
   stopBtn.onclick = async () => {
     if (!S.id) return;
     stopBtn.disabled = true; stopBtn.textContent = 'Stopping…';
     try { await post(`/api/battlefield/runs/${S.id}/stop`, {}); } catch (ex) { toast(ex.message, { tone: 'coral' }); stopBtn.disabled = false; stopBtn.textContent = 'Stop'; }
+    stopBtn.blur();
   };
-  const timeFooter = h('footer', 'bf-time', playBtn, prevHsBtn, nextHsBtn, reelEl, speedBtn, liveBtn, stopBtn);
+  const kbdHint = h('span', 'bf-kbd-hint', '←/→ step · Space pause');
+  const timeFooter = h('footer', 'bf-time',
+    playBtn, stepPrevBtn, stepNextBtn, prevHsBtn, nextHsBtn, reelEl, posReadout, speedSel, liveBtn, stopBtn, kbdHint);
   timeFooter.hidden = true;
 
-  const el = h('div', 'view battlefield', sidebar, stage, mindPanel, timeFooter);
+  const el = h('div', 'view battlefield', edgeRail, sidebar, stage, mindPanel, timeFooter);
 
   // ---- Sidebar & State Rendering
   function drawSwmBadge() {
@@ -250,10 +322,11 @@ export function createBattlefield() {
   function drawRuns() {
     for (const b of filterBar.children) b.classList.toggle('on', b.dataset.f === S.filter);
     const all = S.state?.runs || [];
+    sessionsBtn.lastChild.textContent = all.length ? `Sessions (${all.length})` : 'Sessions';
     const filtered = all.filter((r) => S.filter === 'all' ? true : S.filter === 'done' ? !!r.analyzed : !r.analyzed);
     clear(runsBox);
     if (!filtered.length) {
-      runsBox.append(h('div', 'bf-empty-runs', S.filter === 'all' ? 'No sessions stored. Click + New to run.' : 'No sessions match this filter.'));
+      runsBox.append(h('div', 'bf-empty-runs', S.filter === 'all' ? 'No sessions yet. Click + New to run.' : 'No sessions match this filter.'));
     } else {
       for (const r of filtered) {
         const st = r.stats || {};
@@ -286,7 +359,7 @@ export function createBattlefield() {
 
         row.append(
           h('div', 'bf-run-head', h('span', 'bf-run-title', r.title || r.id), chk, rm),
-          h('div', 'bf-run-sub', `${r.mode} · ${(r.actors || []).map((a) => short(a.model)).join(' vs ')}`),
+          h('div', 'bf-run-sub', `${r.mode} · ${(r.actors || []).map((a) => short(a.model_name || a.model)).join(' vs ')}`),
           badges);
         runsBox.append(row);
       }
@@ -305,7 +378,7 @@ export function createBattlefield() {
     const M = S.state?.models || [];
     clear(rosterBox);
     if (!M.length) {
-      rosterBox.append(h('div', 'bf-row-note', 'No live Glass GPU or Sabha Fleet model ready yet. You can still inspect all pre-loaded forensic sessions on the left, or load a model in Sabha Crew / Colab!'));
+      rosterBox.append(h('div', 'bf-row-note', 'No live Glass GPU or Sabha Fleet model ready yet. Load a model in Sabha Crew / Colab!'));
       return;
     }
     if (!S.roster.length) S.roster = M.slice(0, 2).map((m) => ({ model: m.id, harness: 'bare' }));
@@ -347,6 +420,7 @@ export function createBattlefield() {
   function openComposer() {
     S.token++;
     S.id = null; S.film = null; S.index = null; S.playing = false;
+    S.sideCollapsed = false; applySideState();
     askSection.hidden = false;
     filmSection.hidden = true; mindPanel.hidden = true; timeFooter.hidden = true;
     drawRuns(); drawRoster(); drawReady();
@@ -426,6 +500,10 @@ export function createBattlefield() {
   async function showRun(id) {
     const token = ++S.token;
     Object.assign(S, { id, film: null, index: null, next: 0, open: true, live: true, playing: false, focus: null, hover: null, pick: null });
+    // Auto-collapse sidebar whenever entering a session!
+    S.sideCollapsed = true;
+    applySideState();
+
     askSection.hidden = true;
     filmSection.hidden = false; mindPanel.hidden = false; timeFooter.hidden = false;
     colsEl.replaceChildren(); colsEl.classList.remove('ghost');
@@ -433,9 +511,9 @@ export function createBattlefield() {
     titleEl.textContent = metaRun?.title || id;
     updateHeadButtons();
     drawRuns();
-    setView('story');
+    // Default to the polished Output view!
+    setView('output');
 
-    // Fetch sparse O(1) forensic index immediately (instant waveform, hotspots, SWM graph!)
     get(`/api/battlefield/runs/${id}/index`).then((idx) => {
       if (token !== S.token) return;
       S.index = idx;
@@ -499,7 +577,7 @@ export function createBattlefield() {
     }
   }
 
-  // ---- Time Travel & Playback
+  // ---- Time Travel, Slow-Mo Playback & Zero-Lag Step
   function go(i, how = {}) {
     const f = S.film;
     if (!f || !f.ticks.length) return;
@@ -511,17 +589,18 @@ export function createBattlefield() {
     if (how.jump) { for (const A of f.order) A.follow = true; land(); } else if (!how.still) f.scroll();
     S.dirty = true;
     bar();
+    if (how.immediate) { S.dirty = false; S.drawn = performance.now(); draw(); }
   }
   function land(n = 3) { S.film?.scroll(true); if (n) requestAnimationFrame(() => land(n - 1)); }
-  function inspect(tick, pick) { if (tick.A) S.focus = tick.A; go(tick.i, { ghost: true, still: true, pick }); }
-  function jumpToLine(lineIdx) {
+  function inspect(tick, pick) { if (tick.A) S.focus = tick.A; go(tick.i, { ghost: true, still: true, pick, immediate: true }); }
+  function jumpToLine(lineIdx, switchToStory = true) {
     const f = S.film;
     if (!f) return;
     const t = f.ticks.find((x) => x.ev.i >= lineIdx) || f.ticks.at(-1);
     if (!t) return;
     if (t.A) S.focus = t.A;
-    setView('story');
-    go(t.i, { ghost: true, jump: true });
+    if (switchToStory) setView('story');
+    go(t.i, { ghost: true, jump: true, immediate: true });
   }
   function jumpHotspot(dir) {
     const hs = S.index?.hotspots || [];
@@ -531,7 +610,7 @@ export function createBattlefield() {
     if (dir > 0) target = hs.find((x) => x.i > curLine) || hs[0];
     else target = [...hs].reverse().find((x) => x.i < curLine) || hs.at(-1);
     if (target) {
-      jumpToLine(target.i);
+      jumpToLine(target.i, true);
       toast(target.title, { sub: target.detail, tone: target.severity === 'high' ? 'coral' : 'sun', timeout: 4500 });
     }
   }
@@ -547,23 +626,40 @@ export function createBattlefield() {
     bar();
   }
   function step(d, big) {
-    const f = S.film, A = S.focus;
-    if (!f || !A) return;
-    let t = f.last(A, f.cur), n = t ? t.n + d : 0;
-    while (A.ticks[n] && !(big ? MARK.has(A.ticks[n].k) : A.ticks[n].rec || A.ticks[n].k === 'run' || A.ticks[n].k === 'swm' || A.ticks[n].k === 'read')) n += d;
-    t = A.ticks[Math.max(0, Math.min(n, A.ticks.length - 1))];
-    if (!t) return;
+    const f = S.film;
+    if (!f || !f.ticks.length) return;
+    const A = S.focus || f.order[0];
+    if (!A || !A.ticks.length) return;
+    S.playing = false; S.live = false;
+    let t = f.last(A, f.cur);
+    let n = t ? t.n + d : (d > 0 ? 0 : A.ticks.length - 1);
+    while (A.ticks[n] && !(big ? MARK.has(A.ticks[n].k) : (A.ticks[n].rec || A.ticks[n].k === 'run' || A.ticks[n].k === 'swm' || A.ticks[n].k === 'swm_sculpt' || A.ticks[n].k === 'check'))) {
+      n += d;
+    }
+    if (!A.ticks[n]) return;
+    t = A.ticks[n];
     A.follow = true;
-    go(t.i, { ghost: true });
+    go(t.i, { ghost: true, immediate: true });
   }
 
   function bar() {
-    playBtn.textContent = S.playing ? 'Pause' : 'Play';
+    playBtn.textContent = S.playing ? '⏸ Pause' : '▶ Play';
+    playBtn.classList.toggle('playing', S.playing);
     liveBtn.hidden = !S.open; liveBtn.classList.toggle('on', S.live);
     stopBtn.hidden = !S.open;
     if (!S.open) { stopBtn.disabled = false; stopBtn.textContent = 'Stop'; }
     const alive = S.state?.runs?.find((r) => r.id === S.id)?.alive;
     sayForm.hidden = S.open || !alive;
+    const f = S.film;
+    if (f && f.ticks.length) {
+      const A = S.focus || f.order[0];
+      const curTok = A?.now?.rec ? A.now.rec.n + 1 : 0;
+      const totTok = A?.said?.length || 0;
+      const tCur = f.ticks[Math.max(0, f.cur)]?.t || 0;
+      posReadout.textContent = totTok ? `${clock(tCur / 1000)} · tok ${num(curTok)}/${num(totTok)}` : clock(tCur / 1000);
+    } else {
+      posReadout.textContent = '';
+    }
     S.dirty = true;
   }
 
@@ -637,7 +733,6 @@ export function createBattlefield() {
     const m = src.tick || src.pick ? moment(A, src.tick, src.pick) : moment(A, at, S.pick);
     S.moment = m; S.momentA = A;
 
-    // 1. Model Core: Energy, Unsureness, Discomfort & 5-Axis Feeling
     const ev = m?.rec?.ev || {};
     const disc = m?.reading ? Math.min(1, (m.bits || 0) / 8) : (ev.discomfort ?? 0);
     const mood = m?.reading ? ((m.bits || 0) >= 5 ? 'shocked' : 'reading') : (ev.mood || 'flow');
@@ -666,11 +761,8 @@ export function createBattlefield() {
     feelBars.replaceChildren(...axes.map(([lbl, val, c]) =>
       h('div', 'bf-fbar',
         h('span', 'bf-fbar-l', lbl),
-        h('div', 'bf-fbar-t', h('i', c, '')),
+        h('div', 'bf-fbar-t', domH('i', { class: c, style: { width: Math.max(2, Math.round((val || 0) * 100)) + '%' } })),
         h('span', 'bf-fbar-v', `${Math.round((val || 0) * 100)}%`))));
-    Array.from(feelBars.children).forEach((row, idx) => {
-      row.children[1].firstChild.style.width = `${Math.max(2, Math.round((axes[idx][1] || 0) * 100))}%`;
-    });
 
     const vItem = (k, v, hi = false) => h('div', 'bf-vital' + (hi ? ' hi' : ''), h('small', '', k), h('b', '', v));
     vitalsGrid.replaceChildren(
@@ -681,10 +773,9 @@ export function createBattlefield() {
       vItem('Curvature / Vel', ev.curv != null ? `${ev.curv} / ${ev.vel ?? 0}` : '—', (ev.curv || 0) >= 0.55),
       vItem('Surprise', m ? `${(m.bits || 0).toFixed(2)} bits` : '—', (m?.bits || 0) >= 3.0));
 
-    // 2. Jacobian Lens: On its mind
     const info = f.models[A.model] || { layers: [] };
     mindTitle.textContent = (f.order.length > 1 ? `On ${A.name}'s mind` : 'On its mind') + (m?.reading ? ' while reading' : '');
-    if (!m) { wordsEl.replaceChildren(h('li', 'bf-none', 'Select or hover any token to dissect its mind.')); return; }
+    if (!m) { wordsEl.replaceChildren(h('li', 'bf-none', 'Use ← / → or click any token to dissect its mind.')); return; }
 
     const T = thoughts(A, m).slice(0, 7), top = T[0]?.s || 1;
     wordsEl.replaceChildren(...(T.length ? T.map((w) => {
@@ -693,9 +784,8 @@ export function createBattlefield() {
         later !== undefined ? h('small', '', later - m.n === 1 ? 'next token' : `+${num(later - m.n)} tok later`) : null);
       li.style.opacity = (0.4 + 0.6 * Math.sqrt(w.s / top)).toFixed(2);
       return li;
-    }) : [h('li', 'bf-none', info.layers?.length ? 'No suppressed mid-layer concepts here.' : 'Logprobs mode (connect Glass GPU engine for J-lens mid-layers).')]));
+    }) : [h('li', 'bf-none', info.layers?.length ? 'No suppressed mid-layer concepts here.' : 'Logprobs + Energy mode (connect Glass GPU engine for J-lens mid-layers).')]));
 
-    // 3. Layer by layer
     const L = info.layers || [], lens = m.rows[0]?.age === 0 ? m.rows[0] : null;
     lensKindEl.textContent = info.lens ? `${info.lens}${info.depth ? ` · ${info.depth}L` : ''}` : '';
     const lRows = [h('div', 'top', h('span', '', m.reading ? 'reads' : 'says'), h('b', '', seen(f.word(m.id))))];
@@ -712,7 +802,6 @@ export function createBattlefield() {
     }
     layersEl.replaceChildren(...lRows);
 
-    // 4. Alternatives
     if (m.reading) {
       altsHead.textContent = 'Was it expecting this word?';
       const p = m.bits === undefined ? null : 2 ** -m.bits;
@@ -727,7 +816,6 @@ export function createBattlefield() {
       }));
     }
 
-    // 5. Deep NLA / Oracle Read
     const can = !!info.reader, D = (A.deep || []).filter((d) => d.c === m.C.c);
     const near = D.filter((d) => d.pos <= m.pos).sort((a, b) => b.pos - a.pos)[0];
     deepBtn.hidden = !can;
@@ -735,19 +823,18 @@ export function createBattlefield() {
       const away = m.pos - near.pos;
       deepEl.replaceChildren(near.text, h('small', '', `Layer ${near.layer}, ${away ? `${num(away)} tok earlier` : 'at this exact token'}.`));
     } else if (!can) {
-      deepEl.textContent = `No sentence reader loaded for ${short(A.model)}.`;
+      deepEl.textContent = `No sentence reader loaded for ${short(A.model_name || A.model)}.`;
     } else {
       deepEl.textContent = S.reading === m.C.c ? 'Decoding vector into sentences…' : 'Click "Read this moment" to decode this hidden vector.';
     }
 
-    // 6. Context fullness
     const said = m.rec ? m.pos - m.C.n + 1 : 0, all = m.C.n + said, win = f.meta?.window || 32768;
     ctxLine.textContent = `Context: ${num(all)} / ${num(win)} tokens`;
     const seg = (n, op) => { const i = h('i'); i.style.width = `${Math.min(100, (n / win) * 100)}%`; i.style.opacity = op; return i; };
     ctxBar.replaceChildren(seg(m.C.from, 0.35), seg(Math.max(0, m.C.n - m.C.from), 0.65), seg(said, 1));
   }
 
-  // ---- Multi-Track Canvas Telemetry Strip (Energy + Discomfort + SWM + Hotspots)
+  // ---- Multi-Track Canvas Telemetry Strip
   function drawReel() {
     const f = S.film;
     if (!f || !f.ticks.length) return;
@@ -782,7 +869,6 @@ export function createBattlefield() {
         const hh = 2 + Math.max(v, d) * (LANE - 6);
         g.fillRect(x * 2, y + LANE - 2 - hh, 1.6, hh);
       }
-      // SWM & failure pins
       for (const t of A.ticks) {
         const x = (t.rt / end) * (W - 2);
         if (t.swmZone) {
@@ -796,19 +882,133 @@ export function createBattlefield() {
         }
       }
     });
-    // Playhead
     g.globalAlpha = 1;
+    g.fillStyle = '#111111';
+    g.fillRect(nowX - 1, 0, 3.5, H);
     g.fillStyle = '#ffffff';
     g.fillRect(nowX, 0, 1.5, H);
   }
 
-  // ---- Secondary Sheet Views: SWM & Graph, Failures, Context, Harness, Files
+  // ---- Secondary Sheet Views (Output DEFAULT, SWM & Graph, Failures, Context, Harness, Files)
   function setView(v) {
     S.view = v;
     for (const b of viewTabs.children) b.classList.toggle('on', b.dataset.v === v);
     sheetEl.hidden = v === 'story';
+    inkSel.hidden = v !== 'story';
     S.sheetKey = null; S.dirty = true;
     if (S.film && v === 'story') land();
+    else if (S.film) { S.dirty = false; draw(); }
+  }
+
+  // Polished Output View (Default!): clean Markdown answer at the current cursor + live moment ticker!
+  function renderOutput(box) {
+    const f = S.film;
+    if (!f || !f.order.length) return;
+    const cur = f.cur;
+    const key = `out:${S.id}:${cur}:${f.ticks.length}`;
+    if (S.sheetKey === key) return;
+    S.sheetKey = key;
+
+    // 1. Live Current Moment Ticker (updates on every ← / → step!)
+    const focA = S.focus || f.order[0];
+    let at = f.last(focA, cur);
+    while (at && !at.rec && at.k !== 'swm' && at.k !== 'run') at = focA.ticks[at.n - 1];
+    const mTok = at?.rec;
+    const mEv = mTok?.ev || {};
+    const mTone = MOOD_TONE[mEv.mood || 'flow'] || 'sky';
+    const ctxSnip = mTok
+      ? f.text(mTok.C.said.slice(Math.max(0, mTok.q - 10), mTok.q + 1).map((r) => r.id)).replace(/\s+/g, ' ').trim()
+      : '';
+    const openThinkingBtn = h('button', 'bf-jmp', 'Inspect Thinking & Story →');
+    openThinkingBtn.onclick = () => { setView('story'); if (at) go(at.i, { ghost: true, jump: true, immediate: true }); };
+
+    const ticker = h('div', 'bf-moment-bar',
+      h('span', `bf-mb-mood ${mTone}`, mTok ? `${mTok.mode || 'says'} · ${mEv.mood || 'flow'}` : (at?.k || 'ready')),
+      h('span', 'bf-moment-snip', mTok ? `…${ctxSnip}` : 'Use ← / → keys or Play to step moment by moment'),
+      mTok ? h('span', 'bf-mono bf-dim', `${Math.round((mEv.discomfort || 0) * 100)}% disc`) : null,
+      openThinkingBtn);
+
+    // 2. Prompt Card
+    const promptCard = h('div', 'bf-out-prompt',
+      h('span', 'bf-out-lbl', 'PROMPT'),
+      h('div', 'bf-out-ptxt', f.meta?.task || ''));
+
+    // 3. Per-Agent Polished Output Cards
+    const cards = f.order.map((A) => {
+      const spokenIds = [];
+      let thinkCount = 0;
+      let firstSpokenTick = null;
+      for (const rec of A.said) {
+        if (rec.tick.i > cur) break;
+        const w = f.word(rec.id);
+        if (w === '<think>' || w === '</think>' || w === '<|im_end|>' || w === '<|endoftext|>') continue;
+        if (rec.mode === 'thinks') { thinkCount++; continue; }
+        if (rec.mode === 'says') {
+          if (!firstSpokenTick) firstSpokenTick = rec.tick;
+          spokenIds.push(rec.id);
+        }
+      }
+      const spokenText = f.text(spokenIds).trim();
+      const atEnd = cur >= f.ticks.length - 1;
+      const displayMd = spokenText || (atEnd && A.final ? A.final : '');
+
+      // SWM & Check summary pills up to cursor
+      const swmList = A.swm.filter((x) => x.tick.i <= cur);
+      const swmPills = swmList.map((x) => {
+        const z = x.ev.routing_zone || 'FAST_GEODESIC';
+        const zc = z === 'HARD_BLOCK_H1_PROBE' ? 'block' : z === 'SYSTEM2_DELIBERATE' ? 'delib' : 'fast';
+        const pill = h('button', `bf-zbadge ${zc} bf-click-pill`, `${z.replace(/_/g, ' ')} · E=${Number(x.ev.E_prod ?? 0).toFixed(2)}`);
+        pill.onclick = () => { setView('swm'); };
+        return pill;
+      });
+      const filesNow = A.files.filter((x) => x.tick.i <= cur);
+      const checkTick = [...A.ticks].reverse().find((t) => t.i <= cur && t.k === 'check');
+
+      const head = h('div', 'bf-out-head',
+        h('b', '', A.name),
+        h('span', 'bf-mod', short(A.model_name || A.model)),
+        A.moodEl.textContent ? h('span', A.moodEl.className, A.moodEl.textContent) : null,
+        thinkCount ? (() => {
+          const b = h('button', 'bf-jmp', `Thought ${num(thinkCount)} tok`);
+          b.onclick = () => { S.focus = A; setView('story'); };
+          return b;
+        })() : null,
+        checkTick ? h('span', checkTick.ev.ok ? 'bf-zbadge fast' : 'bf-zbadge block', checkTick.ev.ok ? 'CHECK PASSED' : 'CHECK FAILED') : null);
+
+      let body;
+      if (displayMd) {
+        body = md(displayMd, 'bf-out-md');
+      } else {
+        const firstSpokenAll = A.said.find((r) => r.mode === 'says' && f.word(r.id).trim() && f.word(r.id) !== '</think>');
+        const jumpOutBtn = firstSpokenAll ? (() => {
+          const b = h('button', 'bf-jmp', 'Jump to Answer →');
+          b.onclick = () => { S.focus = A; go(firstSpokenAll.tick.i, { ghost: true, immediate: true }); };
+          return b;
+        })() : null;
+        body = h('div', 'bf-out-thinking',
+          h('span', '', thinkCount
+            ? `Agent is currently thinking (${num(thinkCount)} tokens so far at this timestamp). Press → / Play to advance, or switch to Thinking & Story.`
+            : 'Preparing response…'),
+          jumpOutBtn);
+      }
+
+      const footBits = [];
+      if (swmPills.length) footBits.push(h('div', 'bf-out-pills', h('small', 'bf-dim', 'SWM Gates: '), ...swmPills));
+      if (filesNow.length) {
+        footBits.push(h('div', 'bf-out-pills', h('small', 'bf-dim', 'Files touched: '),
+          ...filesNow.slice(-6).map((fi) => {
+            const fb = h('button', 'bf-jmp', fi.path);
+            fb.onclick = () => { S.path = fi.path; S.focus = A; setView('files'); };
+            return fb;
+          })));
+      }
+
+      const card = h('article', 'bf-out-card' + (A === S.focus && f.order.length > 1 ? ' on' : ''), head, body, ...footBits);
+      card.onclick = () => { if (S.focus !== A) { S.focus = A; S.dirty = true; } };
+      return card;
+    });
+
+    box.replaceChildren(ticker, promptCard, h('div', 'bf-out-grid' + (cards.length > 1 ? ' multi' : ''), ...cards));
   }
 
   function renderSwmAndGraph(box) {
@@ -819,10 +1019,9 @@ export function createBattlefield() {
     const swms = idx.swm_events || [];
     const ints = idx.interactions || [];
 
-    // 1. Topology SVG: Agents <-> Harness <-> ADITI SWM
     const W = 720, H = Math.max(190, 80 + actors.length * 64);
     const nodes = [
-      ...actors.map((a, i) => ({ id: `agent:${a.id}`, label: a.name, sub: short(a.model), x: 115, y: 55 + i * 68, kind: 'agent' })),
+      ...actors.map((a, i) => ({ id: `agent:${a.id}`, label: a.name, sub: short(a.model_name || a.model), x: 115, y: 55 + i * 68, kind: 'agent' })),
       { id: 'harness', label: 'Harness', sub: 'Wire · Tools · Box', x: 360, y: H / 2, kind: 'harness' },
       { id: 'swm:aditi', label: 'ADITI SWM', sub: '3-Band Energy · H=12/3/1', x: 605, y: H / 2, kind: 'swm' },
     ];
@@ -843,7 +1042,6 @@ export function createBattlefield() {
         domH('text', { x: n.x, y: n.y - 4, 'text-anchor': 'middle', class: 'bf-node-t' }, n.label),
         domH('text', { x: n.x, y: n.y + 13, 'text-anchor': 'middle', class: 'bf-node-s' }, n.sub))));
 
-    // 2. Summary KPIs
     const kpis = h('div', 'bf-kpis',
       h('div', 'bf-kpi', h('b', '', num(idx.interactions_count || ints.length)), h('small', '', 'Interactions')),
       h('div', 'bf-kpi', h('b', '', num(idx.swm_count || swms.length)), h('small', '', 'SWM Gates')),
@@ -851,11 +1049,10 @@ export function createBattlefield() {
       h('div', 'bf-kpi', h('b', '', `${Math.round((idx.peak_discomfort || 0) * 100)}%`), h('small', '', 'Peak Discomfort')),
       h('div', 'bf-kpi', h('b', '', idx.mean_free_energy != null ? String(idx.mean_free_energy) : '—'), h('small', '', 'Mean Free Energy')));
 
-    // 3. SWM Energy Decomposition Table + Live Titans Sculpt trigger
     const swmTable = h('div', 'bf-swm-table',
       ...(swms.length ? swms.map((s) => {
         const zc = s.zone === 'HARD_BLOCK_H1_PROBE' ? 'block' : s.zone === 'SYSTEM2_DELIBERATE' ? 'delib' : 'fast';
-        const jmp = h('button', 'bf-jmp', 'Jump'); jmp.onclick = () => jumpToLine(s.i);
+        const jmp = h('button', 'bf-jmp', 'Jump'); jmp.onclick = () => jumpToLine(s.i, true);
         const scBtn = h('button', 'bf-jmp', 'Sculpt Q2');
         scBtn.onclick = async () => {
           scBtn.disabled = true; scBtn.textContent = 'Sculpting…';
@@ -871,9 +1068,8 @@ export function createBattlefield() {
           h('span', 'bf-mono', `E=${s.E_prod ?? '—'} · σ=${s.E_epistemic_std ?? '—'} · Man=${s.E_manifold ?? '—'}`),
           h('code', 'bf-swm-act-sm', s.action || '(action)'),
           h('div', 'bf-row-btns', jmp, scBtn));
-      }) : [h('p', 'bf-lead', 'No SWM gate events recorded in this run yet. Start a run with ADITI SWM policy set to Gate or Observe.')]));
+      }) : [h('p', 'bf-lead', 'No SWM gate events recorded in this run (agent answered directly without shell actions).')]));
 
-    // 4. Filterable 1,000+ Interaction Ledger
     const searchIn = h('input', 'bf-int-search'); searchIn.placeholder = `Search ${num(ints.length)} interactions (tool, SWM, ask, turn)…`;
     searchIn.value = S.intSearch;
     const listEl = h('div', 'bf-int-list');
@@ -885,7 +1081,7 @@ export function createBattlefield() {
           h('span', 'bf-mono bf-dim', clock((x.t || 0) / 1000)),
           h('span', `bf-ikind ${x.kind}`, x.kind.toUpperCase()),
           h('span', 'bf-isum', x.summary || ''));
-        r.onclick = () => jumpToLine(x.i);
+        r.onclick = () => jumpToLine(x.i, true);
         return r;
       }));
     };
@@ -917,7 +1113,7 @@ export function createBattlefield() {
             h('span', 'bf-mono bf-dim', `${clock((x.t || 0) / 1000)} · line #${x.i}`)),
           h('b', '', x.title),
           h('p', '', x.detail));
-        c.onclick = () => jumpToLine(x.i);
+        c.onclick = () => jumpToLine(x.i, true);
         return c;
       })));
   }
@@ -925,6 +1121,7 @@ export function createBattlefield() {
   function drawSheet() {
     const f = S.film, A = S.focus, box = sheetEl;
     if (!A) return;
+    if (S.view === 'output') { renderOutput(box); return; }
     if (S.view === 'swm') {
       const key = 'swm:' + (S.index?.total_lines || 0) + ':' + S.id;
       if (S.sheetKey === key) return;
@@ -981,7 +1178,6 @@ export function createBattlefield() {
       }
       return;
     }
-    // Files view
     const now = new Map(Object.entries(f.meta?.files || {}).filter(([, v]) => v !== null).map(([p, text]) => [p, { path: p, text, given: true }]));
     for (const B of f.meta?.mode === 'team' ? f.order : [A]) for (const e of B.files) if (e.tick.i <= f.cur) e.op === 'gone' ? now.delete(e.path) : now.set(e.path, e);
     const list = [...now.values()], cur = now.get(S.path) || list.at(-1);
@@ -1002,7 +1198,7 @@ export function createBattlefield() {
     if (S.view !== 'story') drawSheet();
   }
 
-  // ---- Interactions: Hover/Click tokens & Scrub Timeline
+  // ---- Interactions: Hover/Click tokens, Scrub Timeline, Keyboard ←/→ & Space
   const recOf = (e) => e.target.closest?.('span[data-k]')?.rec;
   colsEl.addEventListener('mouseover', (e) => {
     const r = recOf(e);
@@ -1021,24 +1217,25 @@ export function createBattlefield() {
 
   let held = false;
   const rx = (e) => Math.max(0, Math.min(reelEl.clientWidth, e.clientX - reelEl.getBoundingClientRect().left));
-  reelEl.onpointerdown = (e) => { if (!S.film?.ticks.length) return; held = true; reelEl.setPointerCapture(e.pointerId); go(S.film.atTime((rx(e) / reelEl.clientWidth) * S.film.rt), { jump: true }); };
+  reelEl.onpointerdown = (e) => { if (!S.film?.ticks.length) return; held = true; reelEl.setPointerCapture(e.pointerId); go(S.film.atTime((rx(e) / reelEl.clientWidth) * S.film.rt), { jump: true, immediate: true }); };
   reelEl.onpointermove = (e) => {
     if (!S.film?.ticks.length) return;
     const x = rx(e), i = S.film.atTime((x / reelEl.clientWidth) * S.film.rt), t = S.film.ticks[Math.max(0, i)];
-    reelTip.textContent = `${clock((t?.t || 0) / 1000)} · ${t?.k || ''}${t?.discomfort ? ` · ${Math.round(t.discomfort * 100)}% discomfort` : ''}`;
+    reelTip.textContent = `${clock((t?.t || 0) / 1000)} · ${t?.rec?.mode || t?.k || ''}${t?.discomfort ? ` · ${Math.round(t.discomfort * 100)}% discomfort` : ''}`;
     reelTip.hidden = false; reelTip.style.left = `${Math.max(90, Math.min(reelEl.clientWidth - 90, x))}px`;
-    if (held) go(i, { jump: true });
+    if (held) go(i, { jump: true, immediate: true });
   };
   reelEl.onpointerup = reelEl.onpointercancel = () => { held = false; };
   reelEl.onpointerleave = () => { reelTip.hidden = true; };
 
   addEventListener('keydown', (e) => {
-    if (!S.active || !S.film || e.target.matches('input, textarea, select') || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.key === ' ' && !e.target.matches('button, a')) { e.preventDefault(); play(); }
+    if (!S.active || !S.film || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.target && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) return;
+    if (e.key === ' ') { e.preventDefault(); play(); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); step(1, e.shiftKey); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1, e.shiftKey); }
     else if (e.key.toLowerCase() === 'h') { e.preventDefault(); jumpHotspot(1); }
-    else if (e.key === 'Escape') setView('story');
+    else if (e.key === 'Escape') { S.playing = false; bar(); }
   });
 
   function frame(now) {
@@ -1051,13 +1248,13 @@ export function createBattlefield() {
     if (S.playing) {
       S.at += dt * S.speed;
       const i = f.atTime(S.at);
-      if (i !== f.cur) { f.seek(i); f.scroll(); S.dirty = true; }
+      if (i !== f.cur) { f.seek(i); f.scroll(); bar(); S.dirty = true; }
       if (i >= end) { S.playing = false; S.live = S.open; bar(); }
     } else if (S.live && f.cur < end) {
       f.seek(f.cur + Math.max(1, Math.ceil((end - f.cur) / 14)));
-      f.scroll(); S.dirty = true;
+      f.scroll(); bar(); S.dirty = true;
     }
-    if (S.dirty && now - S.drawn > 65) { S.dirty = false; S.drawn = now; draw(); }
+    if (S.dirty && now - S.drawn > 60) { S.dirty = false; S.drawn = now; draw(); }
   }
 
   async function refresh() {
@@ -1065,7 +1262,6 @@ export function createBattlefield() {
     drawRuns();
     if (!askSection.hidden) { drawRoster(); drawReady(); }
     if (S.id) updateHeadButtons();
-    // ZERO BLANK PAGE: auto-open the latest/live session on first entry!
     if (!S.id && askSection.hidden) {
       const first = (S.state.runs || [])[0];
       if (first) showRun(first.id);

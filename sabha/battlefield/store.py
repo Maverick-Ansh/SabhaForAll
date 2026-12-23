@@ -63,12 +63,6 @@ class Store:
         repo = f"{user}/sabha-battlefield"
         self.api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
         self._pull_metas(repo, tok, snapshot_download)
-        # Also pull any legacy battleworld-replays so old runs appear seamlessly
-        legacy = f"{user}/battleworld-replays"
-        try:
-            self._pull_metas(legacy, tok, snapshot_download)
-        except Exception:
-            pass
         self.repo = repo
         kept = {f.split("/")[1] for f in self.api.list_repo_files(repo, repo_type="dataset") if f.endswith("log.jsonl.gz")}
         for p in self.runs_dir.glob("*/log.jsonl"):
@@ -141,16 +135,14 @@ class Store:
         def go():
             from huggingface_hub import hf_hub_download
 
-            for repo in (self.repo, f"{self.repo.split('/')[0]}/battleworld-replays"):
-                try:
-                    p = hf_hub_download(repo, f"runs/{rid}/log.jsonl.gz", repo_type="dataset", token=tok)
-                    dst = self.runs_dir / rid / "log.jsonl.gz"
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(p, dst)
-                    return True
-                except Exception:
-                    continue
-            return False
+            try:
+                p = hf_hub_download(self.repo, f"runs/{rid}/log.jsonl.gz", repo_type="dataset", token=tok)
+                dst = self.runs_dir / rid / "log.jsonl.gz"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, dst)
+                return True
+            except Exception:
+                return False
 
         try:
             return await asyncio.to_thread(go)
