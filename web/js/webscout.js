@@ -110,6 +110,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
   let guideStep = 0;
   let filter = '';
   let running = false;
+  let pollTimer = 0;
   let syncing = false;
   let railCollapsed = false;
   try {
@@ -210,8 +211,14 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
     title: 'Stop persistent Web Scout & synthesize everything found so far',
     onclick: async () => {
       stopBtn.disabled = true;
-      try { await post('/api/web-research/stop', {}); toast('Stopping after this round & writing report…'); }
-      catch (e) { toast('Could not stop', { sub: e.message, tone: 'err' }); }
+      try {
+        const ep = activeId ? `/api/web-research/${enc(activeId)}/stop` : '/api/web-research/stop';
+        await post(ep, {});
+        toast('Stopping after this round & writing final report…');
+      } catch (e) {
+        toast('Could not stop', { sub: e.message, tone: 'err' });
+        stopBtn.disabled = false;
+      }
     },
   }, icon('stop', 13), 'Stop');
   const watchBtn = h('button.ws-btn', { type: 'button', onclick: () => createWatchFromComposer() }, icon('bell', 14), 'Auto-Watch');
@@ -274,8 +281,39 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
     }
   }
 
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
+  }
+
+  function startPolling(id) {
+    stopPolling();
+    if (!id) return;
+    stopBtn.hidden = false;
+    stopBtn.disabled = false;
+    pollTimer = setInterval(async () => {
+      if (activeId !== id) { stopPolling(); return; }
+      try {
+        const fresh = await get('/api/web-research/' + enc(id));
+        activeRec = fresh;
+        paintStage();
+        if (fresh.status !== 'running') {
+          stopPolling();
+          running = false;
+          runBtn.disabled = false;
+          watchBtn.disabled = false;
+          stopBtn.hidden = true;
+          await loadList({ autoOpenFirst: false });
+          toast('∞ Persistent Web Scout complete', {
+            sub: `${fresh.stats?.rounds || 1} rounds · ${fresh.stats?.pages_read || 0} pages · ${fresh.stop_reason || 'done'}`,
+          });
+        }
+      } catch {}
+    }, 2500);
+  }
+
   async function openRun(id) {
     if (!id) return;
+    stopPolling();
     activeId = id;
     try { localStorage.setItem(ACTIVE_KEY, id); } catch {}
     closeDrawer();
@@ -286,6 +324,11 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       guideStep = 0;
       paintRail();
       paintStage();
+      if (activeRec.status === 'running') {
+        startPolling(id);
+      } else {
+        stopBtn.hidden = true;
+      }
     } catch (e) {
       toast('Could not open search', { sub: e.message || String(e), tone: 'err' });
       activeId = null;
@@ -350,15 +393,22 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       qInput.value = '';
       await loadList({ autoOpenFirst: false });
       paintStage();
+      if (rec.status === 'running') {
+        toast('∞ Persistent Web Scout running', { sub: 'Live dossier updates every round. Press Stop anytime.' });
+        startPolling(rec.id);
+        return;
+      }
       toast('Web Scout saved', { sub: `${rec.stats?.pages_read || 0} pages · ${rec.stats?.offers_found || 0} verified prices` });
     } catch (e) {
       toast('Web Scout failed', { sub: e.message || String(e), tone: 'err' });
       paintStage();
     } finally {
-      running = false;
-      runBtn.disabled = false;
-      watchBtn.disabled = false;
-      stopBtn.hidden = true;
+      if (!activeRec || activeRec.status !== 'running') {
+        running = false;
+        runBtn.disabled = false;
+        watchBtn.disabled = false;
+        stopBtn.hidden = true;
+      }
     }
   }
 
@@ -507,10 +557,12 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       h('div.ws-head-main', null,
         h('div.ws-head-title-row', null,
           h('h2.ws-title', null, rec.query || rec.id),
+          rec.status === 'running' ? h('span.ws-pill.price', null, `∞ Running · R${st.rounds || 0}`) : null,
           h('span.ws-pill', null, MODE_LABELS[rec.mode] || rec.mode || 'Research'),
           audit?.intent ? h('span.ws-pill.head', null, `Head · ${audit.intent.replace(/_/g, ' ')}`) : null,
           audit?.neural_head_used ? h('span.ws-pill.head', null, 'Neural Gate') : null,
           audit?.online_head?.updates >= 15 ? h('span.ws-pill.head', null, `Calibrated (${audit.online_head.updates})`) : null,
+          rec.persistent_state?.counts?.frontier_remaining ? h('span.ws-pill.head', null, `Frontier: ${rec.persistent_state.counts.frontier_remaining}`) : null,
           rec.in_cloud ? h('span.ws-pill.cloud', null, 'HF Cloud') : null,
         ),
         h('div.ws-stats', null,

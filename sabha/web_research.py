@@ -27,6 +27,7 @@ from aiohttp import web
 from . import webtools
 from .codex import _parse_json_obj, _pick_model
 from .agent_search import AgentSearch, GitHubAtlas, write_github_atlas_walkthrough
+from .persistent_state import PersistentLedger, norm_query
 from .search_agent import AutonomousSearchAgent, RetailPriceIntelligence, SearchAuditLogger
 from .search_engine import ENGINE_VERSION, NEURAL_HEAD_SYSTEM, SabhaSearchEngine, default_engine, extract_best_passages
 from .talk import ChatError, stream_chat, strip_think
@@ -174,6 +175,8 @@ class WebResearchManager:
         self._atlas: GitHubAtlas | None = None
         self.runs: dict[str, dict] = {}
         self._stop_all_persistent: bool = False
+        self._stop_ids: set[str] = set()
+        self._persistent_tasks: dict[str, asyncio.Task] = {}
         self._remote: dict[str, dict] = {}
         self._remote_ts: float = 0.0
         self._remote_err: str = ""
@@ -211,6 +214,7 @@ class WebResearchManager:
             "query": r.get("query") or "",
             "mode": r.get("mode") or "general",
             "depth": r.get("depth") or "deep",
+            "status": r.get("status") or "done",
             "created_ts": r.get("created_ts") or 0,
             "stats": r.get("stats") or {},
             "top_offer": (r.get("offers") or [None])[0],
@@ -394,6 +398,77 @@ class WebResearchManager:
         txt = await self._llm_text(system, user, seat=seat, max_tokens=max_tokens, timeout_s=90)
         return _parse_json_obj(txt) if txt else None
 
+    def stop_run(self, rid: str = "") -> None:
+        if rid:
+            self._stop_ids.add(rid)
+        else:
+            self._stop_all_persistent = True
+
+    def start_persistent(
+        self,
+        query: str,
+        *,
+        mode: str = "",
+        max_rounds: int = 40,
+        owner_context: str = "",
+        seed_queries: list[str] | None = None,
+    ) -> dict:
+        """Start a non-blocking async Persistent Web Scout job that checkpoints incrementally every round."""
+        q = " ".join((query or "").split())[:500]
+        if not q:
+            raise ApiError(400, "query must be non-empty")
+        mode_in = str(mode or "").strip().lower()
+        inferred_mode = mode_in if mode_in in ("shopping", "tech", "news", "general") else detect_mode(q)
+        region = detect_region(q)
+        wr_id = new_id("wr")
+        self._stop_all_persistent = False
+        self._stop_ids.discard(wr_id)
+        ledger = PersistentLedger(goal=q, mode=inferred_mode)
+        init_rec = {
+            "id": wr_id,
+            "query": q,
+            "mode": inferred_mode,
+            "depth": "persistent",
+            "status": "running",
+            "region": region,
+            "created_ts": now(),
+            "queries_run": [],
+            "gaps_checked": [],
+            "offers": [],
+            "sources": [],
+            "report": ledger.render_dossier_md(status="running"),
+            "persistent_state": ledger.snapshot(),
+            "stats": {"rounds": 0, "queries_run": 0, "urls_scanned": 0, "pages_read": 0,
+                      "pages_rejected": 0, "offers_found": 0, "engines": [], "elapsed_s": 0.0},
+        }
+        self._save(init_rec)
+        self.runs[wr_id] = init_rec
+
+        async def _bg() -> None:
+            try:
+                await self.run(
+                    q, mode=mode_in, depth="persistent", max_rounds=max_rounds,
+                    owner_context=owner_context, seed_queries=seed_queries, save=True, run_id=wr_id,
+                )
+            except asyncio.CancelledError:
+                cur = self.runs.get(wr_id)
+                if cur:
+                    cur["status"] = "stopped"
+                    self._save(cur)
+            except Exception as e:
+                log.exception("persistent web_research %s failed", wr_id)
+                cur = self.runs.get(wr_id)
+                if cur:
+                    cur["status"] = "error"
+                    cur["error"] = str(e)[:300]
+                    self._save(cur)
+            finally:
+                self._persistent_tasks.pop(wr_id, None)
+                self._stop_ids.discard(wr_id)
+
+        self._persistent_tasks[wr_id] = asyncio.create_task(_bg())
+        return {**init_rec, "on_box": True, "in_cloud": False}
+
     # ------------------------------------------------------------ Main SOTA iterative loop
 
     async def run(
@@ -407,6 +482,7 @@ class WebResearchManager:
         seed_queries: list[str] | None = None,
         save: bool = True,
         step_cb=None,
+        run_id: str = "",
     ) -> dict:
         t0 = time.time()
         q = " ".join((query or "").split())[:500]
@@ -415,8 +491,8 @@ class WebResearchManager:
         depth_l = str(depth).lower()
         persistent = depth_l == "persistent"
         depth = "persistent" if persistent else ("quick" if depth_l == "quick" else "deep")
-        max_rounds = 40 if persistent else (1 if depth == "quick" else max(1, min(3, int(max_rounds or 2))))
-        if persistent:
+        max_rounds = max(1, min(40, int(max_rounds or 40))) if persistent else (1 if depth == "quick" else max(1, min(3, int(max_rounds or 2))))
+        if persistent and not run_id:
             self._stop_all_persistent = False
         mode_in = str(mode or "").strip().lower()
         inferred_mode = mode_in if mode_in in ("shopping", "tech", "news", "general") else detect_mode(q)
@@ -450,7 +526,7 @@ class WebResearchManager:
             report = self._deterministic_report(q, inferred_mode, offers, sources)
             route_demo = self.engine.head.route(q, mode_in)
             rec = {
-                "id": new_id("wr"), "query": q, "mode": inferred_mode, "depth": depth, "region": region,
+                "id": run_id or new_id("wr"), "query": q, "mode": inferred_mode, "depth": depth, "status": "done", "region": region,
                 "created_ts": now(), "queries_run": [q], "gaps_checked": [], "offers": offers,
                 "sources": sources, "report": report,
                 "decision_audit": {
@@ -472,7 +548,8 @@ class WebResearchManager:
             return rec
 
         # Stage 0: Front-Head Intent & Source Routing + Orthogonal Query Decomposition
-        wr_id = new_id("wr")
+        wr_id = run_id or new_id("wr")
+        ledger = PersistentLedger(goal=q, mode=inferred_mode) if persistent else None
         route = self.engine.head.route(q, mode_in)
         bf_obs = getattr(getattr(self.hub, "battlefield", None), "observer", None)
         bf_rid = ""
@@ -506,6 +583,7 @@ class WebResearchManager:
             route = self.engine.head.route(q, inferred_mode)
 
         all_queries: list[str] = []
+        visited_q_norm: set[str] = set()
         all_results: dict[str, dict] = {}
         kept_pages: dict[str, dict] = {}
         snippet_pool: dict[str, dict] = {}
@@ -518,12 +596,37 @@ class WebResearchManager:
         total_fetched = 0
         local_index_hits = 0
         neural_head_used = False
+        consec_zero_gain = 0
+        stop_reason = "completed"
 
         # Iterative In-House Discovery -> Stage-1 Front-Head Triage -> Stage-2 Utility Judge + Adaptive Backfill -> Critic
         cur_queries = queries
         rounds_done = 0
         for rd in range(1, max_rounds + 1):
+            if persistent and (self._stop_all_persistent or wr_id in self._stop_ids):
+                stop_reason = "user_stopped"
+                break
+            # Deduplicate queries so we NEVER repeat identical searches across rounds
+            dedup_q = []
+            for cq in cur_queries:
+                nq = norm_query(cq)
+                if nq and nq not in visited_q_norm:
+                    visited_q_norm.add(nq)
+                    dedup_q.append(cq)
+            if not dedup_q and ledger is not None:
+                for fit in ledger.pop_frontier(3):
+                    if fit.kind in ("websearch", "papers"):
+                        nq = norm_query(fit.target)
+                        if nq and nq not in visited_q_norm:
+                            visited_q_norm.add(nq)
+                            dedup_q.append(fit.target)
+            if not dedup_q:
+                stop_reason = "saturated"
+                break
+            cur_queries = dedup_q
             rounds_done = rd
+            before_pages = len(kept_pages)
+            before_offers = len(all_offers)
             all_queries.extend(cur_queries)
             step(f"Round {rd}/{max_rounds}: in-house multi-provider discovery ({len(cur_queries)} angles)…")
             disc = await asyncio.to_thread(
@@ -543,12 +646,16 @@ class WebResearchManager:
                     if nu not in kept_pages:
                         fresh_cands.append(r)
 
+            if ledger is not None:
+                ledger.round_num = rd
+                ledger.ingest_search_results("websearch", cur_queries[0], fresh_cands, round_num=rd)
+
             if fresh_cands:
                 # Stage 1: Front-Head Pre-Fetch Triage (deterministic + optional local GPU neural head)
                 step(f"Round {rd}/{max_rounds}: Front-Head triaging {len(fresh_cands)} candidates (filtering spam/paywalls/off-topic)…")
                 pre = self.engine.head.triage_candidates(q, route, fresh_cands)
                 neural_map: dict[int, dict] | None = None
-                if depth == "deep" and len(pre["all"]) >= 4 and rd == 1:
+                if depth in ("deep", "persistent") and len(pre["all"]) >= 4 and rd == 1:
                     top_for_head = pre["all"][:14]
                     cand_lines = "\n".join(
                         f"[{i}] ({c['domain']}, pre={c['utility_pred']}) {short(c.get('title') or '', 85)} — {short(c.get('snippet') or '', 130)}"
@@ -584,8 +691,8 @@ class WebResearchManager:
                     snippet_pool[webtools.normalize_url(s["url"])] = s
 
                 # Stage 2: Parallel In-House Fetch + Post-Fetch Utility Judge + Automatic Backfill!
-                target_good = (6 if depth == "deep" else 4) if rd == 1 else 3
-                max_fetch = (11 if depth == "deep" else 6) if rd == 1 else 6
+                target_good = (6 if depth in ("deep", "persistent") else 4) if rd == 1 else 3
+                max_fetch = (11 if depth in ("deep", "persistent") else 6) if rd == 1 else 6
                 if pre["to_fetch"]:
                     step(f"Round {rd}/{max_rounds}: fetching & judging top {min(len(pre['to_fetch']), max_fetch)} sources (auto-backfill on useless pages)…")
                     fj = await asyncio.to_thread(
@@ -598,7 +705,52 @@ class WebResearchManager:
                         nu = webtools.normalize_url(pg["url"])
                         kept_pages[nu] = pg
                         all_offers.extend(pg.get("offers") or [])
+                        if ledger is not None:
+                            ledger.ingest_page_read(pg["url"], pg.get("title") or "", pg.get("text") or pg.get("best_excerpt") or "", round_num=rd)
                     rejected_audit.extend(fj["rejected"])
+
+            # In Persistent Mode, also follow up to 2 high-priority discovered `webread` frontier leads (e.g. GitHub user profiles / repos)
+            if persistent and ledger is not None:
+                direct_reads = [it for it in ledger.peek_frontier(8) if it.kind == "webread"][:2]
+                for it in direct_reads:
+                    nu = webtools.normalize_url(it.target)
+                    if nu in kept_pages or nu in ledger.visited_urls:
+                        continue
+                    try:
+                        pg = await asyncio.to_thread(webtools.fetch_live_page, it.target, max_chars=8000)
+                        if pg.get("ok") and pg.get("text"):
+                            total_fetched += 1
+                            pg_rec = {
+                                **pg,
+                                "best_excerpt": pg["text"][:2200],
+                                "utility": 0.9,
+                                "verdict": "high_value",
+                                "judge_reason": "frontier_primary_read",
+                                "engines": ["frontier_webread"],
+                            }
+                            kept_pages[nu] = pg_rec
+                            ledger.ingest_page_read(it.target, pg.get("title") or "", pg["text"], round_num=rd)
+                    except Exception:
+                        ledger.visited_urls.add(nu)
+
+            new_pages_rd = len(kept_pages) - before_pages
+            new_offers_rd = len(all_offers) - before_offers
+            if new_pages_rd <= 0 and new_offers_rd <= 0:
+                consec_zero_gain += 1
+            else:
+                consec_zero_gain = 0
+
+            if ledger is not None:
+                ledger.round_history.append({
+                    "round": rd,
+                    "queries": list(cur_queries),
+                    "new_pages": max(0, new_pages_rd),
+                    "new_offers": max(0, new_offers_rd),
+                    "total_pages": len(kept_pages),
+                    "total_entities": len(ledger.entities),
+                    "frontier_remaining": len(ledger.peek_frontier(50)),
+                })
+
             if bf_obs is not None and bf_rid:
                 try:
                     bf_obs.log_web_round(
@@ -612,7 +764,47 @@ class WebResearchManager:
                 except Exception:
                     pass
 
-            if rd >= max_rounds or (persistent and self._stop_all_persistent):
+            # Checkpoint incrementally to disk after EVERY round in persistent mode so Stop / Refresh never loses progress!
+            if persistent and save:
+                live_offers = merge_offers(all_offers, query=q, region=region)
+                live_sources = [
+                    {
+                        "n": idx, "title": (pg.get("title") or pg.get("domain") or "")[:160],
+                        "url": pg["url"], "domain": pg.get("domain") or webtools.domain_of(pg["url"]),
+                        "date": pg.get("date") or "", "engines": pg.get("engines") or [],
+                        "snippet": short(pg.get("snippet") or pg.get("best_excerpt") or "", 240),
+                        "via": pg.get("via") or "snippet",
+                        "utility": round(float(pg.get("utility") or 0.7), 2),
+                        "verdict": pg.get("verdict") or "usable",
+                        "judge_reason": pg.get("judge_reason") or "verified",
+                    }
+                    for idx, pg in enumerate(sorted(kept_pages.values(), key=lambda x: -float(x.get("utility") or 0.0))[:20], 1)
+                ]
+                interim = {
+                    "id": wr_id, "battlefield_id": bf_rid, "query": q, "mode": inferred_mode,
+                    "depth": depth, "status": "running", "region": region, "created_ts": now(),
+                    "queries_run": list(all_queries), "gaps_checked": list(gaps_checked),
+                    "offers": live_offers, "sources": live_sources,
+                    "report": ledger.render_dossier_md(status="running") if ledger else self._deterministic_report(q, inferred_mode, live_offers, live_sources),
+                    "persistent_state": ledger.snapshot() if ledger else {},
+                    "stats": {
+                        "rounds": rounds_done, "queries_run": len(all_queries),
+                        "urls_scanned": len(all_results), "pages_read": len(kept_pages),
+                        "pages_rejected": len(rejected_audit), "offers_found": len(live_offers),
+                        "engines": sorted(engines_used), "elapsed_s": round(time.time() - t0, 2),
+                    },
+                }
+                self._save(interim)
+                self.runs[wr_id] = interim
+
+            if rd >= max_rounds:
+                stop_reason = "max_rounds"
+                break
+            if persistent and (self._stop_all_persistent or wr_id in self._stop_ids):
+                stop_reason = "user_stopped"
+                break
+            if persistent and consec_zero_gain >= 3 and (ledger is None or not ledger.peek_frontier(1)):
+                stop_reason = "saturated"
                 break
 
             # Critic pass: check gaps before deciding whether to run the next round
@@ -627,7 +819,7 @@ class WebResearchManager:
             )
             crit = await self._llm_json(
                 CRITIC_SYSTEM,
-                f"GOAL: {q}\nMODE: {inferred_mode}\nINTENT: {route['intent']}\nROUND: {rd} ({'PERSISTENT — ALWAYS PROPOSE 2-3 NEW DEEPER ANGLES, NEVER STOP EARLY' if persistent else 'standard'})\nQUERIES ALREADY RUN: {all_queries[-12:]}\n\n"
+                f"GOAL: {q}\nMODE: {inferred_mode}\nINTENT: {route['intent']}\nROUND: {rd} ({'PERSISTENT — PROPOSE 2-3 GENUINELY NEW UNTRIED ANGLES NOT IN QUERIES ALREADY RUN' if persistent else 'standard'})\nQUERIES ALREADY RUN: {all_queries[-16:]}\n\n"
                 f"VERIFIED HIGH-VALUE PAGES ({len(kept_pages)}) | REJECTED USELESS ({len(rejected_audit)}):\n{ev_summary or '(none yet)'}\n\n"
                 f"VERIFIED OFFERS FOUND ({len(merged_now)}):\n{of_summary or '(none yet)'}",
                 seat="reader",
@@ -638,12 +830,16 @@ class WebResearchManager:
             gap = str((crit or {}).get("gap_reason") or "").strip() if isinstance(crit, dict) else ""
             if gap:
                 gaps_checked.append(gap[:200])
-            fqs = [str(x).strip()[:150] for x in ((crit or {}).get("follow_up_queries") or []) if str(x or "").strip()][:3] if isinstance(crit, dict) else []
+            raw_fqs = [str(x).strip()[:150] for x in ((crit or {}).get("follow_up_queries") or []) if str(x or "").strip()][:4] if isinstance(crit, dict) else []
+            fqs = [fq for fq in raw_fqs if norm_query(fq) not in visited_q_norm][:3]
+            if not fqs and persistent and ledger is not None:
+                # Pull fresh orthogonal queries from the Persistent Frontier instead of repeating or padding!
+                for fit in ledger.pop_frontier(3):
+                    if fit.kind in ("websearch", "papers") and norm_query(fit.target) not in visited_q_norm:
+                        fqs.append(fit.target)
             if not fqs:
-                if persistent:
-                    fqs = [f"{q[:80]} deep dive analysis part {rd + 1}", f"{q[:80]} benchmarks limitations 2026"]
-                else:
-                    break
+                stop_reason = "saturated" if persistent else "completed"
+                break
             cur_queries = fqs
 
         merged_offers = merge_offers(all_offers, query=q, region=region)
@@ -734,6 +930,8 @@ class WebResearchManager:
             "query": q,
             "mode": inferred_mode,
             "depth": depth,
+            "status": "done",
+            "stop_reason": stop_reason,
             "region": region,
             "created_ts": now(),
             "queries_run": all_queries,
@@ -742,6 +940,7 @@ class WebResearchManager:
             "sources": sources,
             "report": report,
             "decision_audit": decision_audit,
+            "persistent_state": ledger.snapshot() if ledger else {},
             "stats": {
                 "rounds": rounds_done,
                 "queries_run": len(all_queries),
@@ -813,10 +1012,19 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
 
     async def create(request):
         b = await body_of(request)
-        out = await mgr(request).run(
+        depth = str(b.get("depth") or "deep").strip().lower()
+        m = mgr(request)
+        if depth == "persistent" and not b.get("sync") and not getattr(m.hub.cfg, "demo", False):
+            out = m.start_persistent(
+                str(b.get("query") or ""),
+                mode=str(b.get("mode") or ""),
+                max_rounds=int(b.get("max_rounds") or 40),
+            )
+            return web.json_response(out, status=202)
+        out = await m.run(
             str(b.get("query") or ""),
             mode=str(b.get("mode") or ""),
-            depth=str(b.get("depth") or "deep"),
+            depth=depth,
             max_rounds=int(b.get("max_rounds") or 2),
         )
         return web.json_response(out, status=201)
@@ -930,11 +1138,17 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
         return web.Response(text=wf.read_text("utf-8", errors="replace"), content_type="text/markdown", charset="utf-8")
 
     async def stop_persistent(request):
-        mgr(request)._stop_all_persistent = True
+        mgr(request).stop_run("")
         return web.json_response({"ok": True})
+
+    async def stop_persistent_one(request):
+        rid = request.match_info["id"]
+        mgr(request).stop_run(rid)
+        return web.json_response({"ok": True, "id": rid})
 
     router.add_get("/api/web-research", list_)
     router.add_post("/api/web-research/stop", stop_persistent)
+    router.add_post("/api/web-research/{id}/stop", stop_persistent_one)
     router.add_get("/api/web-research/engine", engine_status)
     router.add_get("/api/web-research/agent/log", agent_log)
     router.add_post("/api/web-research/triage", triage_dryrun)

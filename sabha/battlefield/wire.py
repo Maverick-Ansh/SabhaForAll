@@ -272,27 +272,51 @@ FENCE = re.compile(r"```(?:bash|sh|shell)[ \t]*\n")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
 
 
+def fenced_all(text: str) -> list[tuple[str, bool]]:
+    """Extract all fenced bash/sh/shell blocks in order, respecting heredoc terminators."""
+    out: list[tuple[str, bool]] = []
+    pos = 0
+    while pos < len(text):
+        m = FENCE.search(text, pos)
+        if not m:
+            break
+        lines, until, last = text[m.end() :].split("\n"), None, None
+        closed = False
+        end_offset = len(text)
+        cursor = m.end()
+        for n, line in enumerate(lines):
+            if line.lstrip().startswith("```"):
+                last = n
+                if until is None:
+                    out.append(("\n".join(lines[:n]), True))
+                    end_offset = cursor + len(line) + 1
+                    closed = True
+                    break
+            if until is not None:
+                if line.strip() == until:
+                    until = None
+            elif h := HEREDOC.search(line):
+                until = h.group(2)
+            cursor += len(line) + 1
+        if not closed:
+            if last is not None and until is not None:
+                lines = lines[:last]
+            body = "\n".join(lines)
+            out.append((body[:-3] if body.endswith("```") else body, False))
+            break
+        pos = end_offset
+    return out
+
+
 def fenced(text: str) -> tuple[str | None, bool]:
-    m = FENCE.search(text)
-    if not m:
-        return None, False
-    lines, until, last = text[m.end() :].split("\n"), None, None
-    for n, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            last = n
-            if until is None:
-                return "\n".join(lines[:n]), True
-        if until is not None:
-            if line.strip() == until:
-                until = None
-        elif h := HEREDOC.search(line):
-            until = h.group(2)
-    if last is not None and until is not None:
-        lines = lines[:last]
-    body = "\n".join(lines)
-    return body[:-3] if body.endswith("```") else body, False
+    blocks = fenced_all(text)
+    return blocks[0] if blocks else (None, False)
+
+
+def bash_blocks(text: str) -> list[str]:
+    return [b.strip() for b, _ in fenced_all(text) if (b or "").strip()]
 
 
 def bash_block(text: str) -> str | None:
-    cmd = (fenced(text)[0] or "").strip()
-    return cmd or None
+    blocks = bash_blocks(text)
+    return blocks[0] if blocks else None

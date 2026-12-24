@@ -30,6 +30,7 @@ from . import webtools
 from .harness.mock import topic_of
 from . import exchanges
 from .models import auth_headers
+from .persistent_state import text_similarity
 from .util import ApiError, mock_speed, new_id, now, short
 from .personal import NAMES as PERSONAL_NAMES, TOOLS as PERSONAL_TOOLS  # the owner's email, calendar, calls
 
@@ -674,6 +675,10 @@ class TalkManager:
         if thread is None:
             return
         agent = self.store.agents.get(thread.get("agent_id"))
+        orig_goal = next((m.get("content") or "" for m in reversed(thread.get("messages") or []) if m.get("role") == "user"), "")
+        prev_outputs: list[str] = []
+        covered_headings: list[str] = []
+        dup_streak = 0
         try:
             round_n = 1
             cur_id = msg_id
@@ -682,16 +687,23 @@ class TalkManager:
                 if persistent:
                     if round_n == 1:
                         extra = (
-                            "PERSISTENT MODE (Round 1 — ∞ continuous until user clicks Stop): "
-                            "Begin a deep, thorough investigation of the user's request. Establish the core answer, "
-                            "architecture, equations, or code cleanly so subsequent rounds can push even deeper."
+                            "PERSISTENT MODE (Round 1 — ∞ continuous until Stop or saturation): "
+                            "Begin a deep, grounded investigation of the user's request. Call `web_search`, `read_page`, "
+                            "or `search_memory` whenever live facts or verification are needed."
                         )
                     else:
+                        dup_warn = (
+                            "\n⚠ REPETITION DETECTED in previous round! Do NOT repeat earlier conclusions or headings. "
+                            "You MUST call a verification tool (`web_search`, `read_page`, or `search_memory`) on a brand-new angle "
+                            "or explore a strictly orthogonal aspect of the original goal."
+                            if dup_streak > 0 else ""
+                        )
+                        cov = ("\nALREADY COVERED (do NOT repeat): " + " | ".join(covered_headings[-8:])) if covered_headings else ""
                         extra = (
-                            f"PERSISTENT MODE (Round {round_n} — ∞ continuous until user clicks Stop): "
-                            "Do NOT repeat what you already wrote. Audit your previous round critically: find edge cases, "
-                            "hidden failure modes, deeper proofs, tighter optimizations, concrete benchmarks/experiments, "
-                            "or unexplored hypotheses. Push your reasoning strictly further than the last round. "
+                            f"PERSISTENT MODE (Round {round_n} — ∞ continuous until Stop or saturation):\n"
+                            f"ORIGINAL GOAL ANCHOR: {short(orig_goal, 260)}{cov}{dup_warn}\n"
+                            "Audit your previous round critically: find unverified assumptions, call tools to gather fresh evidence, "
+                            "stress-test edge cases, or expand into an unexplored axis. "
                             f"Start with a crisp heading `### Round {round_n} — ...`."
                         )
                 ok = await self._reply_one(
@@ -699,6 +711,24 @@ class TalkManager:
                     meta={"persistent": True, "round": round_n} if persistent else None,
                 )
                 if not persistent or not ok:
+                    break
+                last_msg = next((m for m in reversed(thread.get("messages") or []) if m.get("id") == cur_id), None)
+                last_txt = (last_msg or {}).get("content") or ""
+                last_steps = (last_msg or {}).get("steps") or []
+                max_sim = max((text_similarity(last_txt, p) for p in prev_outputs[-4:]), default=0.0)
+                if max_sim >= 0.62 and not last_steps:
+                    dup_streak += 1
+                else:
+                    dup_streak = 0
+                prev_outputs.append(last_txt[:3000])
+                first_line = next((ln.strip("#* ") for ln in last_txt.splitlines() if ln.strip()), "")
+                if first_line:
+                    covered_headings.append(short(first_line, 70))
+                if dup_streak >= 2:
+                    self.append(
+                        thread, "system",
+                        f"∞ Persistent Talk reached saturation after Round {round_n} (two consecutive rounds repeated prior content with no new tool evidence). Send a follow-up to steer into a new direction.",
+                    )
                     break
                 round_n += 1
                 cur_id = new_id("msg")

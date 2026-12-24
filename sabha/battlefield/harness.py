@@ -16,7 +16,8 @@ import shutil
 import time
 
 from .box import kill
-from .wire import bash_block, parse
+from .wire import bash_block, bash_blocks, parse
+from ..persistent_state import PersistentLedger, check_headless_command_trap
 
 KINDS = {
     "bare": "Bare (SWM-Gated + WebSearch)",
@@ -91,20 +92,22 @@ class Base:
 
 
 class Bare(Base):
-    """Transparent SWM-gated harness with built-in Sabha In-House v3 WebSearch."""
+    """Transparent SWM-gated harness with built-in Sabha In-House v3 WebSearch & Persistent Investigation Engine."""
 
     MAX_TURNS = 40
 
     def __init__(self, actor):
         super().__init__(actor)
         self.messages: list[dict] = []
+        self.ledger: PersistentLedger | None = None
 
-    async def _maybe_builtin_web(self, cmd: str, call_id: str) -> str | None:
-        """Intercept `websearch`, `papers`, and `webread` directly through Sabha's 16-provider v3 engine."""
-        first_line = cmd.strip().splitlines()[0].strip() if cmd.strip() else ""
-        if "\n" in cmd.strip():
+    @staticmethod
+    def _parse_builtin_web(cmd: str) -> tuple[str, str, str] | None:
+        """If `cmd` is a single-line `websearch`/`papers`/`webread` command, return (tool, arg, first_line)."""
+        stripped = (cmd or "").strip()
+        if not stripped or "\n" in stripped:
             return None
-        m = re.match(r"^(websearch|papers|webread)\s+(.+)$", first_line)
+        m = re.match(r"^(websearch|papers|webread)\s+(.+)$", stripped)
         if not m:
             return None
         tool, raw_arg = m.group(1), m.group(2).strip()
@@ -113,8 +116,24 @@ class Bare(Base):
             arg = " ".join(p for p in parts if not p.startswith("--")).strip() or raw_arg.strip("\"'")
         except ValueError:
             arg = raw_arg.strip("\"'")
+        return (tool, arg, stripped)
+
+    async def _maybe_builtin_web(self, cmd: str, call_id: str, *, ledger: PersistentLedger | None = None) -> str | None:
+        """Intercept `websearch`, `papers`, and `webread` directly through Sabha's 18-provider v3 engine."""
+        parsed = self._parse_builtin_web(cmd)
+        if parsed is None:
+            return None
+        tool, arg, first_line = parsed
         if not arg:
             return "(empty query)"
+
+        if ledger is not None and ledger.is_duplicate_query(tool, arg):
+            nxt = ledger.peek_frontier(2)
+            hint = "\n".join(f"  - `{it.as_bash()}` ({it.reason})" for it in nxt)
+            return (
+                f"[PERSISTENT DEDUP] Already executed `{tool} \"{arg}\"`. Skipping duplicate.\n"
+                + (f"Try an unexplored Frontier lead instead:\n{hint}" if hint else "Try a genuinely new query angle.")
+            )
 
         a = self.a
         hub = a.run.arena.hub
@@ -127,12 +146,19 @@ class Bare(Base):
             try:
                 page = await asyncio.to_thread(webtools.fetch_live_page, arg, max_chars=6000)
                 text = (page.get("text") or "")[:6000] if isinstance(page, dict) else str(page)[:6000]
+                title = (page.get("title") if isinstance(page, dict) else arg) or arg
                 ms = int((time.perf_counter() - t0) * 1000)
-                a.log("web", c=call_id, query=arg, queries=[arg], intent="webread", engines=["webread"],
+                a.log("web", c=call_id, query=arg, queries=[arg], intent="webread", engines=[page.get("via") or "webread"] if isinstance(page, dict) else ["webread"],
                       fetched=1, dropped=0, elapsed_ms=ms,
-                      sources=[{"title": (page.get("title") if isinstance(page, dict) else arg)[:90], "url": arg,
+                      sources=[{"title": title[:90], "url": arg,
                                 "domain": webtools.domain_of(arg), "utility": 0.9, "verdict": "high_value", "snippet": text[:200]}])
                 a.log("run", c=call_id, out=text[:2000], code=0, ms=ms)
+                if ledger is not None:
+                    gain = ledger.ingest_page_read(arg, title, text)
+                    ledger.save_artifacts(status="running")
+                    a.files()
+                    if gain["new_leads"]:
+                        text += f"\n\n[Persistent Frontier: +{gain['new_entities']} entities, +{gain['new_leads']} follow-up leads queued]"
                 return text or "(empty page)"
             except Exception as e:
                 ms = int((time.perf_counter() - t0) * 1000)
@@ -149,11 +175,29 @@ class Bare(Base):
         atoms = res.get("atoms") or []
         ms = int((time.perf_counter() - t0) * 1000)
         lines = [f"[Sabha WebSearch v3 · {len(atoms)} grounded results in {ms}ms across {', '.join(res.get('engines') or ['v3'])}]"]
+        src_payload = []
         for i, x in enumerate(atoms[:8], 1):
             lines.append(f"[{i}] {x.get('title') or x.get('url')} ({x.get('url') or ''})")
             snip = (x.get("excerpt") or x.get("passage") or x.get("snippet") or "").strip()
             if snip:
                 lines.append("    " + snip[:520].replace("\n", " "))
+            src_payload.append({
+                "title": (x.get("title") or "")[:110],
+                "url": x.get("url") or "",
+                "domain": x.get("domain") or "",
+                "via": x.get("via") or x.get("kind") or "web",
+                "utility": round(float(x.get("utility") or x.get("score") or 0.8), 2),
+                "verdict": "high_value",
+                "snippet": snip[:360],
+            })
+        if ledger is not None:
+            gain = ledger.ingest_search_results(tool, arg, src_payload)
+            ledger.save_artifacts(status="running")
+            a.files()
+            lines.append(
+                f"[Persistent Ledger: +{gain['new_sources']} new sources, +{gain['new_entities']} entities, "
+                f"+{gain['new_leads']} frontier leads · total {len(ledger.sources)} sources / {len(ledger.frontier)} queued]"
+            )
         out = "\n".join(lines)
         a.log(
             "web", c=call_id, query=arg, queries=[q_eff],
@@ -161,54 +205,54 @@ class Bare(Base):
             intent="research_paper" if tool == "papers" else "agent_search",
             engines=res.get("engines") or [], fetched=len(atoms), dropped=0, elapsed_ms=ms,
             injected_text=out[:4500],
-            sources=[
-                {
-                    "title": (x.get("title") or "")[:110],
-                    "url": x.get("url") or "",
-                    "domain": x.get("domain") or "",
-                    "via": x.get("via") or x.get("kind") or "web",
-                    "utility": round(float(x.get("utility") or x.get("score") or 0.8), 2),
-                    "verdict": "high_value",
-                    "snippet": (x.get("excerpt") or x.get("passage") or x.get("snippet") or "")[:360],
-                }
-                for x in atoms[:8]
-            ],
+            sources=src_payload,
         )
         a.log("run", c=call_id, out=out[:5000], code=0, ms=ms)
         return out
 
     def _compact_if_needed(self) -> None:
-        """In Persistent Mode, fold older middle turns into a compact checkpoint so runs can go hundreds of turns."""
+        """In Persistent Mode, rebuild older middle turns from the lossless PersistentLedger so no verified URL/entity is ever forgotten."""
         a = self.a
-        win_chars = max(16000, int(getattr(a.run.arena, "window", 32768) * 2.2))
+        win_chars = max(16000, int(getattr(a.run.arena, "window", 32768) * 2.1))
         total = sum(len(str(m.get("content") or "")) for m in self.messages)
-        if total < win_chars or len(self.messages) <= 10:
+        if total < win_chars or len(self.messages) <= 8:
             return
         head = self.messages[:2]  # system + original user task
-        tail = self.messages[-6:]
-        mid = self.messages[2:-6]
-        notes = []
-        for m in mid:
-            txt = " ".join(str(m.get("content") or "").split())[:220]
-            if txt:
-                notes.append(f"- {m.get('role')}: {txt}")
-        summary = (
-            "[PERSISTENT CONTEXT CHECKPOINT — earlier turns compacted to keep going indefinitely]\n"
-            + "\n".join(notes[-16:])
-        )
+        tail = self.messages[-4:]
+        mid = self.messages[2:-4]
+        if self.ledger is not None:
+            summary = self.ledger.render_checkpoint_prompt()
+        else:
+            notes = []
+            for m in mid:
+                txt = " ".join(str(m.get("content") or "").split())[:220]
+                if txt:
+                    notes.append(f"- {m.get('role')}: {txt}")
+            summary = (
+                "[PERSISTENT CONTEXT CHECKPOINT — earlier turns compacted to keep going indefinitely]\n"
+                + "\n".join(notes[-16:])
+            )
         self.messages = head + [{"role": "user", "content": summary}] + tail
-        a.log("note", text=f"Compacted {len(mid)} earlier turns into persistent checkpoint so the agent keeps going.")
+        a.log("note", text=f"Lossless persistent checkpoint compacted {len(mid)} turns while preserving {len(self.ledger.sources) if self.ledger else 0} verified sources & {len(self.ledger.frontier) if self.ledger else 0} frontier leads.")
 
     async def work(self, text: str) -> str:
         a = self.a
         persistent = bool(a.run.meta.get("persistent", False))
+        if persistent and self.ledger is None:
+            self.ledger = PersistentLedger(goal=a.run.meta.get("task") or text, work_dir=a.box.dir)
+            self.ledger.save_artifacts(status="running")
+            a.files()
         if not self.messages:
             sys_txt = BARE.format(name=a.name, cwd=a.box.dir) + team_note(a)
             if persistent:
                 sys_txt += (
-                    "\n\nPERSISTENT MODE IS ACTIVE (∞ until stopped): Do not stop at a first shallow answer. "
-                    "Keep iterating, testing hypotheses with real shell/python commands or `websearch`, checking edge cases, "
-                    "optimizing, and pushing deeper continuously until the human stops you."
+                    "\n\nPERSISTENT INVESTIGATION MODE IS ACTIVE (∞ until stopped or frontier saturated):\n"
+                    "- Maintain strict focus on the ORIGINAL USER GOAL. Do not drift into unrelated debugging.\n"
+                    "- NEVER repeat the same conclusion or prose across rounds. Every round must execute NEW "
+                    "`websearch`, `webread`, `papers`, or verification commands.\n"
+                    "- You may emit up to 3 focused `websearch`/`webread`/`papers` bash blocks in a single turn — "
+                    "the harness will run all of them and update `PERSISTENT_DOSSIER.md` automatically.\n"
+                    "- Always inspect primary profiles/repos via `webread` (GitHub profiles & `/blob/` files return clean structured data)."
                 )
             self.messages.append({"role": "system", "content": sys_txt})
         self.messages.append({"role": "user", "content": text})
@@ -217,6 +261,7 @@ class Bare(Base):
         last_valid_cmd = ""
         turn_n = 0
         persist_round = 0
+        tools_used_since_prose = False
 
         while persistent or turn_n < self.MAX_TURNS:
             turn_n += 1
@@ -230,7 +275,8 @@ class Bare(Base):
             )
             p = parse("<think>" + got["raw"] if a.run.meta.get("thinking", True) else got["raw"])
             self.messages.append({"role": "assistant", "content": p["text"], "reasoning_content": p["think"]})
-            cmd = bash_block(p["text"])
+            cmds = bash_blocks(p["text"])
+            cmd = cmds[0] if cmds else None
             if cmd is None:
                 if got["why"] == "length":
                     a.log("note", text="It ran out of room in this turn, so the harness told it to be brief.")
@@ -241,21 +287,121 @@ class Bare(Base):
                     a.log("note", text="It thought but said nothing, so the harness asked for its answer.")
                     self.messages.append({"role": "user", "content": "You thought about it but said nothing. Give your answer in plain words, or one bash block."})
                     continue
-                if persistent:
+                if persistent and self.ledger is not None:
                     persist_round += 1
-                    a.log("note", text=f"∞ Persistent Round {persist_round} reached (turn {turn_n}) — pushing agent deeper until Stop.")
+                    ev = self.ledger.evaluate_prose_turn(p["text"], used_tool_this_round=tools_used_since_prose)
+                    tools_used_since_prose = False
+                    self.ledger.save_artifacts(status="running")
+                    a.files()
+
+                    if ev["decision"] == "saturated":
+                        self.ledger.save_artifacts(status="saturated")
+                        a.files()
+                        a.log(
+                            "note",
+                            text=(
+                                f"∞ Persistent Frontier saturated after {persist_round} rounds — "
+                                f"{len(self.ledger.sources)} verified sources & {len(self.ledger.entities)} entities saved to PERSISTENT_DOSSIER.md."
+                            ),
+                        )
+                        return self.ledger.render_dossier_md(status="saturated")
+
+                    if ev["decision"] == "auto_execute_frontier":
+                        auto_items = self.ledger.pop_frontier(2)
+                        if auto_items:
+                            a.log(
+                                "note",
+                                text=(
+                                    f"∞ Frontier Auto-Step (Round {persist_round} anti-loop rescue · overlap={int(ev['similarity']*100)}%) — "
+                                    f"executing {len(auto_items)} unexplored lead(s) autonomously."
+                                ),
+                            )
+                            batch_outs = []
+                            for idx_f, fit in enumerate(auto_items, 1):
+                                w_res = await self._maybe_builtin_web(fit.as_bash(), f"{got['c']}_f{idx_f}", ledger=self.ledger)
+                                if w_res is not None:
+                                    tools_used_since_prose = True
+                                    batch_outs.append(f"=== Auto-Frontier [{fit.axis}]: {fit.as_bash()} ===\n{w_res}")
+                            if batch_outs:
+                                self.messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        "<tool_response>\n"
+                                        + "\n\n".join(batch_outs)
+                                        + "\n</tool_response>\n\n"
+                                        "[∞ PERSISTENT ENGINE] The harness autonomously executed unexplored Frontier leads because the last turn "
+                                        "had no new tool calls / repeated prose. Synthesize ONLY the NEW evidence above against the original goal "
+                                        f"`{self.ledger.goal}`, update your assessment, and run the next concrete `websearch` / `webread` block."
+                                    ),
+                                })
+                                await asyncio.sleep(0.25)
+                                continue
+
+                    a.log(
+                        "note",
+                        text=(
+                            f"∞ Persistent Round {persist_round} (turn {turn_n}) · "
+                            f"{len(self.ledger.sources)} sources · {len(self.ledger.entities)} entities · "
+                            f"{ev['frontier_remaining']} frontier leads queued."
+                        ),
+                    )
+                    self.messages.append({"role": "user", "content": self.ledger.build_frontier_nudge(ev)})
+                    await asyncio.sleep(0.35)
+                    continue
+                return p["text"]
+
+            # ---- Multi-block read-only web batch execution (up to 4 websearch/papers/webread per turn!)
+            # If the model emitted multiple bash blocks, never silently discard extra websearch/webread ideas.
+            if len(cmds) > 1 and all(self._parse_builtin_web(c) is not None for c in cmds[:4]):
+                batch_outs = []
+                for idx_b, bcmd in enumerate(cmds[:4], 1):
+                    w_out = await self._maybe_builtin_web(bcmd, f"{got['c']}_{idx_b}", ledger=self.ledger)
+                    if w_out is not None:
+                        last_valid_cmd = bcmd
+                        tools_used_since_prose = True
+                        batch_outs.append(f"=== [{idx_b}] {bcmd} ===\n{w_out}")
+                if self.ledger is not None:
+                    for extra_c in cmds[4:]:
+                        pw = self._parse_builtin_web(extra_c)
+                        if pw:
+                            self.ledger.enqueue(pw[0], pw[1], "Queued from model multi-block turn", priority=0.86, axis="model_queued")
+                self.messages.append({"role": "user", "content": "<tool_response>\n" + "\n\n".join(batch_outs) + "\n</tool_response>"})
+                continue
+
+            # Queue any extra web blocks from a mixed shell+web turn into the Persistent Frontier so nothing is lost
+            if persistent and self.ledger is not None and len(cmds) > 1:
+                for extra_c in cmds[1:]:
+                    pw = self._parse_builtin_web(extra_c)
+                    if pw:
+                        self.ledger.enqueue(pw[0], pw[1], "Queued from model multi-block turn", priority=0.88, axis="model_queued")
+
+            # ---- Headless Trap / Goal-Drift / Duplicate Shell Guards
+            trap_msg = check_headless_command_trap(cmd)
+            if trap_msg:
+                a.log("note", text=trap_msg, bad=True)
+                self.messages.append({"role": "user", "content": f"<tool_response>\n{trap_msg}\n</tool_response>"})
+                continue
+            if persistent and self.ledger is not None:
+                drift_msg = self.ledger.check_goal_drift(cmd)
+                if drift_msg:
+                    a.log("note", text=drift_msg)
+                    nxt = self.ledger.peek_frontier(2)
+                    hint = "\n".join(f"- `{it.as_bash()}` ({it.reason})" for it in nxt)
+                    self.messages.append({
+                        "role": "user",
+                        "content": f"<tool_response>\n{drift_msg}\n" + (f"Unexplored Frontier leads:\n{hint}\n" if hint else "") + "</tool_response>",
+                    })
+                    continue
+                if self._parse_builtin_web(cmd) is None and self.ledger.is_duplicate_cmd(cmd):
+                    a.log("note", text="Skipped duplicate shell command already executed earlier.")
                     self.messages.append({
                         "role": "user",
                         "content": (
-                            f"[∞ PERSISTENT MODE — Round {persist_round} complete, continuing until stopped]\n"
-                            "Do NOT stop here. Push past your limits: verify your claims with real experiments/tests in bash, "
-                            "hunt for edge cases or counterexamples, benchmark stronger alternatives, or expand into the next "
-                            "deeper open question. Keep going with concrete steps!"
+                            "<tool_response>\n[PERSISTENT DEDUP] You already ran this exact shell command successfully. "
+                            "Inspect existing files or run a NEW `websearch` / `webread` from the Frontier.\n</tool_response>"
                         ),
                     })
-                    await asyncio.sleep(0.4)
                     continue
-                return p["text"]
 
             # ---- Sabha World Model (ADITI SWM) Pre-Execution Deliberation & Safety Gate
             swm_res = None
@@ -283,9 +429,10 @@ class Bare(Base):
                     continue
 
             # ---- Native Sabha In-House v3 WebSearch / Papers / WebRead
-            web_out = await self._maybe_builtin_web(cmd, got["c"])
+            web_out = await self._maybe_builtin_web(cmd, got["c"], ledger=self.ledger)
             if web_out is not None:
                 last_valid_cmd = cmd
+                tools_used_since_prose = True
                 self.messages.append({"role": "user", "content": f"<tool_response>\n{web_out}\n</tool_response>"})
                 continue
 
@@ -294,9 +441,12 @@ class Bare(Base):
             r = await a.box.sh(cmd, timeout=slow, env=self.env())
             a.log("run", c=got["c"], **r)
             a.files()
+            tools_used_since_prose = True
 
             if r["code"] == 0:
                 last_valid_cmd = cmd
+                if self.ledger is not None:
+                    self.ledger.mark_cmd(cmd, ok=True)
             elif (
                 swm_res is not None
                 and swm_res.get("routing_zone") == "FAST_GEODESIC"

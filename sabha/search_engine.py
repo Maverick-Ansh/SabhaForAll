@@ -1240,6 +1240,14 @@ _MICRODATA_CUR_RX = re.compile(
     re.I,
 )
 _GH_REPO_URL_RX = re.compile(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?(?:[?#].*)?$")
+_GH_BLOB_URL_RX = re.compile(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/blob/([^/?#]+)/(.+?)(?:[?#].*)?$")
+_GH_TREE_URL_RX = re.compile(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/tree/([^/?#]+)(?:/(.*?))?/?(?:[?#].*)?$")
+_GH_USER_URL_RX = re.compile(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/?(?:[?#].*)?$")
+_GH_RESERVED_OWNERS = frozenset({
+    "topics", "explore", "search", "trending", "features", "pricing", "orgs", "settings",
+    "login", "signup", "sponsors", "about", "marketplace", "pulls", "issues", "notifications",
+    "collections", "events", "security", "enterprise", "team", "site", "apps",
+})
 _HF_MODEL_URL_RX = re.compile(r"^https?://(?:www\.)?huggingface\.co/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?(?:[?#].*)?$")
 _SO_Q_URL_RX = re.compile(r"^https?://(?:www\.)?stackoverflow\.com/questions/(\d+)(?:/|$)")
 _NON_SHOP_DOMAINS = frozenset({
@@ -1370,10 +1378,57 @@ def extract_main_content(raw_html: str, url: str = "") -> dict:
 
 
 def _try_clean_api_fastpath(url: str, dom: str, timeout: float, max_chars: int, t0: float) -> dict | None:
-    """Clean public API fast-paths (zero HTML bloat, 60-100ms): GitHub raw README, HF Model Card, StackOverflow API."""
-    # 1) GitHub repo root -> raw.githubusercontent.com/{owner}/{repo}/HEAD/README.md
+    """Clean public API fast-paths (zero HTML bloat, 60-120ms): GitHub blob/tree/repo/user, HF Model Card, StackOverflow API."""
+    gh_headers = {"User-Agent": "SabhaSearch/3.0", "Accept": "application/vnd.github+json"}
+    gh_tok = os.environ.get("GITHUB_TOKEN", "").strip()
+    if gh_tok:
+        gh_headers["Authorization"] = f"Bearer {gh_tok}"
+
+    # 1a) GitHub /blob/{ref}/{path} -> raw.githubusercontent.com (eliminates GitHub HTML navigation chrome!)
+    bm = _GH_BLOB_URL_RX.match(url)
+    if bm and bm.group(1).lower() not in _GH_RESERVED_OWNERS:
+        owner, repo, ref, fpath = bm.group(1), bm.group(2), bm.group(3), bm.group(4)
+        try:
+            raw, _, final, status = _http_get(
+                f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{fpath}",
+                timeout=min(timeout, 9.0),
+                headers={"User-Agent": "SabhaSearch/3.0"},
+            )
+            txt = webtools.tidy(raw.decode("utf-8", "replace"))
+            if txt:
+                return {
+                    "url": url, "final_url": final, "domain": dom, "title": f"{owner}/{repo}/{fpath} — GitHub Raw File",
+                    "date": "", "text": txt[:max_chars], "offers": [], "link_ratio": 0.02,
+                    "via": "api_github_blob_raw", "status": status, "latency_ms": int((time.time() - t0) * 1000), "ok": True,
+                }
+        except webtools.WebError:
+            pass
+
+    # 1b) GitHub /tree/{ref}[/{subpath}] -> README inside directory or Contents API listing
+    tm = _GH_TREE_URL_RX.match(url)
+    if tm and tm.group(1).lower() not in _GH_RESERVED_OWNERS:
+        owner, repo, ref, sub = tm.group(1), tm.group(2), tm.group(3), (tm.group(4) or "").strip("/")
+        prefix = f"{sub}/" if sub else ""
+        for fname in ("README.md", "readme.md"):
+            try:
+                raw, _, final, status = _http_get(
+                    f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{prefix}{fname}",
+                    timeout=min(timeout, 8.0),
+                    headers={"User-Agent": "SabhaSearch/3.0"},
+                )
+                txt = webtools.tidy(raw.decode("utf-8", "replace"))
+                if len(txt) >= 60:
+                    return {
+                        "url": url, "final_url": final, "domain": dom, "title": f"{owner}/{repo} ({sub or ref}) — GitHub README",
+                        "date": "", "text": txt[:max_chars], "offers": [], "link_ratio": 0.04,
+                        "via": "api_github_tree_readme", "status": status, "latency_ms": int((time.time() - t0) * 1000), "ok": True,
+                    }
+            except webtools.WebError:
+                continue
+
+    # 1c) GitHub repo root -> raw.githubusercontent.com/{owner}/{repo}/HEAD/README.md
     gm = _GH_REPO_URL_RX.match(url)
-    if gm and gm.group(1).lower() not in ("topics", "explore", "search", "trending", "features", "pricing", "orgs", "settings", "login", "sponsors"):
+    if gm and gm.group(1).lower() not in _GH_RESERVED_OWNERS:
         owner, repo = gm.group(1), gm.group(2)
         for fname in ("README.md", "readme.md", "README.rst"):
             try:
@@ -1383,7 +1438,7 @@ def _try_clean_api_fastpath(url: str, dom: str, timeout: float, max_chars: int, 
                     headers={"User-Agent": "SabhaSearch/3.0"},
                 )
                 txt = webtools.tidy(raw.decode("utf-8", "replace"))
-                if len(txt) >= 180:
+                if len(txt) >= 120:
                     return {
                         "url": url, "final_url": final, "domain": dom, "title": f"{owner}/{repo} — GitHub README",
                         "date": "", "text": txt[:max_chars], "offers": [], "link_ratio": 0.05,
@@ -1391,6 +1446,80 @@ def _try_clean_api_fastpath(url: str, dom: str, timeout: float, max_chars: int, 
                     }
             except webtools.WebError:
                 continue
+
+    # 1d) GitHub user profile -> structured GitHub Users API + top repos + profile README (10x signal vs raw HTML)
+    um = _GH_USER_URL_RX.match(url)
+    if um and um.group(1).lower() not in _GH_RESERVED_OWNERS:
+        user = um.group(1)
+        try:
+            u_raw, _, _, status = _http_get(
+                f"https://api.github.com/users/{user}",
+                timeout=min(timeout, 8.0),
+                headers=gh_headers,
+            )
+            udata = json.loads(u_raw)
+            if isinstance(udata, dict) and udata.get("login"):
+                parts = [f"# GitHub Profile: @{udata.get('login')} ({udata.get('name') or 'no display name'})"]
+                meta_fields = [
+                    ("Bio", udata.get("bio")),
+                    ("Company", udata.get("company")),
+                    ("Location", udata.get("location")),
+                    ("Website/Blog", udata.get("blog")),
+                    ("Twitter/X", f"@{udata['twitter_username']}" if udata.get("twitter_username") else ""),
+                    ("Public Email", udata.get("email")),
+                    ("Repos / Followers / Following", f"{udata.get('public_repos', 0)} repos · {udata.get('followers', 0)} followers · {udata.get('following', 0)} following"),
+                    ("Joined", str(udata.get("created_at") or "")[:10]),
+                ]
+                for k_lbl, v_val in meta_fields:
+                    if v_val:
+                        parts.append(f"- **{k_lbl}:** {v_val}")
+                try:
+                    r_raw, _, _, _ = _http_get(
+                        f"https://api.github.com/users/{user}/repos?sort=updated&per_page=8",
+                        timeout=min(timeout, 7.0),
+                        headers=gh_headers,
+                    )
+                    repos = json.loads(r_raw)
+                    if isinstance(repos, list) and repos:
+                        parts.append("\n## Top Recently Updated Repositories")
+                        for rp in repos[:8]:
+                            if not isinstance(rp, dict):
+                                continue
+                            rname = rp.get("full_name") or rp.get("name") or ""
+                            rurl = rp.get("html_url") or ""
+                            rdesc = (rp.get("description") or "").strip()
+                            rlang = rp.get("language") or ""
+                            rstars = rp.get("stargazers_count") or 0
+                            rhome = (rp.get("homepage") or "").strip()
+                            rpushed = str(rp.get("pushed_at") or "")[:10]
+                            parts.append(
+                                f"- **{rname}** ({rurl}) · {rlang or 'n/a'} · ★{rstars} · updated {rpushed}"
+                                + (f" · homepage: {rhome}" if rhome else "")
+                                + (f"\n  {rdesc}" if rdesc else "")
+                            )
+                except Exception:
+                    pass
+                try:
+                    pr_raw, _, _, _ = _http_get(
+                        f"https://raw.githubusercontent.com/{user}/{user}/HEAD/README.md",
+                        timeout=min(timeout, 6.0),
+                        headers={"User-Agent": "SabhaSearch/3.0"},
+                    )
+                    pr_txt = webtools.tidy(pr_raw.decode("utf-8", "replace"))
+                    if pr_txt:
+                        parts.append(f"\n## Profile README ({user}/{user})\n{pr_txt[:2200]}")
+                except Exception:
+                    pass
+                full_txt = webtools.tidy("\n".join(parts))
+                return {
+                    "url": url, "final_url": url, "domain": dom,
+                    "title": f"{udata.get('login')} ({udata.get('name') or 'GitHub User'}) — GitHub Profile",
+                    "date": str(udata.get("updated_at") or "")[:10],
+                    "text": full_txt[:max_chars], "offers": [], "link_ratio": 0.05,
+                    "via": "api_github_user", "status": status, "latency_ms": int((time.time() - t0) * 1000), "ok": True,
+                }
+        except Exception:
+            pass
 
     # 2) Hugging Face model card -> huggingface.co/{owner}/{model}/raw/main/README.md
     hm = _HF_MODEL_URL_RX.match(url)
@@ -3342,6 +3471,25 @@ class DecisionHead:
             url_pen += 0.12
             reasons.append("rss_redirect_snippet_only")
 
+        # Strict entity / proper-name collision guard:
+        # 1) If query has distinct alphanumeric handles/SKUs (e.g. "jahnvisrivastava100"), reject pages matching 0 of them.
+        # 2) If query looks like a 2-3 word person name (e.g. "Jahnvi Srivastava"), drop surname mismatches like "Jahnvi Kapoor".
+        hard_entity_miss = False
+        rare_ents = [e for e in entities if _SPECIAL_ENT_RX.search(e) and len(e) >= 5]
+        if rare_ents and not any(re_tok in blob_low for re_tok in rare_ents):
+            url_pen += 0.45
+            hard_entity_miss = True
+            reasons.append("missing_specific_handle_or_sku")
+        elif intent in ("general_web", "factual_entity") and len(entities) in (2, 3):
+            q_words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", query or "") if w.lower() not in _STOP]
+            if len(q_words) == 2 and all(w.isalpha() for w in q_words):
+                surname = q_words[-1]
+                compact_name = "".join(q_words)
+                if surname not in blob_low and compact_name not in blob_low and q_words[0] in blob_low:
+                    url_pen += 0.48
+                    hard_entity_miss = True
+                    reasons.append("surname_collision_mismatch")
+
         dt = str(cand.get("date") or "")
         fresh_adj = 0.0
         if route_info["freshness"] == "live":
@@ -3371,7 +3519,7 @@ class DecisionHead:
         feats = (rel_score, auth, rrf_norm, snip_ok, intent_adj, fresh_adj, consensus, -url_pen)
         pred = self.calibrator.predict(feats, base_pred)
 
-        if dom in _HARD_LOW_VALUE_DOMAINS or (ent_cov == 0.0 and len(entities) >= 2 and pred < 0.42) or pred < 0.28:
+        if hard_entity_miss or dom in _HARD_LOW_VALUE_DOMAINS or (ent_cov == 0.0 and len(entities) >= 2 and pred < 0.42) or pred < 0.28:
             action = "drop"
         elif dom in _SOCIAL_PROFILE_DOMAINS or dom in _PAYWALL_DOMAINS or "news.google.com/rss/articles/" in url or pred < 0.46:
             action = "snippet_only"
