@@ -579,6 +579,10 @@ export function createCodex() {
         openFile = null;
         ideaDraft = null;
         for (const m of (art.multiblocks || [])) openMb.add(m.id);
+        // Show cell execution outputs cell-by-cell by default whenever cells have outputs
+        for (const c of ((art.doc && art.doc.cells) || [])) {
+          if (c && c.output) openOut.add(c.index);
+        }
       } else if (!openMb.size) {
         for (const m of (art.multiblocks || [])) openMb.add(m.id);
       }
@@ -662,6 +666,60 @@ export function createCodex() {
         + (j.in_cloud && !j.on_box ? ' · HF' : '');
       let armed = false;
       let armTimer = 0;
+      const startRename = (e) => {
+        e.stopPropagation();
+        if (row.classList.contains('renaming')) return;
+        row.classList.add('renaming');
+        const oldTitle = j.title || '';
+        const inEl = h('input.cx-jrename-in', {
+          type: 'text',
+          value: oldTitle,
+          maxlength: '140',
+          'aria-label': 'Rename analysis',
+        });
+        let doneRename = false;
+        const finish = async (save) => {
+          if (doneRename) return;
+          doneRename = true;
+          const nextTitle = inEl.value.trim();
+          row.classList.remove('renaming');
+          if (!save || !nextTitle || nextTitle === oldTitle) {
+            renderJobsBar();
+            return;
+          }
+          try {
+            const upd = await patch(`/api/codex/${enc(j.id)}`, { title: nextTitle });
+            j.title = (upd && upd.title) || nextTitle;
+            if (art && art.id === j.id) {
+              art.title = j.title;
+              if (art.doc) art.doc.title = j.title;
+              const h3 = workspace.querySelector('.cx-head h3');
+              if (h3) h3.textContent = j.title;
+            }
+            toast(`Renamed to "${j.title}"`);
+            renderJobsBar();
+          } catch (err) {
+            toast('Could not rename', { sub: String((err && err.message) || err), tone: 'coral' });
+            renderJobsBar();
+          }
+        };
+        inEl.addEventListener('keydown', (ke) => {
+          ke.stopPropagation();
+          if (ke.key === 'Enter') { ke.preventDefault(); finish(true); }
+          else if (ke.key === 'Escape') { ke.preventDefault(); finish(false); }
+        });
+        inEl.addEventListener('blur', () => finish(true));
+        inEl.addEventListener('click', (ce) => ce.stopPropagation());
+        clear(row);
+        row.appendChild(inEl);
+        requestAnimationFrame(() => { inEl.focus(); inEl.select(); });
+      };
+      const renameBtn = h('button.cx-jrename', {
+        type: 'button',
+        title: `Rename "${j.title}"`,
+        'aria-label': `Rename ${j.title}`,
+        onclick: startRename,
+      }, icon('pen', 11));
       const delBtn = h('button.cx-jdel', {
         title: `Delete "${j.title}"`,
         onclick: async (e) => {
@@ -678,18 +736,21 @@ export function createCodex() {
           await deleteJob(j.id, j.title);
         },
       }, icon('x', 12));
-      jobsBar.appendChild(h('div', { class: 'cx-job-row' + (j.id === selectedId ? ' active' : '') },
+      const row = h('div', { class: 'cx-job-row' + (j.id === selectedId ? ' active' : '') },
         h('button', {
           class: 'cx-job-chip' + (j.id === selectedId ? ' active' : ''),
           'data-id': j.id,
           title: `${j.title}${j.note ? ' — ' + j.note : ''}`,
           onclick: () => { loadJob(j.id); if (narrow()) setRail(false); },
+          ondblclick: startRename,
         },
         h('span', { class: 'cx-dot ' + (j.status || '') }),
         h('div.cx-jbody', null,
           h('div.cx-jname', null, j.title),
           h('div.cx-jmeta.mono', null, j.source_type === 'repo' ? 'repo · ' + meta : meta))),
-        delBtn));
+        renameBtn,
+        delBtn);
+      jobsBar.appendChild(row);
     }
   }
 
@@ -1158,7 +1219,20 @@ export function createCodex() {
         await deleteJob(art.id, art.title);
       },
     }, icon('trash', 14));
+    const cellsWithOut = (doc.cells || []).filter((c) => c && c.output);
+    const outToggleBtn = cellsWithOut.length ? h('button', {
+      class: 'btn ghost sm' + (cellsWithOut.some((c) => openOut.has(c.index)) ? ' cx-clean-on' : ''),
+      title: `Toggle execution outputs across ${cellsWithOut.length} cell(s)`,
+      onclick: () => {
+        const anyOpen = cellsWithOut.some((c) => openOut.has(c.index));
+        for (const c of cellsWithOut) {
+          if (anyOpen) openOut.delete(c.index); else openOut.add(c.index);
+        }
+        renderWorkspace();
+      },
+    }, icon('log', 13), `Outputs (${cellsWithOut.length})`) : null;
     actions.push(
+      outToggleBtn,
       h('button.btn.ghost.sm', { title: 'A single HTML file that works offline', onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/artifact.html`) }, icon('eye', 14), 'Artifact'),
       h('button.btn.ghost.sm', { onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/artifact.json`) }, 'JSON'),
       delBtn);
@@ -1667,6 +1741,23 @@ export function createCodex() {
         onJumpCell: (info) => jumpToCell(info),
         onToggleSeen: (spec) => toggleSeen(spec),
         onToggleMark: (spec) => toggleMark(spec),
+        onSaveMapAnswer: async (res) => {
+          if (!art || !res) return;
+          const hitLines = (res.hits || []).map((x, i) => `${i + 1}. **${x.id}** ${x.title} (${x.where})${x.why ? ` — ${x.why}` : ''}`);
+          const text = `**Map Q:** ${res.q}\n\n${res.answer || ''}${hitLines.length ? '\n\n**Where to look:**\n' + hitLines.join('\n') : ''}`.trim();
+          try {
+            const note = await post(`/api/codex/${enc(art.id)}/notes`, {
+              scope: 'codebase',
+              kind: 'idea',
+              text: text.slice(0, 6000),
+            });
+            art.notes = [...(art.notes || []), note];
+            cachedMd = '';
+            toast('Saved map answer to Ideas');
+          } catch (e) {
+            toast('Could not save map answer', { sub: (e && e.message) || String(e), tone: 'coral' });
+          }
+        },
         onAddIdea: (b) => {
           const c = cellOf(b.cell_index);
           const fp = fileOfCell(c);
@@ -1985,6 +2076,22 @@ export function createCodex() {
             cDoneBlks > 0 && !cellDone ? h('span.cx-done-frac', null, `${cDoneBlks}/${cBlocks.length}`) : null),
           h('div.cx-cell-right', null,
             h('span.cx-blk-span', null, local ? `${cell.lines.length} lines` : `L${cell.start_line}–L${cell.end_line} · p.${cell.page_start}`),
+            cell.output ? h('button', {
+              class: 'cx-out-chip' + (openOut.has(cell.index) ? ' on' : ''),
+              title: `Toggle cell execution output (${cell.output_lines} lines)`,
+              onclick: () => {
+                if (openOut.has(cell.index)) openOut.delete(cell.index); else openOut.add(cell.index);
+                const now = openOut.has(cell.index);
+                const outWrap = card.querySelector('.cx-out');
+                const pre = card.querySelector('.cx-out-pre');
+                const btn = card.querySelector('.cx-out-btn');
+                if (pre) pre.hidden = !now;
+                if (btn) btn.textContent = `${now ? '▾' : '▸'} Cell Output (${cell.output_lines} lines)`;
+                if (now && outWrap) outWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                const chip = card.querySelector('.cx-out-chip');
+                if (chip) chip.classList.toggle('on', now);
+              },
+            }, icon('log', 12), `Out · ${cell.output_lines}`) : null,
             h('button.cx-see-btn', {
               title: cBlocks.length
                 ? `Direct link to ${cell.label} in SeeEverything (${cBlocks.length} block${cBlocks.length === 1 ? '' : 's'} · ${cellLinks} dependency link${cellLinks === 1 ? '' : 's'})`
@@ -2007,9 +2114,11 @@ export function createCodex() {
             if (openOut.has(cell.index)) openOut.delete(cell.index); else openOut.add(cell.index);
             const now = openOut.has(cell.index);
             outPre.hidden = !now;
-            outBtn.textContent = `${now ? '▾' : '▸'} Output (${cell.output_lines} lines)`;
+            outBtn.textContent = `${now ? '▾' : '▸'} Cell Output (${cell.output_lines} lines)`;
+            const chip = card.querySelector('.cx-out-chip');
+            if (chip) chip.classList.toggle('on', now);
           },
-        }, `${outOpen ? '▾' : '▸'} Output (${cell.output_lines} lines)`);
+        }, `${outOpen ? '▾' : '▸'} Cell Output (${cell.output_lines} lines)`);
         card.appendChild(h('div.cx-out', null, outBtn, outPre));
       }
       return card;

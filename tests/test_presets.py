@@ -28,7 +28,7 @@ def host(platform, ram, cores):
 # name, gpus, host, engine, default model, min context of the default
 COMBOS = [
     ("Colab free: 1x T4", gp(T4), host("colab", 12.7, 2), "vllm", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 32768),
-    ("Colab: L4", gp(L4), host("colab", 53, 8), "vllm", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 32768),
+    ("Colab: L4", gp(L4), host("colab", 53, 8), "vllm", "Qwen/Qwen3-14B-AWQ", 32768),
     ("Colab: A100 40 GB", gp(A100_40), host("colab", 83, 12), "vllm", "cyankiwi/Qwen3.5-27B-AWQ-4bit", 32768),
     ("Colab: A100 80 GB", gp(A100_80), host("colab", 167, 12), "vllm", "Qwen/Qwen3.5-27B", 32768),
     ("Colab: H100", gp(H100), host("colab", 167, 12), "vllm", "Qwen/Qwen3.5-27B", 32768),

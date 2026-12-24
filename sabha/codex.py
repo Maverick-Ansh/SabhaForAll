@@ -1219,6 +1219,33 @@ class CodexManager:
             self._cloud_delete(cid)
         self.hub.bus.emit("codex.removed", {"id": cid}, ephemeral=True)
 
+    def rename(self, cid: str, title: str) -> dict:
+        """Rename a Codex analysis persistently on disk and in the HF cloud archive."""
+        clean = " ".join(str(title or "").split()).strip()[:140]
+        if not clean:
+            raise ApiError(400, "title cannot be empty")
+        art = self.jobs.get(cid)
+        if art is None:
+            if cid in self._remote:
+                art = self.get_or_pull(cid)
+            else:
+                raise ApiError(404, "no such codex job")
+        art["title"] = clean
+        if isinstance(art.get("doc"), dict):
+            art["doc"]["title"] = clean
+        if cid in self._remote:
+            self._remote[cid]["title"] = clean
+        self._save(art, emit=True, force=True)
+        # Re-render cached HTML export if present so its title matches too
+        hp = self._html_path(cid)
+        if hp.is_file():
+            try:
+                hp.write_text(render_html(art), "utf-8")
+            except Exception:
+                pass
+        self._cloud_mirror(art)
+        return self._summary(art)
+
     # ---------------------------------------------------------------- remove / clear code explanations
 
     def clear_explanations(self, cid: str, cells: list | None = None) -> dict:
@@ -3528,8 +3555,8 @@ class CodexManager:
                 req_model,
                 msgs,
                 on_piece=on_piece,
-                max_tokens=1400 if deep_think else 900,
-                timeout_s=180,
+                max_tokens=None,
+                timeout_s=360,
                 priority="high",
             )
         except ChatError as e:
@@ -3541,7 +3568,7 @@ class CodexManager:
         clean_text = strip_think(text or "").strip() or (text or "").strip()
         return {
             "answer": clean_text,
-            "thinking": (thinking or "").strip()[:3000],
+            "thinking": (thinking or "").strip()[:12000],
             "anchor": anchor_label,
             "model": model.get("name") or model.get("served_name") or "model",
             "usage": usage,
@@ -3801,6 +3828,11 @@ def add_routes(router, hub_of, body_of) -> None:
         await cx(request).delete(request.match_info["id"])
         return web.json_response({"ok": True})
 
+    async def codex_update(request):
+        b = await body_of(request)
+        title = str((b or {}).get("title") or "").strip()
+        return web.json_response(await asyncio.to_thread(cx(request).rename, request.match_info["id"], title))
+
     async def codex_clear_explanations(request):
         b = await body_of(request) if request.can_read_body else {}
         return web.json_response(cx(request).clear_explanations(request.match_info["id"], (b or {}).get("cells")))
@@ -3887,6 +3919,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/codex/{id}/seen", codex_seen)
     router.add_post("/api/codex/{id}/mark", codex_mark)
     router.add_get("/api/codex/{id}/ideas.md", codex_ideas_md)
+    router.add_patch("/api/codex/{id}", codex_update)
     router.add_delete("/api/codex/{id}", codex_delete)
     router.add_get("/api/codex/{id}/artifact.html", codex_html)
     router.add_get("/api/codex/{id}/artifact.json", codex_json)

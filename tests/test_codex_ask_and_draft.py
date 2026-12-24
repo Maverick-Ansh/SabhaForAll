@@ -152,3 +152,23 @@ def test_interactive_priority_throttles_without_stopping_bg() -> None:
         assert cm._bg_in_flight["m1"] == 0
 
     asyncio.run(run())
+
+
+def test_rename_persists_to_disk() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="sabha-rename-"))
+    cm = _make_manager(tmp)
+    cid = _seed_job(cm)
+    upd = cm.rename(cid, "  SIVA v3 · Core & Conformal Calibration  ")
+    assert upd["title"] == "SIVA v3 · Core & Conformal Calibration"
+    assert cm.jobs[cid]["title"] == "SIVA v3 · Core & Conformal Calibration"
+    assert cm.jobs[cid]["doc"]["title"] == "SIVA v3 · Core & Conformal Calibration"
+    # Verify persisted on disk
+    cm2 = _make_manager(tmp)
+    assert cm2.jobs[cid]["title"] == "SIVA v3 · Core & Conformal Calibration"
+
+
+if __name__ == "__main__":
+    test_doubt_context_and_ask_demo()
+    test_interactive_priority_throttles_without_stopping_bg()
+    test_rename_persists_to_disk()
+    print("ALL CODEX ASK/DRAFT/RENAME TESTS PASSED")

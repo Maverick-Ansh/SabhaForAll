@@ -60,12 +60,19 @@ CATALOG = [
     ("Qwen/Qwen3.5-0.8B", "Qwen3.5 0.8B", "qwen3.5", 1.6, 24, 75, 32768, "tiny and fast; too weak for agent work"),
     ("Qwen/Qwen3.5-2B", "Qwen3.5 2B", "qwen3.5", 4.2, 24, 75, 32768, "fast triage; weak as an agent"),
     ("Qwen/Qwen3.5-4B", "Qwen3.5 4B", "qwen3.5", 8.7, 32, 75, 32768, "the default reader: reads papers fast"),
+    ("cyankiwi/Qwen3.5-4B-AWQ-4bit", "Qwen3.5 4B (4-bit)", "qwen3.5", 3.8, 32, 75, 32768, "compact 4-bit reader: pairs with 9B on one L4"),
     ("cyankiwi/Qwen3.5-9B-AWQ-4bit", "Qwen3.5 9B (4-bit)", "qwen3.5", 8.4, 32, 75, 32768, "default on T4 (2x on Kaggle 2x T4)"),
     ("Qwen/Qwen3.5-9B", "Qwen3.5 9B", "qwen3.5", 18.0, 32, 75, 32768, "full precision 9B: better than 4-bit, needs 20+ GB"),
     ("Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", "Qwen2.5 Coder 14B (4-bit)", "qwen2.5", 9.3, 192, 75, 32768,
-     "dedicated 14B code specialist; fits on one T4"),
+     "dedicated 14B code specialist; fits on one T4 or L4"),
     ("Qwen/Qwen3-14B-AWQ", "Qwen3 14B (4-bit)", "qwen3", 9.3, 160, 75, 32768,
-     "strong 14B architect & reasoner; fits on one T4"),
+     "strong 14B architect & reasoner; default on L4 (32k)"),
+    ("Qwen/Qwen3-30B-A3B-GPTQ-Int4", "Qwen3 30B-A3B MoE (4-bit)", "qwen3", 15.8, 96, 75, 32768,
+     "30B MoE (3B active): big brain at 3B speed; fits on one L4"),
+    ("cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit", "Qwen3 30B-A3B 2507 (4-bit)", "qwen3", 16.9, 96, 75, 32768,
+     "updated 2507 30B MoE (3B active) AWQ; fits on one L4"),
+    ("cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", "Qwen3 Coder 30B-A3B (4-bit)", "qwen3", 16.9, 96, 75, 32768,
+     "30B coding MoE (3B active) AWQ; fits on one L4"),
     ("cyankiwi/Qwen3.5-27B-AWQ-4bit", "Qwen3.5 27B (4-bit)", "qwen3.5", 18.7, 64, 75, 32768,
      "strong 27B model across both GPUs via TP=2"),
     ("Qwen/Qwen3.5-27B-GPTQ-Int4", "Qwen3.5 27B (GPTQ 4-bit)", "qwen3.5", 28.2, 64, 80, 32768, "official 4-bit 27B"),
@@ -286,7 +293,7 @@ def plan_for(m: dict, gpus: list[dict], share: float = 1.0, ctx_want: int = 3276
     for tp in sorted({1, len(gpus)} | ({2} if len(gpus) >= 2 else set())):
         use = gpus[:tp]
         mem = min(g["mem_mb"] for g in use) / 1024
-        util = round((0.90 if mem < 30 else 0.92) * share, 3)  # a T4 at 0.92 left vLLM no room for its warm-up
+        util = round((0.90 if mem < 20 else 0.92) * share, 3)  # a T4 at 0.92 left vLLM no room for its warm-up; L4+ 22+ GB handles 0.92 cleanly
         w = m["weights_gib"] / tp
         overhead = 1.5 + 0.015 * w + (0.4 if tp > 1 else 0)  # activations + CUDA graphs, roughly flat in model size
         free = mem * util - w - overhead
@@ -296,7 +303,7 @@ def plan_for(m: dict, gpus: list[dict], share: float = 1.0, ctx_want: int = 3276
             ctx //= 2
         if free <= 0 or free < kv_tok * ctx * 1.05:
             verdict = "no"
-        elif free >= kv_tok * ctx * 3 and ctx >= min(ctx_want, m.get("max_ctx", 32768)):
+        elif free >= kv_tok * ctx * 1.85 and ctx >= min(ctx_want, m.get("max_ctx", 32768)):
             verdict = "yes"
         else:
             verdict = "tight"
@@ -370,17 +377,27 @@ def presets(gpus: list[dict], host: dict | None = None) -> list[dict]:
         if sm >= 80:
             lay("gpt-oss 20B", "OpenAI's open 20B model serves every role", [("deep", "openai/gpt-oss-20b", [gpus[0]["index"]], 1.0)])
     elif mem >= 20:  # Colab L4 (22.5 GB) / A10G 24 GB
-        lay("Single GPU (default)", "Qwen3.5 9B (4-bit) serves every role, with room for long context",
-            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        lay("Architect 14B (default)", "Qwen3 14B (4-bit) with full 32k context & ~10 GB KV headroom: sharp reasoning & coding that uses the L4's 22.5 GB",
+            [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Qwen3 30B-A3B MoE", "Qwen3 30B-A3B (4-bit GPTQ): 30B total knowledge with 3B active speed on one L4 (16k context)",
+            [("deep", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", [gpus[0]["index"]], 1.0)])
+        lay("Qwen3 Coder 30B-A3B", "Qwen3 Coder 30B-A3B (4-bit AWQ): dedicated 30B MoE code specialist on one L4",
+            [("deep", "cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        lay("Qwen3 30B-A3B 2507", "Qwen3 30B-A3B Instruct 2507 (4-bit AWQ): upgraded 30B MoE on one L4",
+            [("deep", "cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        lay("Mistral Small 24B", "Mistral Small 24B (4-bit AWQ): strong 24B dense model with ~5.7 GB KV headroom on L4",
+            [("deep", "stelterlab/Mistral-Small-24B-Instruct-2501-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Dual 9B + 4B (Parallel)", "Qwen3.5 9B (4-bit) deep + Qwen3.5 4B (4-bit) reader running side-by-side on one L4: fast Codex + instant doubts",
+            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 0.62), ("reader", "cyankiwi/Qwen3.5-4B-AWQ-4bit", [gpus[0]["index"]], 0.36)])
         if sm >= 80:
             lay("gpt-oss 20B", "OpenAI's open 20B model (MXFP4) serves every role: an L4 runs it natively",
                 [("deep", "openai/gpt-oss-20b", [gpus[0]["index"]], 1.0)])
-        lay("9B and a quick reader", "Qwen3.5 9B (4-bit) thinks, Qwen3.5 2B reads and triages, two servers on one GPU",
-            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 0.66), ("reader", "Qwen/Qwen3.5-2B", [gpus[0]["index"]], 0.32)])
-        lay("Architect 14B", "Qwen3 14B (4-bit) serves every role, with long context", [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0)])
-        lay("Coder 14B", "Qwen2.5 Coder 14B (4-bit) serves every role", [("deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", [gpus[0]["index"]], 1.0)])
-        lay("Full 9B", "Qwen3.5 9B in full precision serves every role", [("deep", "Qwen/Qwen3.5-9B", [gpus[0]["index"]], 1.0)])
-        lay("Fast MoE", "Qwen3.5 35B-A3B (4-bit) serves every role", [("deep", "cyankiwi/Qwen3.5-35B-A3B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
+        lay("Coder 14B", "Qwen2.5 Coder 14B (4-bit) with 32k context: dedicated dense code specialist",
+            [("deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", [gpus[0]["index"]], 1.0)])
+        lay("Full 9B", "Qwen3.5 9B in full FP16/BF16 precision (zero quantization loss)",
+            [("deep", "Qwen/Qwen3.5-9B", [gpus[0]["index"]], 1.0)])
+        lay("Fast 9B (Long Ctx)", "Qwen3.5 9B (4-bit) with massive KV cache concurrency & fastest boot",
+            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
     else:  # one T4 (Colab free) or any other 15-16 GB card vLLM supports
         lay("Single GPU (default)", "Qwen3.5 9B (4-bit) serves every role with 32k context: the best quality one T4 holds",
             [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0)])
@@ -477,9 +494,35 @@ def fleet_presets(nodes: list[dict]) -> list[dict]:
             out.append(p)
 
     if k == 1:
+        if total_vram >= 20:
+            add(_pack_preset(
+                "fleet-l4-14b", "Architect 14B (L4 Default)", "General", f"1 L4 · {total_vram} GB",
+                "Qwen3 14B (4-bit) with 32k context & ~10 GB KV headroom on your 22.5 GB L4.",
+                [(0, "deep", "Qwen/Qwen3-14B-AWQ", 1.0)],
+            ))
+            add(_pack_preset(
+                "fleet-l4-30b-moe", "Qwen3 30B-A3B MoE", "Big Brain", f"30B MoE · {total_vram} GB",
+                "Qwen3 30B-A3B (4-bit GPTQ): 30B knowledge at 3B active speed on one L4.",
+                [(0, "deep", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", 1.0)],
+            ))
+            add(_pack_preset(
+                "fleet-l4-coder-30b", "Qwen3 Coder 30B-A3B", "Coding", f"30B Coder · {total_vram} GB",
+                "Dedicated 30B coding MoE (4-bit AWQ) for deep Code Codex & debugging on L4.",
+                [(0, "deep", "cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", 1.0)],
+            ))
+            add(_pack_preset(
+                "fleet-l4-mistral-24b", "Mistral Small 24B", "General", f"24B Dense · {total_vram} GB",
+                "Mistral Small 24B (4-bit AWQ) dense model with ~5.7 GB KV headroom on L4.",
+                [(0, "deep", "stelterlab/Mistral-Small-24B-Instruct-2501-AWQ", 1.0)],
+            ))
+            add(_pack_preset(
+                "fleet-l4-dual-9b-4b", "Dual 9B + 4B (Parallel)", "Parallel", f"2 servers · {total_vram} GB",
+                "Qwen3.5 9B (deep) + Qwen3.5 4B (reader) packed on one L4 for instant doubts while Codex runs.",
+                [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 0.62), (0, "reader", "cyankiwi/Qwen3.5-4B-AWQ-4bit", 0.36)],
+            ))
         add(_pack_preset(
-            "fleet-single-9b", "Single 9B (Default)", "General", f"1 GPU · {total_vram} GB",
-            "Qwen3.5 9B (4-bit) on your T4. Add a 2nd Colab T4 account to unlock Dual 9B & Dual 14B!",
+            "fleet-single-9b", "Single 9B" + ("" if total_vram >= 20 else " (Default)"), "General", f"1 GPU · {total_vram} GB",
+            "Qwen3.5 9B (4-bit) — fast boot & huge context concurrency. Add a 2nd GPU box to unlock Dual pools!",
             [(0, "deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", 1.0)],
         ))
         add(_pack_preset(
@@ -489,7 +532,7 @@ def fleet_presets(nodes: list[dict]) -> list[dict]:
         ))
         add(_pack_preset(
             "fleet-single-2x2b", "2× Fast Swarm (2B)", "Fast Swarm", f"2 servers · {total_vram} GB",
-            "Two Qwen3.5 2B servers packed onto one T4 (deep + reader in parallel).",
+            "Two Qwen3.5 2B servers packed onto one GPU (deep + reader in parallel).",
             [(0, "deep", "Qwen/Qwen3.5-2B", 0.49), (0, "reader", "Qwen/Qwen3.5-2B", 0.49)],
         ))
         return out

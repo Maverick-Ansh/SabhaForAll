@@ -759,14 +759,19 @@
   border: 1px solid var(--line);
   font-size: 12.5px;
   line-height: 1.5;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
-.cx-blk-p { margin: 0 0 7px; color: var(--ink); }
+.cx-blk-p { margin: 0 0 7px; color: var(--ink); overflow-wrap: anywhere; }
 .cx-blk-p.muted { color: var(--ink-2); }
 .cx-blk-kv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 8px;
   margin-top: 8px;
+  min-width: 0;
 }
 .cx-kv {
   padding: 7px 9px;
@@ -775,6 +780,9 @@
   border: 1px solid var(--line);
   font-size: 12px;
   color: var(--ink-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cx-kv-k {
   font: 600 10px/1.2 var(--f-mono);
@@ -786,6 +794,7 @@
 .cx-rels { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 5px; }
 .cx-rel-pill {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   padding: 4px 9px;
@@ -796,6 +805,10 @@
   font-size: 11.5px;
   cursor: pointer;
   text-align: left;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cx-rel-pill:hover { border-color: var(--sky); }
 
@@ -807,13 +820,16 @@
   border-top: 1px dashed var(--line);
   border-left: 4px solid var(--h, var(--sky));
   background: color-mix(in srgb, var(--h, var(--sky)) 4%, var(--paper));
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* Code lines + tappable disclosure triangle */
 .cx-code-area {
   background: var(--paper);
-  overflow-x: auto;
+  overflow-x: hidden;
   overflow-y: hidden;
+  max-width: 100%;
   overscroll-behavior-y: auto;
 }
 .cx-loc {
@@ -855,10 +871,13 @@
 .cx-tri.open { color: var(--sky); background: var(--sky-soft); }
 .cx-tri.pending { opacity: .28; cursor: default; }
 .cx-loc-code {
-  padding: 4px 12px 4px 3px;
+  padding: 4px 36px 4px 3px;
   font: 12.5px/1.55 var(--f-mono);
   color: var(--ink);
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
   tab-size: 4;
 }
 .cx-loc-drawer {
@@ -2424,4 +2443,130 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
     height: min(64dvh, 520px) !important;
   }
   .cx-ask-rz, .cx-ask-grip { display: none; }
+}
+
+/* ---------- Sidebar rename button & inline editor ---------- */
+.cx-jrename {
+  flex: none;
+  border: 0;
+  background: none;
+  color: var(--ink-3);
+  height: 26px;
+  min-width: 24px;
+  padding: 0 5px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: .42;
+  transition: opacity .12s, background .12s, color .12s;
+}
+.cx-job-row:hover .cx-jrename,
+.cx-job-row.active .cx-jrename,
+.cx-jrename:focus { opacity: 1; }
+.cx-jrename:hover { background: var(--wash); color: var(--sky); }
+.cx-jrename-in {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--sky);
+  background: var(--card-solid, var(--field));
+  color: var(--ink);
+  border-radius: 9px;
+  padding: 6px 9px;
+  font: 600 12.5px/1.3 var(--f-ui, inherit);
+  outline: none;
+}
+
+/* ---------- Cell execution output pill & enhanced drawer ---------- */
+.cx-out-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--mint) 36%, var(--line));
+  background: color-mix(in srgb, var(--mint) 8%, var(--card));
+  color: var(--ink-2);
+  font: 600 11px/1 var(--f-mono);
+  cursor: pointer;
+  transition: border-color .12s, background .12s, color .12s;
+}
+.cx-out-chip:hover,
+.cx-out-chip.on {
+  border-color: var(--mint);
+  background: color-mix(in srgb, var(--mint) 16%, var(--card));
+  color: var(--ink);
+}
+.cx-out {
+  border-top: 1px solid color-mix(in srgb, var(--mint) 28%, var(--line));
+  background: color-mix(in srgb, var(--mint) 4%, var(--card));
+}
+.cx-out-pre {
+  max-height: 280px;
+}
+
+/* ---------- SeeEverything answer bookmarks & back button ---------- */
+.se-hit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.se-hit-row .se-chip {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.se-hit-bm {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--field, var(--card));
+  color: var(--ink-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color .12s, background .12s, color .12s;
+}
+.se-hit-bm:hover {
+  border-color: var(--sun);
+  color: var(--sun);
+  background: color-mix(in srgb, var(--sun) 12%, var(--card));
+}
+.se-hit-bm.on {
+  border-color: var(--sun);
+  color: var(--sun);
+  background: color-mix(in srgb, var(--sun) 20%, var(--card));
+}
+.se-ans-save,
+.se-back-ans {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sun) 45%, var(--line));
+  background: color-mix(in srgb, var(--sun) 12%, var(--card));
+  color: var(--ink);
+  font: 600 11px/1.2 var(--f-ui, inherit);
+  cursor: pointer;
+}
+.se-ans-save:hover,
+.se-back-ans:hover {
+  border-color: var(--sun);
+  background: color-mix(in srgb, var(--sun) 22%, var(--card));
+}
+.se-out-code {
+  border-left: 3px solid var(--mint);
+}
+
+/* ---------- Multi-window Ask Doubt focus cue ---------- */
+.cx-ask-win.is-front {
+  border-color: color-mix(in srgb, var(--lilac) 65%, var(--line));
+}
+.cx-ask-new-btn:hover {
+  color: var(--lilac);
 }

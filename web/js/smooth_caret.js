@@ -1,9 +1,22 @@
-// Zero-reflow smooth gliding caret ("cursor smooth jump") for text inputs & textareas.
-// Measures caret (x, y) purely with an offscreen CanvasRenderingContext2D.measureText() +
-// box metrics cached on focus/scroll/resize — ZERO DOM mutations, ZERO getBoundingClientRect(),
-// ZERO layout flushes during typing (~0.04ms per keystroke = 0 perceptible latency).
+// Smooth gliding caret ("cursor smooth jump") for text inputs & textareas.
+// Uses an isolated `contain: strict` offscreen mirror for multi-line textareas (exact browser
+// wrapping & line-height, zero page reflow) and Canvas measurement for single-line inputs,
+// always refreshing live bounding rects on rAF so CSS open transitions, floating-window drags,
+// and auto-growing textareas never drift or protrude outside an input's border.
 
-const SKIP_TYPES = new Set(['button', 'checkbox', 'color', 'date', 'datetime-local', 'file', 'hidden', 'image', 'month', 'number', 'password', 'radio', 'range', 'reset', 'submit', 'time', 'week']);
+const SKIP_TYPES = new Set([
+  'button', 'checkbox', 'color', 'date', 'datetime-local', 'file', 'hidden',
+  'image', 'month', 'number', 'password', 'radio', 'range', 'reset', 'submit',
+  'time', 'week',
+]);
+
+const MIRROR_PROPS = [
+  'boxSizing', 'fontFamily', 'fontSize', 'fontStyle', 'fontVariant', 'fontWeight',
+  'letterSpacing', 'lineHeight', 'paddingTop', 'paddingRight', 'paddingBottom',
+  'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth',
+  'borderLeftWidth', 'textIndent', 'textTransform', 'wordSpacing', 'tabSize',
+  'overflowWrap', 'wordBreak', 'whiteSpace', 'direction',
+];
 
 function isTextEditable(el) {
   if (!el || el.readOnly || el.disabled) return false;
@@ -28,14 +41,45 @@ export function initSmoothCaret() {
   const mctx = mcanvas.getContext('2d');
   if (!mctx) return;
 
+  // Isolated mirror element (`contain: strict`) so measuring textarea wrapping never reflows the page.
+  const mirror = document.createElement('div');
+  mirror.setAttribute('aria-hidden', 'true');
+  mirror.style.cssText = [
+    'position:fixed',
+    'top:-99999px',
+    'left:-99999px',
+    'visibility:hidden',
+    'pointer-events:none',
+    'contain:strict',
+    'overflow:hidden',
+    'white-space:pre-wrap',
+    'overflow-wrap:break-word',
+  ].join(';');
+  const mirrorBefore = document.createTextNode('');
+  const mirrorMarker = document.createElement('span');
+  mirrorMarker.textContent = '\u200b';
+  mirror.append(mirrorBefore, mirrorMarker);
+  document.body.appendChild(mirror);
+
   let activeEl = null;
-  let metrics = null; // cached on focusin / resize / scroll (never read on keystroke!)
+  let styleCache = null; // cached computed typography per focused element
+  let mirrorSig = '';
   let composing = false;
   let blinkTimer = 0;
+  let settleTimer = 0;
   let raf = 0;
   let visible = false;
   let pendingTyping = false;
   let pendingInstant = false;
+
+  const ro = typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver(() => {
+      if (activeEl && document.activeElement === activeEl) {
+        mirrorSig = '';
+        schedule(true, false);
+      }
+    })
+    : null;
 
   function hideCaret(restoreNative = true) {
     if (visible) {
@@ -47,10 +91,7 @@ export function initSmoothCaret() {
     }
   }
 
-  function cacheMetrics(el) {
-    if (!el || !document.contains(el)) { metrics = null; return null; }
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) { metrics = null; return null; }
+  function readStyle(el) {
     const cs = getComputedStyle(el);
     const bl = parseFloat(cs.borderLeftWidth) || 0;
     const br = parseFloat(cs.borderRightWidth) || 0;
@@ -62,34 +103,37 @@ export function initSmoothCaret() {
     const pb = parseFloat(cs.paddingBottom) || 0;
     const fs = parseFloat(cs.fontSize) || 14;
     const rawLh = parseFloat(cs.lineHeight);
-    const lh = Number.isFinite(rawLh) ? rawLh : fs * 1.48;
-    const caretH = Math.max(13, Math.round(Math.min(lh, fs * 1.38)));
+    const lh = Number.isFinite(rawLh) ? rawLh : Math.round(fs * 1.25);
+    const caretH = Math.max(12, Math.round(Math.min(lh, fs * 1.32)));
     const font = `${cs.fontStyle || 'normal'} ${cs.fontWeight || '400'} ${cs.fontSize || '14px'} ${cs.fontFamily || 'sans-serif'}`;
-    mctx.font = font;
-    // Measure letter-spacing delta if any
     const ls = parseFloat(cs.letterSpacing) || 0;
-    const contentW = Math.max(20, el.clientWidth - pl - pr);
-    metrics = {
+    const ta = (cs.textAlign || 'left').toLowerCase();
+    return {
       isInput: el.tagName === 'INPUT',
-      left: rect.left,
-      right: rect.right,
-      top: rect.top,
-      bottom: rect.bottom,
-      originX: rect.left + bl + pl,
-      originY: rect.top + bt + pt,
-      minX: rect.left + bl + 1,
-      maxX: rect.right - br - 3,
-      minY: rect.top + bt,
-      maxY: rect.bottom - bb,
-      innerH: rect.height - bt - bb - pt - pb,
-      contentW,
-      lh,
-      caretH,
-      font,
-      ls,
+      cs,
+      bl, br, bt, bb, pl, pr, pt, pb,
+      fs, lh, caretH, font, ls, ta,
       warm: el.classList.contains('cx-idea-ta') || el.classList.contains('sf-ta'),
     };
-    return metrics;
+  }
+
+  function syncMirrorStyle(el, st) {
+    // Match the exact inner content+padding box width (respecting vertical scrollbars)
+    const boxW = el.clientWidth + st.bl + st.br;
+    const sig = `${boxW}|${st.font}|${st.lh}|${st.pl}|${st.pr}|${st.pt}|${st.pb}`;
+    if (sig === mirrorSig) return;
+    mirrorSig = sig;
+    const cs = st.cs;
+    for (const prop of MIRROR_PROPS) {
+      mirror.style[prop] = cs[prop];
+    }
+    mirror.style.boxSizing = 'border-box';
+    mirror.style.width = `${boxW}px`;
+    mirror.style.height = 'auto';
+    mirror.style.minHeight = '0';
+    mirror.style.maxHeight = 'none';
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.overflowWrap = 'break-word';
   }
 
   function widthOf(str, ls) {
@@ -98,73 +142,25 @@ export function initSmoothCaret() {
     return ls ? w + Math.max(0, str.length - 1) * ls : w;
   }
 
-  // Pure-JS greedy word-wrap matching textarea white-space: pre-wrap (0 DOM calls!)
-  function measureTextareaXY(text, m) {
-    mctx.font = m.font;
-    const maxW = m.contentW;
-    const ls = m.ls;
-    const slice = text.length > 3500 ? text.slice(-3500) : text;
-    const paras = slice.split('\n');
-    let visualRow = 0;
-    let lastX = 0;
-    for (let p = 0; p < paras.length; p++) {
-      const para = paras[p];
-      if (!para) {
-        if (p < paras.length - 1) visualRow += 1;
-        else lastX = 0;
-        continue;
-      }
-      const fullW = widthOf(para, ls);
-      if (fullW <= maxW) {
-        if (p < paras.length - 1) visualRow += 1;
-        else lastX = fullW;
-        continue;
-      }
-      // Wrap paragraph across visual lines
-      let line = '';
-      let lineW = 0;
-      // Tokenize preserving spaces so word breaks match browser wrapping
-      const tokens = para.match(/\S+|\s+/g) || [para];
-      for (let i = 0; i < tokens.length; i++) {
-        const tok = tokens[i];
-        const tw = widthOf(tok, ls);
-        if (line && lineW + tw > maxW) {
-          if (/^\s+$/.test(tok)) {
-            // Trailing spaces stay at line end in pre-wrap until overflow
-            line += tok;
-            lineW += tw;
-          } else {
-            visualRow += 1;
-            line = tok;
-            lineW = tw;
-          }
-        } else {
-          line += tok;
-          lineW += tw;
-        }
-        // Single very long word wider than maxW: break by characters
-        while (lineW > maxW && line.length > 1) {
-          let lo = 1, hi = line.length - 1;
-          while (lo < hi) {
-            const mid = (lo + hi + 1) >> 1;
-            if (widthOf(line.slice(0, mid), ls) <= maxW) lo = mid; else hi = mid - 1;
-          }
-          visualRow += 1;
-          line = line.slice(lo);
-          lineW = widthOf(line, ls);
-        }
-      }
-      if (p < paras.length - 1) visualRow += 1;
-      else lastX = lineW;
-    }
+  function measureTextareaXY(el, st, rect, before) {
+    syncMirrorStyle(el, st);
+    // Keep huge documents bounded without drifting short/medium inputs
+    mirrorBefore.nodeValue = before.length > 8000 ? before.slice(-8000) : before;
+    const mr = mirror.getBoundingClientRect();
+    const kr = mirrorMarker.getBoundingClientRect();
+    const relX = kr.left - mr.left;
+    const relY = kr.top - mr.top;
+    const markerH = kr.height > 4 ? kr.height : st.lh;
+    const ch = Math.max(12, Math.min(st.caretH, Math.round(markerH)));
     return {
-      x: m.originX + lastX,
-      y: m.originY + visualRow * m.lh + (m.lh - m.caretH) / 2,
+      x: rect.left + relX - el.scrollLeft,
+      y: rect.top + relY + (markerH - ch) / 2 - el.scrollTop,
+      caretH: ch,
     };
   }
 
   function paintNow(instant, typing) {
-    if (!activeEl || composing || !metrics) {
+    if (!activeEl || composing || !document.contains(activeEl) || document.activeElement !== activeEl) {
       hideCaret(true);
       return;
     }
@@ -172,35 +168,71 @@ export function initSmoothCaret() {
       hideCaret(true);
       return;
     }
-    const m = metrics;
-    const pos = activeEl.selectionEnd ?? 0;
-    const before = activeEl.value.slice(0, pos);
-    let x, y;
-    if (m.isInput) {
-      mctx.font = m.font;
-      x = m.originX + widthOf(before, m.ls) - activeEl.scrollLeft;
-      y = m.originY + Math.max(0, (m.innerH - m.caretH) / 2);
-    } else {
-      const pt = measureTextareaXY(before, m);
-      x = pt.x - activeEl.scrollLeft;
-      y = pt.y - activeEl.scrollTop;
+    const rect = activeEl.getBoundingClientRect();
+    if (rect.width <= 4 || rect.height <= 4) {
+      hideCaret(true);
+      return;
+    }
+    if (!styleCache) styleCache = readStyle(activeEl);
+    const st = styleCache;
+
+    // Visible interior box inside the element's borders (caret must NEVER poke past this)
+    const minX = rect.left + st.bl + 2;
+    const maxX = rect.left + st.bl + activeEl.clientWidth - 2;
+    const minY = rect.top + st.bt + 1;
+    const maxY = rect.top + st.bt + activeEl.clientHeight - 1;
+    const availH = maxY - minY;
+    if (availH < 8 || maxX <= minX) {
+      hideCaret(true);
+      return;
     }
 
-    if (x < m.minX - 2 || x > m.maxX + 4 || y + m.caretH < m.minY || y > m.maxY) {
+    const pos = activeEl.selectionEnd ?? 0;
+    const before = activeEl.value.slice(0, pos);
+    let x, y, caretH = Math.min(st.caretH, Math.max(10, Math.floor(availH - 2)));
+
+    if (st.isInput) {
+      mctx.font = st.font;
+      const textW = widthOf(before, st.ls);
+      const innerLeft = rect.left + st.bl + st.pl;
+      const innerW = Math.max(1, activeEl.clientWidth - st.pl - st.pr);
+      if (st.ta === 'center') {
+        const fullW = widthOf(activeEl.value, st.ls);
+        x = innerLeft + Math.max(0, (innerW - fullW) / 2) + textW - activeEl.scrollLeft;
+      } else if (st.ta === 'right') {
+        const fullW = widthOf(activeEl.value, st.ls);
+        x = innerLeft + Math.max(0, innerW - fullW) + textW - activeEl.scrollLeft;
+      } else {
+        x = innerLeft + textW - activeEl.scrollLeft;
+      }
+      // Single-line <input>: browsers always vertically center the line inside the padding box
+      y = minY + (availH - caretH) / 2;
+    } else {
+      const pt = measureTextareaXY(activeEl, st, rect, before);
+      x = pt.x;
+      y = pt.y;
+      caretH = Math.min(pt.caretH, Math.max(10, Math.floor(availH - 2)));
+    }
+
+    // If the caret's vertical midpoint is outside the visible scrolled area, hide cleanly
+    const midY = y + caretH * 0.5;
+    if (x < minX - 4 || x > maxX + 4 || midY < minY || midY > maxY) {
       hideCaret(false);
       return;
     }
-    x = Math.max(m.minX, Math.min(m.maxX, x));
+
+    // Strictly clamp inside the element's inner border so the bar NEVER sticks out top/bottom/sides
+    x = Math.max(minX, Math.min(maxX - 2, x));
+    y = Math.max(minY + 1, Math.min(maxY - caretH - 1, y));
 
     if (!visible) activeEl.classList.add('sb-sc-active');
-    caret.classList.toggle('warm', m.warm);
+    caret.classList.toggle('warm', st.warm);
+    caret.style.height = `${caretH}px`;
     if (instant || !visible) {
       caret.classList.add('instant');
       caret.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
-      caret.style.height = `${m.caretH}px`;
       caret.classList.add('show');
       visible = true;
-      // Remove instant on next frame (zero synchronous offsetWidth flush!)
       requestAnimationFrame(() => caret.classList.remove('instant'));
     } else {
       caret.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
@@ -229,20 +261,42 @@ export function initSmoothCaret() {
   document.addEventListener('focusin', (e) => {
     const el = e.target;
     if (!isTextEditable(el)) {
-      if (activeEl) { hideCaret(true); activeEl = null; metrics = null; }
+      if (activeEl) {
+        if (ro) ro.unobserve(activeEl);
+        hideCaret(true);
+        activeEl = null;
+        styleCache = null;
+      }
       return;
     }
-    if (activeEl && activeEl !== el) activeEl.classList.remove('sb-sc-active');
+    if (activeEl && activeEl !== el) {
+      if (ro) ro.unobserve(activeEl);
+      activeEl.classList.remove('sb-sc-active');
+    }
     activeEl = el;
-    cacheMetrics(el);
+    styleCache = readStyle(el);
+    mirrorSig = '';
+    if (ro) ro.observe(el);
     schedule(true, true);
+    // Re-anchor once after any modal/popover open transition completes
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      if (activeEl === el && document.activeElement === el) {
+        styleCache = readStyle(el);
+        mirrorSig = '';
+        schedule(true, false);
+      }
+    }, 220);
   }, true);
 
   document.addEventListener('focusout', (e) => {
     if (e.target === activeEl) {
+      clearTimeout(settleTimer);
+      if (ro) ro.unobserve(activeEl);
       hideCaret(true);
       activeEl = null;
-      metrics = null;
+      styleCache = null;
+      mirrorSig = '';
     }
   }, true);
 
@@ -257,7 +311,6 @@ export function initSmoothCaret() {
 
   document.addEventListener('pointerup', (e) => {
     if (activeEl && (e.target === activeEl || e.target === document.body)) {
-      cacheMetrics(activeEl);
       schedule(false, true);
     }
   }, true);
@@ -273,23 +326,27 @@ export function initSmoothCaret() {
 
   document.addEventListener('compositionend', () => {
     composing = false;
-    if (activeEl) { cacheMetrics(activeEl); schedule(true, true); }
+    if (activeEl) schedule(true, true);
   }, true);
 
-  // Re-anchor smoothly if the user scrolls any container or resizes the window
   document.addEventListener('scroll', (e) => {
     if (!activeEl) return;
     if (e.target === activeEl) {
       schedule(true, false);
     } else if (document.activeElement === activeEl) {
-      cacheMetrics(activeEl);
       paintNow(true, false);
     }
   }, true);
 
+  // Re-anchor if floating window moves or viewport resizes
+  document.addEventListener('transitionend', () => {
+    if (activeEl && document.activeElement === activeEl) schedule(true, false);
+  }, true);
+
   window.addEventListener('resize', () => {
     if (activeEl && document.activeElement === activeEl) {
-      cacheMetrics(activeEl);
+      styleCache = readStyle(activeEl);
+      mirrorSig = '';
       paintNow(true, false);
     }
   }, { passive: true });

@@ -50,7 +50,7 @@ RE_PAIRED_OUT = re.compile(
 )
 
 # Output markers
-RE_OUT_A = re.compile(r"^\s*Output\s*:\s*(?P<rest>.*)$", re.I)
+RE_OUT_A = re.compile(r"^\s*(?:Output|Stdout|Execution\s+Output|Cell\s+Output)\s*:\s*(?P<rest>.*)$", re.I)
 RE_OUT_B = re.compile(
     r"^\s*OUT\s*\[(?P<ec>\d*)\]\s*[—\-–•·:]?\s*(?:LIVE\s+EXECUTION\s+OUTPUT|EXECUTION\s+OUTPUT|OUTPUT)?\s*$",
     re.I,
@@ -584,6 +584,11 @@ def _extract_ipynb(path: Path) -> dict:
                 if "text/plain" in data:
                     t = data["text/plain"]
                     outs.append("".join(t) if isinstance(t, list) else str(t))
+                elif "text/markdown" in data:
+                    t = data["text/markdown"]
+                    outs.append("".join(t) if isinstance(t, list) else str(t))
+                elif "image/png" in data or "image/jpeg" in data or "image/svg+xml" in data:
+                    outs.append("[Rich figure / image output]")
             elif otype == "error":
                 tb = o.get("traceback") or []
                 clean_tb = [re.sub(r"\x1b\[[0-9;]*m", "", str(x)) for x in tb]

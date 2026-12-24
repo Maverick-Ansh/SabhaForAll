@@ -174,7 +174,7 @@ function buildLens(groups, rels, blockGroup) {
 
 // ---------------------------------------------------------------- component
 
-export function createConstellation({ art, search = '', initialFocus = null, onJumpBlock, onJumpCell, onAddIdea, onToggleSeen, onToggleMark, ask }) {
+export function createConstellation({ art, search = '', initialFocus = null, onJumpBlock, onJumpCell, onAddIdea, onToggleSeen, onToggleMark, onSaveMapAnswer, ask }) {
   let A = art;
   let blocks = [], blockById = new Map(), cellsByIdx = new Map(), rels = [], mbs = [], mbById = new Map();
   let seenBlocks = new Set(), seenCells = new Set(), seenFiles = new Set();
@@ -1392,17 +1392,34 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     if (!b) return null;
     const col = kindKey ? kindColor(kindKey) : HUE[b.hue] || HUE.sky;
     const done = isBlockDone(id);
-    return h('button', {
+    const marked = isBlockMarked(id);
+    const mainBtn = h('button', {
       class: 'se-chip' + (done ? ' is-done' : ''),
       onclick: () => { select({ kind: 'block', id }); fitBlocks(neighbors(id)); },
     }, done ? h('span.se-chip-chk', { title: 'Done' }, icon('check', 10)) : h('i', { style: { background: col } }), h('b', null, b.id), h('span', null, b.title), extra ? h('em', null, extra) : null);
+    if (!onToggleMark) return mainBtn;
+    const bmBtn = h('button', {
+      class: 'se-hit-bm' + (marked ? ' on' : ''),
+      title: marked ? `Bookmarked (${b.id}) — click to remove` : `Bookmark ${b.id} (${b.title}) to view later`,
+      'aria-pressed': String(marked),
+      onclick: (e) => {
+        e.stopPropagation();
+        onToggleMark({ key: `blk:${b.id}`, block_id: b.id, cell_index: b.cell_index, label: `${b.id} ${b.title}` });
+      },
+    }, icon('bookmark', 12));
+    return h('div.se-hit-row', null, mainBtn, bmBtn);
   }
 
   function renderInsp() {
     clear(insp);
-    if (askHits && lastAsk) { renderAsk(); return; }
+    if (askHits && lastAsk && !selected) { renderAsk(); return; }
     if (!selected) { insp.hidden = true; return; }
     insp.hidden = false;
+    const backToAns = lastAsk ? h('button.se-back-ans', {
+      type: 'button',
+      title: 'Return to the map answer without losing it',
+      onclick: () => { selected = null; renderAsk(); dirty = true; },
+    }, '← Answer') : null;
     const close = h('button.se-insp-x', { title: 'Close', onclick: () => select(null) }, icon('x', 14));
     if (selected.kind === 'region') {
       const reg = curRegs().find((x) => x.id === selected.id);
@@ -1418,6 +1435,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       const raw = reg.raw;
       const isRepo = A.doc && A.doc.source_type === 'repo';
       const firstCellIdx = (reg.cellIndices && reg.cellIndices.length) ? reg.cellIndices[0] : (reg.blocks[0] ? reg.blocks[0].cell_index : null);
+      const regCell = firstCellIdx != null ? cellsByIdx.get(firstCellIdx) : null;
       const rDone = regionDoneStats(reg);
       const regSeenPayload = () => {
         if (raw && raw.id) return { multiblock_id: raw.id, done: !rDone.allDone };
@@ -1427,6 +1445,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       };
       append(insp, [
         h('div.se-insp-hd', null,
+          backToAns,
           h('span.se-tag', { style: { color: reg.color, borderColor: reg.color } }, reg.tag || (lens === 'files' ? (isRepo ? 'File' : 'Cell') : 'Group')),
           rDone.done > 0 ? h('span', { class: 'se-tag se-done-tag' + (rDone.allDone ? ' on' : '') }, rDone.allDone ? '✓ Done' : `✓ ${rDone.done}/${rDone.total}`) : null,
           close),
@@ -1454,6 +1473,9 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
           h('button.btn.ghost.sm', {
             onclick: () => fitRect({ x0: reg.x - 40, y0: reg.y - 30, x1: reg.x + reg.w + 40, y1: reg.y + reg.h + 30 }, 1.25),
           }, 'Center')),
+        regCell && regCell.output ? h('div.se-sec', null,
+          h('div.se-sec-h', null, `Cell Output (${regCell.output_lines || regCell.output.split('\n').length} lines)`),
+          h('pre.se-code.se-out-code', null, regCell.output.slice(0, 2000) + (regCell.output.length > 2000 ? '\n…' : ''))) : null,
         ins.size ? h('div.se-sec', null, h('div.se-sec-h', null, `Gets from (${ins.size})`),
           ...Array.from(ins.entries()).sort((a, b) => b[1] - a[1]).map(([rid, n]) => h('button.se-chip.reg', { onclick: () => { select({ kind: 'region', id: rid }); const t = curRegs().find((q) => q.id === rid); if (t) fitRect({ x0: t.x - 60, y0: t.y - 40, x1: t.x + t.w + 60, y1: t.y + t.h + 40 }, 1.1); } }, h('span', null, name(rid)), h('em', null, `${n} link${n > 1 ? 's' : ''}`)))) : null,
         outs.size ? h('div.se-sec', null, h('div.se-sec-h', null, `Feeds into (${outs.size})`),
@@ -1475,6 +1497,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     const bMarked = isBlockMarked(b.id);
     append(insp, [
       h('div.se-insp-hd', null,
+        backToAns,
         h('span.se-tag', { style: { color: HUE[b.hue] || HUE.sky, borderColor: HUE[b.hue] || HUE.sky } }, b.id),
         sys ? h('button.se-tag.link', { onclick: () => { setLens('systems'); select({ kind: 'region', id: 'S:' + sys.id }); } }, sys.title) : null,
         bDone ? h('span.se-tag.se-done-tag.on', null, '✓ Done') : null,
@@ -1501,6 +1524,9 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
       outs.length ? h('div.se-sec', null, h('div.se-sec-h', null, `Feeds into (${outs.length})`),
         ...outs.map((r) => h('div.se-rel', null, chipFor(r.to, (KIND[r.kind] || KIND.feeds).verb, r.kind), r.why ? h('div.se-why', null, r.why, h('span.se-src', null, ' · ' + src(r))) : null))) : null,
       !ins.length && !outs.length ? h('p.se-insp-p.dim', null, 'No links to other blocks were found for this one.') : null,
+      cell && cell.output ? h('div.se-sec', null,
+        h('div.se-sec-h', null, `Cell Output (${cell.output_lines || cell.output.split('\n').length} lines)`),
+        h('pre.se-code.se-out-code', null, cell.output.slice(0, 1800) + (cell.output.length > 1800 ? '\n…' : ''))) : null,
       code.length ? h('div.se-sec', null, h('div.se-sec-h', null, `Code (${code.length} lines)`),
         h('pre.se-code', null, code.slice(0, 18).map((l) => `${String(l.n - off).padStart(4)}  ${l.text}`).join('\n') + (code.length > 18 ? `\n   … ${code.length - 18} more lines` : ''))) : null,
     ]);
@@ -1540,16 +1566,47 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     clear(insp);
     insp.hidden = false;
     const res = lastAsk;
+    const hits = res.hits || [];
     append(insp, [
-      h('div.se-insp-hd', null, h('span.se-tag', { style: { color: HUE.sun, borderColor: HUE.sun } }, res.via === 'model' ? 'Answer' : 'Word matches'),
+      h('div.se-insp-hd', null,
+        h('span.se-tag', { style: { color: HUE.sun, borderColor: HUE.sun } }, res.via === 'model' ? 'Answer' : 'Word matches'),
+        onSaveMapAnswer ? h('button.se-ans-save', {
+          type: 'button',
+          title: 'Save this map answer & hits to Ideas so you never lose it',
+          onclick: () => onSaveMapAnswer(res),
+        }, icon('bookmark', 12), 'Save answer') : null,
         h('button.se-insp-x', { title: 'Clear', onclick: () => clearAsk() }, icon('x', 14))),
       h('h3', null, res.q),
       res.answer ? h('p.se-insp-p', null, res.answer) : null,
-      (res.hits || []).length ? h('div.se-sec', null, h('div.se-sec-h', null, `Where to look (${res.hits.length})`),
-        ...res.hits.map((x, i) => h('div.se-rel', null,
-          h('button.se-chip.hit', { onclick: () => { askHits = null; select({ kind: 'block', id: x.id }); fitBlocks(neighbors(x.id)); askIn.value = ''; askClear.hidden = true; } },
-            h('span.se-rank', null, String(i + 1)), h('b', null, x.id), h('span', null, x.title)),
-          h('div.se-why', null, x.why ? x.why + ' · ' : '', h('span.se-src', null, x.where))))) : h('p.se-insp-p.dim', null, 'Nothing in the map matches that. Try other words.'),
+      hits.length ? h('div.se-sec', null, h('div.se-sec-h', null, `Where to look (${hits.length})`),
+        ...hits.map((x, i) => {
+          const blk = blockById.get(x.id);
+          const marked = isBlockMarked(x.id);
+          return h('div.se-rel', null,
+            h('div.se-hit-row', null,
+              h('button.se-chip.hit', {
+                onclick: () => {
+                  // Inspect block while keeping lastAsk alive so user can click "← Answer" anytime!
+                  select({ kind: 'block', id: x.id });
+                  fitBlocks(neighbors(x.id));
+                },
+              }, h('span.se-rank', null, String(i + 1)), h('b', null, x.id), h('span', null, x.title)),
+              onToggleMark ? h('button', {
+                class: 'se-hit-bm' + (marked ? ' on' : ''),
+                title: marked ? `Bookmarked (${x.id}) — click to remove` : `Bookmark ${x.id} to view later without losing this answer`,
+                'aria-pressed': String(marked),
+                onclick: (e) => {
+                  e.stopPropagation();
+                  onToggleMark({
+                    key: `blk:${x.id}`,
+                    block_id: x.id,
+                    cell_index: blk ? blk.cell_index : null,
+                    label: `${x.id} ${x.title}`,
+                  });
+                },
+              }, icon('bookmark', 12)) : null),
+            h('div.se-why', null, x.why ? x.why + ' · ' : '', h('span.se-src', null, x.where)));
+        })) : h('p.se-insp-p.dim', null, 'Nothing in the map matches that. Try other words.'),
     ]);
   }
   function clearAsk() {
@@ -1600,7 +1657,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     setMarks(m) {
       if (A) A.page_marks = m;
       syncMarks(m);
-      if (selected) renderInsp();
+      if (selected || (askHits && lastAsk)) renderInsp();
     },
     flyToNode(id) { return focusTarget({ blockId: id }); },
     flyToCell(cellIndex, opts = {}) { return focusTarget({ cellIndex, filePath: opts.filePath || '' }); },

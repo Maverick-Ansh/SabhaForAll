@@ -127,7 +127,7 @@ async def test_parallel_dual_gpu_and_megascale() -> None:
             hub.store.models["m_reader"] = {"id": "m_reader", "name": "Qwen3.5 9B (reader)", "served_name": "reader", "kind": "chat", "status": "ready", "base_url": "http://127.0.0.1:8002/v1"}
             seen_models: list[str] = []
 
-            async def fake_llm(model, system, prompt, max_tokens=2000):
+            async def fake_llm(model, system, prompt, max_tokens=2000, **kw):
                 seen_models.append(model["id"])
                 await asyncio.sleep(0.05)
                 if "TARGET LINES" in prompt:
