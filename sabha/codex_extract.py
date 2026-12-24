@@ -39,6 +39,16 @@ RE_CELL_B = re.compile(
 # Style C: "In [12]:" or "In[12]:"
 RE_CELL_C = re.compile(r"^\s*In\s*\[(?P<ec>\d+)\]\s*:\s*(?P<rest>.*)$")
 
+# Style D: Source-file monograph listings ("Source File: siva/repo_graph_v2.py (1,001 lines, ...)" + "  1 | code")
+RE_SRC_HEADING = re.compile(r"^\s*(?P<tag>[A-Z]{2,6}-\d+)\.\s+(?P<rest>.+)$")
+RE_SRC_FILE = re.compile(r"^\s*Source\s+File\s*:\s*(?P<path>[^\s(]+)", re.I)
+RE_PIPE_LINE = re.compile(r"^\s*\d{1,6}\s*\| ?(?P<code>.*)$")
+RE_PIPE_CONT = re.compile(r"^\s*\| ?(?P<code>.*)$")
+RE_PAIRED_OUT = re.compile(
+    r"^\s*(?:Paired\b[^:]{0,80}(?:JSON|Output|Report)|Real-Execution\s+JSON\s+Report)\s*:\s*(?P<rest>.*)$",
+    re.I,
+)
+
 # Output markers
 RE_OUT_A = re.compile(r"^\s*Output\s*:\s*(?P<rest>.*)$", re.I)
 RE_OUT_B = re.compile(
@@ -303,6 +313,112 @@ def _extract_structured_cells(cleaned_pages: list[list[str]]) -> list[dict]:
     return cells
 
 
+def _extract_source_file_cells(cleaned_pages: list[list[str]]) -> list[dict]:
+    """Extract monograph source-file listings ('Source File: path' + pipe-numbered lines + paired JSON reports)."""
+    stream: list[tuple[int, str]] = []
+    for pno, lines in enumerate(cleaned_pages, start=1):
+        for ln in lines:
+            stream.append((pno, ln))
+
+    cells: list[dict] = []
+    cur: dict | None = None
+    in_output = False
+    pending_tag = ""
+    pending_title = ""
+
+    def flush() -> None:
+        nonlocal cur
+        if not cur:
+            return
+        code = cur["code"]
+        while code and not code[0].strip():
+            code.pop(0)
+        while code and not code[-1].strip():
+            code.pop()
+        out = cur["output"]
+        while out and not out[0].strip():
+            out.pop(0)
+        while out and not out[-1].strip():
+            out.pop()
+        if code:
+            cells.append(cur)
+        cur = None
+
+    for pno, line in stream:
+        m_hd = RE_SRC_HEADING.match(line)
+        if m_hd:
+            flush()
+            in_output = False
+            pending_tag = m_hd.group("tag").strip()
+            pending_title = m_hd.group("rest").strip()
+            continue
+
+        m_sf = RE_SRC_FILE.match(line)
+        if m_sf:
+            flush()
+            in_output = False
+            fpath = m_sf.group("path").strip().rstrip(".,;:")
+            ext = os.path.splitext(fpath)[1].lower()
+            lang = LANG_BY_EXT.get(ext, "python")
+            lbl = f"{pending_tag} · {fpath}" if pending_tag else fpath
+            hint = f"{fpath} — {pending_title}" if pending_title else fpath
+            cur = {
+                "label": lbl[:80],
+                "cell_id": (pending_tag.lower().replace("-", "_") if pending_tag else f"src_{len(cells)}"),
+                "hint_title": hint[:120],
+                "language": lang,
+                "page_start": pno,
+                "page_end": pno,
+                "code": [],
+                "output": [],
+            }
+            pending_tag = ""
+            pending_title = ""
+            continue
+
+        if cur is None:
+            # Handle wrapped second line of a heading right before "Source File:"
+            if pending_title and line.strip() and not RE_PAIRED_OUT.match(line):
+                pending_title = (pending_title + " " + line.strip())[:140]
+            continue
+
+        m_out = RE_PAIRED_OUT.match(line)
+        if m_out:
+            in_output = True
+            cur["page_end"] = pno
+            rest = (m_out.group("rest") or "").strip()
+            if rest:
+                cur["output"].append(f"=== {rest} ===")
+            continue
+
+        if not in_output:
+            m_pl = RE_PIPE_LINE.match(line)
+            if m_pl:
+                cur["code"].append(m_pl.group("code"))
+                cur["page_end"] = pno
+                continue
+            m_pc = RE_PIPE_CONT.match(line)
+            if m_pc:
+                if cur["code"]:
+                    cur["code"][-1] = cur["code"][-1] + m_pc.group("code")
+                else:
+                    cur["code"].append(m_pc.group("code"))
+                cur["page_end"] = pno
+                continue
+            # Ignore stray page headers/footers between pipe-numbered lines
+            continue
+        else:
+            if RE_SECTION_END.match(line):
+                flush()
+                in_output = False
+                continue
+            cur["output"].append(line)
+            cur["page_end"] = pno
+
+    flush()
+    return cells
+
+
 def _extract_fenced_or_heuristic_cells(cleaned_pages: list[list[str]]) -> list[dict]:
     """Fallback for PDFs with Markdown code fences or embedded code listings."""
     stream: list[tuple[int, str]] = []
@@ -556,6 +672,8 @@ def extract_file(path: str | Path, title: str | None = None) -> dict:
         cleaned = _strip_headers_footers(pages)
         doc_ctx = _extract_doc_context(cleaned)
         raw_cells = _extract_structured_cells(cleaned)
+        if not raw_cells:
+            raw_cells = _extract_source_file_cells(cleaned)
         if not raw_cells:
             raw_cells = _extract_fenced_or_heuristic_cells(cleaned)
         cells, stats = _finalize_cells(raw_cells)
