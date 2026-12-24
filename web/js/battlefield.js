@@ -129,6 +129,10 @@ export function createBattlefield() {
   const chkThink = h('input'); chkThink.type = 'checkbox'; chkThink.checked = true;
   const chkDream = h('input'); chkDream.type = 'checkbox'; chkDream.checked = true;
   const chkSculpt = h('input'); chkSculpt.type = 'checkbox'; chkSculpt.checked = true;
+  const chkPersist = h('input'); chkPersist.type = 'checkbox'; chkPersist.checked = false;
+  const persistLbl = h('label', 'bf-persist-lbl', chkPersist, ' ∞ Persistent (Until Stop)');
+  persistLbl.title = 'Run continuously round after round with auto-compaction until you press Stop';
+  chkPersist.onchange = () => persistLbl.classList.toggle('on', chkPersist.checked);
   const chkCheck = h('input'); chkCheck.type = 'checkbox';
   const checkIn = h('input', 'bf-check-in'); checkIn.hidden = true; checkIn.placeholder = 'Hidden shell verification command…';
   chkCheck.onchange = () => { checkIn.hidden = !chkCheck.checked; if (chkCheck.checked) checkIn.focus(); };
@@ -139,6 +143,7 @@ export function createBattlefield() {
     taskIn, modesEl, rosterBox,
     h('div', 'bf-opts',
       swmSel,
+      persistLbl,
       h('label', '', chkThink, ' Think'),
       h('label', '', chkDream, ' Imagine result (Dream)'),
       h('label', '', chkSculpt, ' Auto-Sculpt Q2 Blindspots'),
@@ -351,6 +356,7 @@ export function createBattlefield() {
 
         const badges = h('div', 'bf-run-badges',
           r.status === 'running' ? h('span', 'bf-b-live', 'LIVE') : null,
+          r.persistent ? h('span', 'bf-b-persist', '∞ PERSISTENT') : null,
           r.seed ? h('span', 'bf-b-demo', 'Demo') : null,
           disc >= 40 ? h('span', 'bf-b-disc ' + (disc >= 65 ? 'hi' : 'med'), `${disc}% discomfort`) : null,
           hs ? h('span', 'bf-b-hs', `${hs} hotspot${hs === 1 ? '' : 's'}`) : null,
@@ -433,7 +439,8 @@ export function createBattlefield() {
       const actors = S.mode === 'alone' ? S.roster.slice(0, 1) : S.roster;
       const r = await post('/api/battlefield/runs', {
         mode: S.mode, actors, swm_policy: S.swmPolicy,
-        thinking: chkThink.checked, dream: chkDream.checked, auto_sculpt: chkSculpt.checked, ...extra,
+        thinking: chkThink.checked, dream: chkDream.checked, auto_sculpt: chkSculpt.checked,
+        persistent: chkPersist.checked, ...extra,
       });
       if (extra.task) taskIn.value = '';
       await refresh();

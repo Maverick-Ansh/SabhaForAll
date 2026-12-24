@@ -201,8 +201,19 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
   const depthSel = h('select.ws-sel', { 'aria-label': 'Search depth' },
     h('option', { value: 'deep' }, 'Deep (2-round)'),
     h('option', { value: 'quick' }, 'Quick (1-round)'),
+    h('option', { value: 'persistent' }, '∞ Persistent (until Stop)'),
   );
   const runBtn = h('button.ws-btn.primary', { type: 'button', onclick: () => runSearch() }, icon('search', 14), 'Deep Search');
+  const stopBtn = h('button.ws-btn.danger', {
+    type: 'button',
+    hidden: true,
+    title: 'Stop persistent Web Scout & synthesize everything found so far',
+    onclick: async () => {
+      stopBtn.disabled = true;
+      try { await post('/api/web-research/stop', {}); toast('Stopping after this round & writing report…'); }
+      catch (e) { toast('Could not stop', { sub: e.message, tone: 'err' }); }
+    },
+  }, icon('stop', 13), 'Stop');
   const watchBtn = h('button.ws-btn', { type: 'button', onclick: () => createWatchFromComposer() }, icon('bell', 14), 'Auto-Watch');
   const railOpenCount = h('span.ws-count-pill', null, '0');
   const railOpenBtn = h('button.ws-btn.ws-rail-open', {
@@ -215,7 +226,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
     'div.ws-composer',
     null,
     h('div.ws-comp-row', null, railOpenBtn, qInput),
-    h('div.ws-comp-ctrl', null, modeSel, depthSel, runBtn, watchBtn),
+    h('div.ws-comp-ctrl', null, modeSel, depthSel, runBtn, stopBtn, watchBtn),
   );
 
   const stage = h('div.ws-stage');
@@ -314,11 +325,15 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
     running = true;
     runBtn.disabled = true;
     watchBtn.disabled = true;
+    stopBtn.hidden = depth !== 'persistent';
+    stopBtn.disabled = false;
     stage.replaceChildren(
       h('div.ws-loading.ws-running-card', null,
         h('div.ws-spin'),
-        h('div.ws-run-title', null, `Scouting: ${query}`),
-        h('div.ws-run-sub', null, 'Planning angles → multi-engine RRF search → live page & JSON-LD price extraction → critic gap-fill → grounded synthesis…'),
+        h('div.ws-run-title', null, `${depth === 'persistent' ? '∞ Persistent Scouting: ' : 'Scouting: '}${query}`),
+        h('div.ws-run-sub', null, depth === 'persistent'
+          ? 'Running continuous deep search → critic gap-fill → new angles round after round until you press Stop…'
+          : 'Planning angles → multi-engine RRF search → live page & JSON-LD price extraction → critic gap-fill → grounded synthesis…'),
       ),
     );
     try {
@@ -326,7 +341,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
         query,
         mode: mode || '',
         depth,
-        max_rounds: depth === 'quick' ? 1 : 2,
+        max_rounds: depth === 'persistent' ? 40 : (depth === 'quick' ? 1 : 2),
       });
       activeRec = rec;
       activeId = rec.id;
@@ -343,6 +358,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       running = false;
       runBtn.disabled = false;
       watchBtn.disabled = false;
+      stopBtn.hidden = true;
     }
   }
 

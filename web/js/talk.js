@@ -42,6 +42,22 @@ export function createTalk() {
   const ta = h('textarea.talk-input', { rows: 1, placeholder: 'Ask anything…', 'aria-label': 'Message' });
   const fit = autogrow(ta, 220);
   const modeBtns = ['chat', 'mission'].map((m) => h('button', { 'aria-pressed': String(m === mode), onclick: () => setMode(m) }, m === 'chat' ? 'Chat' : 'Mission'));
+  let persistentOn = false;
+  try { persistentOn = localStorage.getItem('sabha.talk.persistent') === '1'; } catch { /* ignore */ }
+  const persistBtn = h('button', {
+    type: 'button',
+    class: 'tc-persist-btn' + (persistentOn ? ' on' : ''),
+    'aria-pressed': String(persistentOn),
+    title: 'Persistent Mode: model keeps going round after round, pushing deeper until you press Stop',
+    onclick: () => {
+      persistentOn = !persistentOn;
+      persistBtn.classList.toggle('on', persistentOn);
+      persistBtn.setAttribute('aria-pressed', String(persistentOn));
+      composer.classList.toggle('persistent', persistentOn);
+      try { localStorage.setItem('sabha.talk.persistent', persistentOn ? '1' : '0'); } catch { /* ignore */ }
+      placeholder();
+    },
+  }, h('span.tc-inf', null, '∞'), 'Persistent');
   const planChk = h('input', { type: 'checkbox' });
   const planLbl = h('label.check.plan-first', { hidden: true }, planChk, 'plan first');
   const mic = h('button.btn.ghost.icon.mic', { title: 'Speak: click, talk, and it sends when you pause', onclick: toggleMic }, icon('mic', 17));
@@ -56,8 +72,8 @@ export function createTalk() {
   const vmBtn = h('button.btn.ghost.icon.vmode', { title: 'Hands-free Voice Mode (works instantly)', onclick: startVoiceMode }, icon('wave', 17));
   const sendBtn = h('button.btn.ink.icon.send', { title: 'Send (Enter)', onclick: () => send() }, icon('up', 17));
   const stopBtn = h('button.btn.icon.stop', { title: 'Stop the reply', hidden: true, onclick: stopReply }, icon('stop', 15));
-  const composer = h('div.talk-composer.card', null, ta,
-    h('div.tc-row', null, h('div.seg.seg-sm', null, modeBtns), planLbl, h('span.spacer'), vmBtn, speakBtn, mic, stopBtn, sendBtn));
+  const composer = h('div', { class: 'talk-composer card' + (persistentOn ? ' persistent' : '') }, ta,
+    h('div.tc-row', null, h('div.seg.seg-sm', null, modeBtns), persistBtn, planLbl, h('span.spacer'), vmBtn, speakBtn, mic, stopBtn, sendBtn));
 
   // Nirmana workflow selector right inside Talk top bar
   const wfSelect = h('select.talk-wf-sel', {
@@ -472,7 +488,7 @@ export function createTalk() {
   async function postChat(text, voice) {
     const tid = await ensureThread();
     busyLocal = true; updateBusy();
-    const payload = { content: text, voice: !!voice };
+    const payload = { content: text, voice: !!voice, persistent: persistentOn };
     if (activeWf) {
       payload.workflow_id = activeWf.id;
     } else if (multiMode && selectedIds.size > 1) {

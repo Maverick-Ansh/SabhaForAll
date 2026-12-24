@@ -177,20 +177,55 @@ class Bare(Base):
         a.log("run", c=call_id, out=out[:5000], code=0, ms=ms)
         return out
 
+    def _compact_if_needed(self) -> None:
+        """In Persistent Mode, fold older middle turns into a compact checkpoint so runs can go hundreds of turns."""
+        a = self.a
+        win_chars = max(16000, int(getattr(a.run.arena, "window", 32768) * 2.2))
+        total = sum(len(str(m.get("content") or "")) for m in self.messages)
+        if total < win_chars or len(self.messages) <= 10:
+            return
+        head = self.messages[:2]  # system + original user task
+        tail = self.messages[-6:]
+        mid = self.messages[2:-6]
+        notes = []
+        for m in mid:
+            txt = " ".join(str(m.get("content") or "").split())[:220]
+            if txt:
+                notes.append(f"- {m.get('role')}: {txt}")
+        summary = (
+            "[PERSISTENT CONTEXT CHECKPOINT — earlier turns compacted to keep going indefinitely]\n"
+            + "\n".join(notes[-16:])
+        )
+        self.messages = head + [{"role": "user", "content": summary}] + tail
+        a.log("note", text=f"Compacted {len(mid)} earlier turns into persistent checkpoint so the agent keeps going.")
+
     async def work(self, text: str) -> str:
         a = self.a
+        persistent = bool(a.run.meta.get("persistent", False))
         if not self.messages:
-            self.messages.append({"role": "system", "content": BARE.format(name=a.name, cwd=a.box.dir) + team_note(a)})
+            sys_txt = BARE.format(name=a.name, cwd=a.box.dir) + team_note(a)
+            if persistent:
+                sys_txt += (
+                    "\n\nPERSISTENT MODE IS ACTIVE (∞ until stopped): Do not stop at a first shallow answer. "
+                    "Keep iterating, testing hypotheses with real shell/python commands or `websearch`, checking edge cases, "
+                    "optimizing, and pushing deeper continuously until the human stops you."
+                )
+            self.messages.append({"role": "system", "content": sys_txt})
         self.messages.append({"role": "user", "content": text})
         nudged = False
         swm_policy = a.run.meta.get("swm_policy", "gate")
         last_valid_cmd = ""
+        turn_n = 0
+        persist_round = 0
 
-        for _ in range(self.MAX_TURNS):
+        while persistent or turn_n < self.MAX_TURNS:
+            turn_n += 1
+            if persistent:
+                self._compact_if_needed()
             got = await a.turn(
                 self.messages,
                 halt="fence",
-                params={"temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 3000},
+                params={"temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 6144 if persistent else 3000},
                 dream={"after": "```bash", "open": OPEN, "close": CLOSE, "max": 48},
             )
             p = parse("<think>" + got["raw"] if a.run.meta.get("thinking", True) else got["raw"])
@@ -205,6 +240,20 @@ class Bare(Base):
                     nudged = True
                     a.log("note", text="It thought but said nothing, so the harness asked for its answer.")
                     self.messages.append({"role": "user", "content": "You thought about it but said nothing. Give your answer in plain words, or one bash block."})
+                    continue
+                if persistent:
+                    persist_round += 1
+                    a.log("note", text=f"∞ Persistent Round {persist_round} reached (turn {turn_n}) — pushing agent deeper until Stop.")
+                    self.messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[∞ PERSISTENT MODE — Round {persist_round} complete, continuing until stopped]\n"
+                            "Do NOT stop here. Push past your limits: verify your claims with real experiments/tests in bash, "
+                            "hunt for edge cases or counterexamples, benchmark stronger alternatives, or expand into the next "
+                            "deeper open question. Keep going with concrete steps!"
+                        ),
+                    })
+                    await asyncio.sleep(0.4)
                     continue
                 return p["text"]
 

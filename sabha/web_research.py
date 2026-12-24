@@ -173,6 +173,7 @@ class WebResearchManager:
         self.audit_log = SearchAuditLogger(Path(hub.cfg.data_dir) / "search_agent.log")
         self._atlas: GitHubAtlas | None = None
         self.runs: dict[str, dict] = {}
+        self._stop_all_persistent: bool = False
         self._remote: dict[str, dict] = {}
         self._remote_ts: float = 0.0
         self._remote_err: str = ""
@@ -411,8 +412,12 @@ class WebResearchManager:
         q = " ".join((query or "").split())[:500]
         if not q:
             raise ApiError(400, "query must be non-empty")
-        depth = "quick" if str(depth).lower() == "quick" else "deep"
-        max_rounds = 1 if depth == "quick" else max(1, min(3, int(max_rounds or 2)))
+        depth_l = str(depth).lower()
+        persistent = depth_l == "persistent"
+        depth = "persistent" if persistent else ("quick" if depth_l == "quick" else "deep")
+        max_rounds = 40 if persistent else (1 if depth == "quick" else max(1, min(3, int(max_rounds or 2))))
+        if persistent:
+            self._stop_all_persistent = False
         mode_in = str(mode or "").strip().lower()
         inferred_mode = mode_in if mode_in in ("shopping", "tech", "news", "general") else detect_mode(q)
         region = detect_region(q)
@@ -607,10 +612,10 @@ class WebResearchManager:
                 except Exception:
                     pass
 
-            if rd >= max_rounds:
+            if rd >= max_rounds or (persistent and self._stop_all_persistent):
                 break
 
-            # Critic pass: check gaps before deciding whether to run Round 2
+            # Critic pass: check gaps before deciding whether to run the next round
             merged_now = merge_offers(all_offers, query=q, region=region)
             ev_summary = "\n".join(
                 f"- [{pg.get('verdict')}, {int(round((pg.get('utility') or 0)*100))}%] {pg.get('title')} ({pg.get('domain')}, {pg.get('date') or 'undated'}): {short(pg.get('best_excerpt') or pg.get('snippet') or '', 160)}"
@@ -622,20 +627,23 @@ class WebResearchManager:
             )
             crit = await self._llm_json(
                 CRITIC_SYSTEM,
-                f"GOAL: {q}\nMODE: {inferred_mode}\nINTENT: {route['intent']}\nQUERIES ALREADY RUN: {all_queries}\n\n"
+                f"GOAL: {q}\nMODE: {inferred_mode}\nINTENT: {route['intent']}\nROUND: {rd} ({'PERSISTENT — ALWAYS PROPOSE 2-3 NEW DEEPER ANGLES, NEVER STOP EARLY' if persistent else 'standard'})\nQUERIES ALREADY RUN: {all_queries[-12:]}\n\n"
                 f"VERIFIED HIGH-VALUE PAGES ({len(kept_pages)}) | REJECTED USELESS ({len(rejected_audit)}):\n{ev_summary or '(none yet)'}\n\n"
                 f"VERIFIED OFFERS FOUND ({len(merged_now)}):\n{of_summary or '(none yet)'}",
                 seat="reader",
                 max_tokens=300,
             )
-            if not isinstance(crit, dict) or (crit.get("sufficient") and len(kept_pages) >= 3):
+            if not persistent and (not isinstance(crit, dict) or (crit.get("sufficient") and len(kept_pages) >= 3)):
                 break
-            gap = str(crit.get("gap_reason") or "").strip()
+            gap = str((crit or {}).get("gap_reason") or "").strip() if isinstance(crit, dict) else ""
             if gap:
                 gaps_checked.append(gap[:200])
-            fqs = [str(x).strip()[:150] for x in (crit.get("follow_up_queries") or []) if str(x or "").strip()][:3]
+            fqs = [str(x).strip()[:150] for x in ((crit or {}).get("follow_up_queries") or []) if str(x or "").strip()][:3] if isinstance(crit, dict) else []
             if not fqs:
-                break
+                if persistent:
+                    fqs = [f"{q[:80]} deep dive analysis part {rd + 1}", f"{q[:80]} benchmarks limitations 2026"]
+                else:
+                    break
             cur_queries = fqs
 
         merged_offers = merge_offers(all_offers, query=q, region=region)
@@ -921,7 +929,12 @@ def add_routes(router: web.UrlDispatcher, hub_of, body_of) -> None:
             await asyncio.to_thread(write_github_atlas_walkthrough, m.atlas, wf)
         return web.Response(text=wf.read_text("utf-8", errors="replace"), content_type="text/markdown", charset="utf-8")
 
+    async def stop_persistent(request):
+        mgr(request)._stop_all_persistent = True
+        return web.json_response({"ok": True})
+
     router.add_get("/api/web-research", list_)
+    router.add_post("/api/web-research/stop", stop_persistent)
     router.add_get("/api/web-research/engine", engine_status)
     router.add_get("/api/web-research/agent/log", agent_log)
     router.add_post("/api/web-research/triage", triage_dryrun)

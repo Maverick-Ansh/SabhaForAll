@@ -315,9 +315,12 @@ class Runner:
 
     def run_shape(self, taste: dict) -> tuple[float, float, dict]:
         """(hours, minutes per wave, brief front matter) from the run-length choice. Instant: one short pass with few
-        tracks. Continuous: the hours asked for (0 = until the session ends), cut into waves."""
+        tracks. Continuous: the hours asked for (0 = until the session ends), cut into waves. Persistent: ∞ waves until Stop."""
         if taste.get("mode") == "instant":
             return INSTANT_HOURS, 0.0, {"run": "instant", "tracks": 3, "wave_minutes": 0}
+        if taste.get("mode") == "persistent":
+            wave = float(taste.get("wave_min") or 0) or 20.0
+            return 720.0, wave, {"run": "persistent", "wave_minutes": f"{wave:g}", "persistent": "1"}
         hours = float(taste.get("hours") or 0)
         left = (getattr(self.hub, "session_end", 0) - time.time()) / 3600 - SESSION_MARGIN_H
         if hours <= 0:

@@ -84,6 +84,22 @@
   border: 1px solid var(--line); transition: border-color var(--t) var(--ease), box-shadow var(--t) var(--ease); }
 .talk-composer:focus-within { border-color: rgba(var(--ink-rgb), .2); box-shadow: 0 0 0 5px rgba(var(--sun-rgb), .1), var(--shadow); }
 .talk-composer.mission { border-color: rgba(var(--sun-rgb), .5); }
+.talk-composer.persistent { border-color: rgba(var(--lilac-rgb), .65); box-shadow: 0 0 0 3px rgba(var(--lilac-rgb), .12); }
+.tc-persist-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 28px; padding: 0 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--field, transparent);
+  color: var(--ink-2); font: 600 11.5px/1 var(--f-ui); cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s, box-shadow .15s;
+}
+.tc-persist-btn .tc-inf { font-size: 14px; line-height: 1; }
+.tc-persist-btn:hover { border-color: rgba(var(--lilac-rgb), .6); color: var(--ink); }
+.tc-persist-btn.on {
+  border-color: var(--lilac);
+  background: rgba(var(--lilac-rgb), .16);
+  color: var(--lilac-deep, var(--lilac));
+  box-shadow: 0 0 10px rgba(var(--lilac-rgb), .22);
+}
 .talk-input { width: 100%; border: 0; outline: none; resize: none; background: none; font-size: 16.5px; line-height: 1.5; padding: 6px 0 8px; max-height: 220px; display: block; }
 .tc-row { display: flex; align-items: center; gap: 8px; }
 .talk-composer.mission .seg button[aria-pressed="true"] { color: var(--sun-deep); }

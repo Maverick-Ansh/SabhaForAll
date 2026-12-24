@@ -537,21 +537,23 @@ class TalkManager:
         if first and thread["title"].startswith("Talk with"):
             thread["title"] = short(content, 48)
         workflow_id = str(body.get("workflow_id") or "").strip()
+        persistent = bool(body.get("persistent", False))
+        thread["persistent"] = persistent
         raw_ids = body.get("agent_ids")
         agent_ids = [aid for aid in (raw_ids if isinstance(raw_ids, list) else []) if isinstance(aid, str) and aid in self.store.agents]
         assistant_id = new_id("msg")
         thread["busy"] = True
         self._updated(thread)
         if workflow_id:
-            self.tasks[thread_id] = asyncio.create_task(self._reply_workflow(thread_id, workflow_id, content))
-            return {"user": user, "assistant_id": None, "workflow_id": workflow_id}
+            self.tasks[thread_id] = asyncio.create_task(self._reply_workflow(thread_id, workflow_id, content, persistent=persistent))
+            return {"user": user, "assistant_id": None, "workflow_id": workflow_id, "persistent": persistent}
         if len(agent_ids) > 1:
-            self.tasks[thread_id] = asyncio.create_task(self._reply_multi(thread_id, agent_ids))
-            return {"user": user, "assistant_id": None, "agent_ids": agent_ids}
+            self.tasks[thread_id] = asyncio.create_task(self._reply_multi(thread_id, agent_ids, persistent=persistent))
+            return {"user": user, "assistant_id": None, "agent_ids": agent_ids, "persistent": persistent}
         if len(agent_ids) == 1:
             thread["agent_id"] = agent_ids[0]
-        self.tasks[thread_id] = asyncio.create_task(self._reply(thread_id, assistant_id))
-        return {"user": user, "assistant_id": assistant_id}
+        self.tasks[thread_id] = asyncio.create_task(self._reply(thread_id, assistant_id, persistent=persistent))
+        return {"user": user, "assistant_id": assistant_id, "persistent": persistent}
 
     def _system(self, thread: dict, agent: dict) -> str:
         """Blocking (builds the memory catalogue): call through asyncio.to_thread."""
@@ -596,7 +598,7 @@ class TalkManager:
             merged.pop(0)
         return [{"role": "system", "content": system}] + merged
 
-    async def _reply_one(self, thread: dict, agent: dict | None, msg_id: str, extra_system: str = "") -> None:
+    async def _reply_one(self, thread: dict, agent: dict | None, msg_id: str, extra_system: str = "", *, meta: dict | None = None) -> bool:
         thread_id = thread["id"]
         aid = agent["id"] if agent else thread.get("agent_id")
         model = self.store.models.get(agent.get("model_id")) if agent else None
@@ -663,81 +665,138 @@ class TalkManager:
                             agent_name=agent["name"] if agent else "",
                             agent_role=agent.get("role", "") if agent else "",
                             agent_hue=agent.get("hue", "") if agent else "",
-                            agent_avatar=agent.get("avatar", "") if agent else "")
+                            agent_avatar=agent.get("avatar", "") if agent else "",
+                            meta=meta)
+        return not bool(error) and not stopped
 
-    async def _reply(self, thread_id: str, msg_id: str) -> None:
+    async def _reply(self, thread_id: str, msg_id: str, *, persistent: bool = False) -> None:
         thread = self.store.threads.get(thread_id)
         if thread is None:
             return
         agent = self.store.agents.get(thread.get("agent_id"))
         try:
-            await self._reply_one(thread, agent, msg_id)
+            round_n = 1
+            cur_id = msg_id
+            while thread_id in self.store.threads:
+                extra = ""
+                if persistent:
+                    if round_n == 1:
+                        extra = (
+                            "PERSISTENT MODE (Round 1 — ∞ continuous until user clicks Stop): "
+                            "Begin a deep, thorough investigation of the user's request. Establish the core answer, "
+                            "architecture, equations, or code cleanly so subsequent rounds can push even deeper."
+                        )
+                    else:
+                        extra = (
+                            f"PERSISTENT MODE (Round {round_n} — ∞ continuous until user clicks Stop): "
+                            "Do NOT repeat what you already wrote. Audit your previous round critically: find edge cases, "
+                            "hidden failure modes, deeper proofs, tighter optimizations, concrete benchmarks/experiments, "
+                            "or unexplored hypotheses. Push your reasoning strictly further than the last round. "
+                            f"Start with a crisp heading `### Round {round_n} — ...`."
+                        )
+                ok = await self._reply_one(
+                    thread, agent, cur_id, extra_system=extra,
+                    meta={"persistent": True, "round": round_n} if persistent else None,
+                )
+                if not persistent or not ok:
+                    break
+                round_n += 1
+                cur_id = new_id("msg")
+                await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             pass
         finally:
             self.tasks.pop(thread_id, None)
             if thread_id in self.store.threads:
                 thread["busy"] = False
+                thread["persistent"] = False
                 self._updated(thread)
 
-    async def _reply_multi(self, thread_id: str, agent_ids: list[str]) -> None:
-        """Multi-agent Talk: each selected agent speaks in turn, building on the earlier agent's reply."""
+    async def _reply_multi(self, thread_id: str, agent_ids: list[str], *, persistent: bool = False) -> None:
+        """Multi-agent Talk: each selected agent speaks in turn; in Persistent Mode, keeps debating round after round until Stop."""
         thread = self.store.threads.get(thread_id)
         if thread is None:
             return
         names = [self.store.agents[a]["name"] for a in agent_ids if a in self.store.agents]
         try:
-            for idx, aid in enumerate(agent_ids):
-                agent = self.store.agents.get(aid)
-                if not agent or thread_id not in self.store.threads:
-                    continue
-                msg_id = new_id("msg")
-                extra = (f"MULTI-AGENT COUNCIL IN TALK: You are speaking alongside {', '.join(names)}. "
-                         f"Give your distinct perspective as {agent['name']} ({agent.get('role') or 'agent'}). "
-                         + ("Build on or respectfully challenge what earlier agents just said — don't repeat them." if idx > 0 else "Open clearly and concisely."))
-                await self._reply_one(thread, agent, msg_id, extra_system=extra)
+            round_n = 1
+            while thread_id in self.store.threads:
+                any_ok = False
+                for idx, aid in enumerate(agent_ids):
+                    agent = self.store.agents.get(aid)
+                    if not agent or thread_id not in self.store.threads:
+                        continue
+                    msg_id = new_id("msg")
+                    extra = (
+                        f"MULTI-AGENT COUNCIL IN TALK{f' (PERSISTENT ROUND {round_n} — ∞ until Stop)' if persistent else ''}: "
+                        f"You are speaking alongside {', '.join(names)}. "
+                        f"Give your distinct perspective as {agent['name']} ({agent.get('role') or 'agent'}). "
+                        + ("Build on, stress-test, or respectfully challenge what earlier agents just said — push deeper without repeating."
+                           if (idx > 0 or round_n > 1) else "Open clearly and concisely.")
+                    )
+                    ok = await self._reply_one(
+                        thread, agent, msg_id, extra_system=extra,
+                        meta={"persistent": True, "round": round_n} if persistent else None,
+                    )
+                    any_ok = any_ok or ok
+                if not persistent or not any_ok:
+                    break
+                round_n += 1
+                await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             pass
         finally:
             self.tasks.pop(thread_id, None)
             if thread_id in self.store.threads:
                 thread["busy"] = False
+                thread["persistent"] = False
                 self._updated(thread)
 
-    async def _reply_workflow(self, thread_id: str, workflow_id: str, prompt: str) -> None:
+    async def _reply_workflow(self, thread_id: str, workflow_id: str, prompt: str, *, persistent: bool = False) -> None:
         """Run a Nirmana MakeYourWorkFlow live inside Talk, recording every agent turn as Talk messages."""
         thread = self.store.threads.get(thread_id)
         if thread is None:
             return
         try:
             wf_engine = self.hub.nirmana.workflows
-            run = wf_engine.start_run({"workflow_id": workflow_id, "input": prompt})
-            rid = run["id"]
-            seen_turns = 0
-            while True:
-                cur = wf_engine.runs.get(rid)
-                if cur is None:
+            cycle = 1
+            cur_prompt = prompt
+            while thread_id in self.store.threads:
+                run = wf_engine.start_run({"workflow_id": workflow_id, "input": cur_prompt})
+                rid = run["id"]
+                seen_turns = 0
+                last_out = ""
+                while True:
+                    cur = wf_engine.runs.get(rid)
+                    if cur is None:
+                        break
+                    turns = cur.get("transcript") or []
+                    while seen_turns < len(turns):
+                        t = turns[seen_turns]
+                        seen_turns += 1
+                        msg_id = new_id("msg")
+                        last_out = t.get("output") or last_out
+                        self.append(
+                            thread, "assistant", t.get("output") or "", msg_id=msg_id,
+                            agent_name=t.get("name") or "Agent",
+                            agent_role=t.get("role") or "",
+                            agent_hue=t.get("hue") or "lilac",
+                            agent_avatar="crown" if t.get("role") in ("Judge", "Drafter", "Architect") else "knight",
+                            meta={"workflow": cur.get("workflow_name"), "round": t.get("round"), "cycle": cycle,
+                                  "persistent": persistent, "model": t.get("model"), "approved": t.get("approved"), "ms": t.get("ms")},
+                        )
+                        self.bus.emit("chat.done", {"message_id": msg_id}, thread_id=thread_id, ephemeral=True)
+                    if cur.get("status") != "running":
+                        if cur.get("status") == "failed" and cur.get("error"):
+                            self.append(thread, "system", f"Workflow stopped: {cur['error']}")
+                            return
+                        break
+                    await asyncio.sleep(0.25)
+                if not persistent:
                     break
-                turns = cur.get("transcript") or []
-                while seen_turns < len(turns):
-                    t = turns[seen_turns]
-                    seen_turns += 1
-                    msg_id = new_id("msg")
-                    self.append(
-                        thread, "assistant", t.get("output") or "", msg_id=msg_id,
-                        agent_name=t.get("name") or "Agent",
-                        agent_role=t.get("role") or "",
-                        agent_hue=t.get("hue") or "lilac",
-                        agent_avatar="crown" if t.get("role") in ("Judge", "Drafter", "Architect") else "knight",
-                        meta={"workflow": cur.get("workflow_name"), "round": t.get("round"),
-                              "model": t.get("model"), "approved": t.get("approved"), "ms": t.get("ms")},
-                    )
-                    self.bus.emit("chat.done", {"message_id": msg_id}, thread_id=thread_id, ephemeral=True)
-                if cur.get("status") != "running":
-                    if cur.get("status") == "failed" and cur.get("error"):
-                        self.append(thread, "system", f"Workflow stopped: {cur['error']}")
-                    break
-                await asyncio.sleep(0.25)
+                cycle += 1
+                cur_prompt = f"Original goal:\n{prompt}\n\nPrevious cycle ({cycle - 1}) outcome:\n{last_out[:3000]}\n\nPush strictly deeper, fix remaining gaps, and advance the work further (Cycle {cycle})."
+                await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -748,6 +807,7 @@ class TalkManager:
             self.tasks.pop(thread_id, None)
             if thread_id in self.store.threads:
                 thread["busy"] = False
+                thread["persistent"] = False
                 self._updated(thread)
 
     async def _converse(self, thread: dict, model: dict, msgs: list[dict], piece, on_step, steps: list, text_parts: list) -> None:

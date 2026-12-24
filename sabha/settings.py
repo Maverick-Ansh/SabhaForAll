@@ -26,7 +26,7 @@ PROFILE_FIELDS = {"name": 60, "about": 240}  # the profile: plain text, shown ba
 GIT_REPO = re.compile(r"^(?:https://github\.com/)?([A-Za-z0-9][A-Za-z0-9._\-]*)/([A-Za-z0-9._\-]+?)(?:\.git)?/?$")
 ARXIV_ID = re.compile(r"(?<![\d.])(\d{4}\.\d{4,5})(?:v\d+)?(?![\d])")
 TASTE_MAX, TOPIC_MAX, LOVES_MAX = 6000, 3000, 30
-RUN_MODES = ("instant", "continuous")  # instant: one short pass (~20 min); continuous: hours of work in waves
+RUN_MODES = ("instant", "continuous", "persistent")  # instant (~20 min); continuous (N hours in waves); persistent (∞ until Stop)
 
 
 def _read(path: Path) -> dict:
@@ -214,7 +214,7 @@ class Taste:
             cur["hours"] = 0.0 if h <= 0 else min(max(h, 0.25), 12.0)
         if "mode" in body:
             if body["mode"] not in RUN_MODES:
-                raise ApiError(400, "mode must be instant or continuous")
+                raise ApiError(400, "mode must be instant, continuous, or persistent")
             cur["mode"] = body["mode"]
         if "wave_min" in body:  # 0 = automatic
             try:

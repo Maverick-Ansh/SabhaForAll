@@ -92,6 +92,16 @@
 .bf-run-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .bf-run-badges span { font: 600 9.5px/1 var(--f-mono); padding: 3px 6px; border-radius: 99px; }
 .bf-b-live { background: var(--mint-soft); color: var(--mint-deep); }
+.bf-b-persist { background: rgba(var(--lilac-rgb), .2); color: var(--lilac-deep, var(--lilac)); }
+.bf-persist-lbl {
+  padding: 4px 10px; border-radius: 99px; border: 1px solid var(--line);
+  background: var(--card-strong); font-weight: 600; transition: all .15s;
+}
+.bf-persist-lbl.on {
+  border-color: var(--lilac);
+  background: rgba(var(--lilac-rgb), .18);
+  color: var(--lilac-deep, var(--lilac));
+}
 .bf-b-demo { background: var(--lilac-soft); color: var(--lilac-deep); }
 .bf-b-disc.hi { background: var(--coral-soft); color: var(--coral-deep); }
 .bf-b-disc.med { background: var(--sun-soft); color: var(--sun-deep); }

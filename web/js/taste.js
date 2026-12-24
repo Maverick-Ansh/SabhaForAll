@@ -30,15 +30,20 @@ export function createTaste({ onChange } = {}) {
   const lovesIn = h('textarea.textarea.mono', { rows: 2, placeholder: 'arXiv ids or links, one per line (read first, as examples of good work)', 'aria-label': 'Papers you love' });
   const topicIn = h('textarea.textarea', { rows: 2, placeholder: 'The question for this run. Example: Which world-model designs actually help a policy plan, and what evidence is solid?', 'aria-label': 'The question for this run' });
   let mode = 'continuous';
-  const modeBtns = [['instant', 'Instant', 'one pass, about 20 minutes'], ['continuous', 'Continuous', 'hours of work in waves']].map(([k, label, sub]) =>
+  const modeBtns = [
+    ['instant', 'Instant', 'one pass, about 20 minutes'],
+    ['continuous', 'Continuous', 'hours of work in waves'],
+    ['persistent', '∞ Persistent', 'runs continuously until you press Stop'],
+  ].map(([k, label, sub]) =>
     h('button.t-mode', { type: 'button', 'aria-pressed': 'false', 'data-mode': k, onclick: () => { mode = k; paintMode(); saveTaste(); } },
       h('span.t-mode-l', null, label), h('span.t-mode-s', null, sub)));
   const modeSeg = h('div.t-modes', { role: 'radiogroup', 'aria-label': 'How long the agents work' }, modeBtns);
   const waveIn = h('select.select', { 'aria-label': 'Minutes per wave' },
     [[0, 'automatic'], [10, '10 min'], [15, '15 min'], [20, '20 min'], [30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min']].map(([v, t]) => h('option', { value: String(v) }, t)));
   const dial = createTimeDial({ hours: 4, wave: () => waveIn.value, onChange: () => { paintMode(); saveTaste(); } });
+  const dialField = h('div.field', null, h('span.micro', null, 'how long', h('span.dim', null, ' · any length from 15 min to 12 h; a Kaggle session lasts 12 h at most')), dial.el);
   const contRow = h('div.t-cont', null,
-    h('div.field', null, h('span.micro', null, 'how long', h('span.dim', null, ' · any length from 15 min to 12 h; a Kaggle session lasts 12 h at most')), dial.el),
+    dialField,
     h('label.field.t-wave', null, h('span.micro', null, 'minutes per wave', h('span.dim', null, ' · after each wave: chapter, compact, forget, re-plan')), waveIn));
   waveIn.addEventListener('change', () => dial.refresh());
   const modeNote = h('p.t-mode-note.dim');
@@ -62,14 +67,17 @@ export function createTaste({ onChange } = {}) {
     h('div.t-foot', null, saveNote, h('span.spacer'), startBtn));
   function paintMode() {
     modeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
-    contRow.hidden = mode !== 'continuous';
+    contRow.hidden = mode === 'instant';
+    dialField.hidden = mode === 'persistent';
     const hrs = dial.hours;
     setText(modeNote, mode === 'instant'
       ? 'Instant: the agents plan two or three tracks, read what fits in about 20 minutes and write the answer.'
-      : `Continuous: the agents work ${hrs ? 'for ' + fmtLen(hrs * 60) : 'until the session ends'}. All along they keep a lab notebook: every paper `
-        + 'they read and a note after each batch. Each wave closes with a chapter, then they compact what they know, clear their context and re-plan. '
-        + 'At the end the notebook is refined into the finished report: the answer, key findings, a comparison table, experiments to run and every paper.');
-    setText(startBtn.lastChild, mode === 'instant' ? 'Start instant research' : 'Start continuous research');
+      : mode === 'persistent'
+        ? '∞ Persistent: the agents keep researching wave after wave indefinitely (read → chapter → compact → re-plan new open questions) until you explicitly press Stop or Finish now.'
+        : `Continuous: the agents work ${hrs ? 'for ' + fmtLen(hrs * 60) : 'until the session ends'}. All along they keep a lab notebook: every paper `
+          + 'they read and a note after each batch. Each wave closes with a chapter, then they compact what they know, clear their context and re-plan. '
+          + 'At the end the notebook is refined into the finished report: the answer, key findings, a comparison table, experiments to run and every paper.');
+    setText(startBtn.lastChild, mode === 'instant' ? 'Start instant research' : mode === 'persistent' ? 'Start ∞ persistent research' : 'Start continuous research');
   }
   const toggleBtn = h('button.btn.ghost.sm', { onclick: () => { open = !open; paint(); } });
   const headTitle = h('h2.r-h2', null, 'Your research');
@@ -83,7 +91,7 @@ export function createTaste({ onChange } = {}) {
       tasteIn.value = t.taste || ''; topicIn.value = t.topic || ''; lovesIn.value = (t.loves || []).join('\n');
       waveIn.value = String([0, 10, 15, 20, 30, 45, 60, 90].includes(Number(t.wave_min)) ? Number(t.wave_min) : 0);
       dial.hours = Number.isFinite(Number(t.hours)) ? Number(t.hours) : 4;
-      mode = t.mode === 'instant' ? 'instant' : 'continuous';
+      mode = t.mode === 'instant' ? 'instant' : (t.mode === 'persistent' ? 'persistent' : 'continuous');
       paintMode();
       paintKey(s);
       [tasteIn, lovesIn, topicIn].forEach((x) => x.dispatchEvent(new Event('input')));
@@ -113,7 +121,9 @@ export function createTaste({ onChange } = {}) {
     startBtn.disabled = true;
     try {
       const r = await post('/api/research/start', body());
-      const how = r.mode === 'instant' ? 'instant, about 20 min' : r.wave_min ? `${fmtLen(Number(r.hours) * 60)} in ${r.wave_min}-minute waves` : fmtLen(Number(r.hours) * 60);
+      const how = r.mode === 'instant' ? 'instant, about 20 min'
+        : r.mode === 'persistent' ? `∞ persistent (${r.wave_min || 20}-min waves until Stop)`
+        : r.wave_min ? `${fmtLen(Number(r.hours) * 60)} in ${r.wave_min}-minute waves` : fmtLen(Number(r.hours) * 60);
       toast('Research started', { sub: `${r.title || r.mission} · ${how}${r.note ? ' · ' + r.note : ''}. The agents plan first, then read.`, tone: 'mint', timeout: 6000 });
       open = false;
       onChange && onChange();
@@ -159,8 +169,9 @@ export function createTaste({ onChange } = {}) {
       const now = Date.now() / 1000;
       const w = (d.mission && d.mission.waves) || {};
       const waveBit = w.on ? ` · wave ${w.n}${w.closed ? ' (last)' : ''}` : run.mode === 'instant' ? ' · instant' : '';
+      const endBit = run.mode === 'persistent' ? ' · ∞ running until you press Stop' : ` · ends in about ${fmtDur(Math.max(run.until - now, 0), true)}`;
       setText(runSub, running
-        ? `started ${fmtAgo(run.started)}${waveBit} · ends in about ${fmtDur(Math.max(run.until - now, 0), true)}${run.git_sync ? ' · git sync on' : ' · results stay on the box: download them'}${run.mock ? ' · demo' : ''}`
+        ? `started ${fmtAgo(run.started)}${waveBit}${endBit}${run.git_sync ? ' · git sync on' : ' · results stay on the box: download them'}${run.mock ? ' · demo' : ''}`
         : `${run.how || 'ended'} ${run.ended ? fmtAgo(run.ended) : ''} · download the results before the session ends`);
       finishBtn.hidden = stopBtn.hidden = !running;
     }

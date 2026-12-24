@@ -667,6 +667,7 @@ class Arena:
             "dream": body.get("dream", True),
             "swm_policy": swm_policy,
             "auto_sculpt": bool(body.get("auto_sculpt", True)),
+            "persistent": bool(body.get("persistent", False)),
             "analyzed": False,
             "status": "running",
         }
