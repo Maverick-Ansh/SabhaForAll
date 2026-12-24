@@ -297,20 +297,23 @@ def plan_for(m: dict, gpus: list[dict], share: float = 1.0, ctx_want: int = 3276
         w = m["weights_gib"] / tp
         overhead = 1.5 + 0.015 * w + (0.4 if tp > 1 else 0)  # activations + CUDA graphs, roughly flat in model size
         free = mem * util - w - overhead
-        kv_tok = m.get("kv_kib", 64) / tp / (1024 * 1024)  # GiB per token on each GPU
-        ctx = min(ctx_want, m.get("max_ctx", 32768))
+        # Ada Lovelace / Hopper+ (SM >= 89: L4, L40, H100, Blackwell) natively support FP8 KV cache -> 2x KV capacity!
+        fp8_kv = sm >= 89
+        kv_tok = (m.get("kv_kib", 64) * (0.5 if fp8_kv else 1.0)) / tp / (1024 * 1024)  # GiB per token on each GPU
+        ctx = min(ctx_want, max(ctx_want, m.get("max_ctx", 32768)) if ctx_want > 32768 else m.get("max_ctx", 32768))
         while ctx > 8192 and free < kv_tok * ctx * 1.5:
             ctx //= 2
         if free <= 0 or free < kv_tok * ctx * 1.05:
             verdict = "no"
-        elif free >= kv_tok * ctx * 1.85 and ctx >= min(ctx_want, m.get("max_ctx", 32768)):
+        elif free >= kv_tok * ctx * 1.85 and ctx >= ctx_want:
             verdict = "yes"
         else:
             verdict = "tight"
         p = {"fits": verdict, "tp": tp, "gpus": [g["index"] for g in use], "util": util, "ctx": int(ctx),
+             "kv_dtype": "fp8" if fp8_kv else "",
              "free_gib": round(free, 1), "per_gpu_gib": round(w, 1),
              "why": (f"{m['weights_gib']:.0f} GB of weights" + (f" over {tp} GPUs" if tp > 1 else "") +
-                     f", {max(free, 0):.0f} GB left for the context on each GPU")}
+                     f", {max(free, 0):.0f} GB left for {'FP8 ' if fp8_kv else ''}KV cache on each GPU")}
         rank = {"yes": 2, "tight": 1, "no": 0}[verdict]
         if best is None or rank > best[0] or (rank == best[0] and rank > 0 and tp < best[1]["tp"]):
             best = (rank, p)
@@ -377,22 +380,27 @@ def presets(gpus: list[dict], host: dict | None = None) -> list[dict]:
         if sm >= 80:
             lay("gpt-oss 20B", "OpenAI's open 20B model serves every role", [("deep", "openai/gpt-oss-20b", [gpus[0]["index"]], 1.0)])
     elif mem >= 20:  # Colab L4 (22.5 GB) / A10G 24 GB
-        lay("Architect 14B (default)", "Qwen3 14B (4-bit) with full 32k context & ~10 GB KV headroom: sharp reasoning & coding that uses the L4's 22.5 GB",
+        _yarn_64k = json.dumps({"rope_parameters": {"rope_type": "yarn", "factor": 2.0, "original_max_position_embeddings": 32768, "rope_theta": 1000000}})
+        lay("Architect 14B (default)", "Qwen3 14B (4-bit) with FP8 KV cache (2x capacity) & 32k context (~10 GB KV headroom on L4)",
             [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0)])
-        lay("Qwen3 30B-A3B MoE", "Qwen3 30B-A3B (4-bit GPTQ): 30B total knowledge with 3B active speed on one L4 (16k context)",
+        lay("Architect 14B · 64k Long-Ctx", "Qwen3 14B (4-bit) + FP8 KV + YaRN 2x + 12 GB RAM KV offload: full 64k context on one L4",
+            [("deep", "Qwen/Qwen3-14B-AWQ", [gpus[0]["index"]], 1.0, {"ctx_want": 65536, "hf_overrides": _yarn_64k, "kv_offload_gb": 12})])
+        lay("Qwen3.5 9B · 128k Ultra-Ctx", "Qwen3.5 9B (4-bit) hybrid DeltaNet + FP8 KV + 12 GB RAM offload: 128k native context (only ~2 GB KV!)",
+            [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 1.0, {"ctx_want": 131072, "kv_offload_gb": 12})])
+        lay("Qwen3 30B-A3B MoE", "Qwen3 30B-A3B (4-bit GPTQ) + FP8 KV: 30B total knowledge with 3B active speed on one L4 (32k context)",
             [("deep", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", [gpus[0]["index"]], 1.0)])
-        lay("Qwen3 Coder 30B-A3B", "Qwen3 Coder 30B-A3B (4-bit AWQ): dedicated 30B MoE code specialist on one L4",
+        lay("Qwen3 Coder 30B-A3B", "Qwen3 Coder 30B-A3B (4-bit AWQ) + FP8 KV: dedicated 30B MoE code specialist on one L4",
             [("deep", "cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", [gpus[0]["index"]], 1.0)])
-        lay("Qwen3 30B-A3B 2507", "Qwen3 30B-A3B Instruct 2507 (4-bit AWQ): upgraded 30B MoE on one L4",
+        lay("Qwen3 30B-A3B 2507", "Qwen3 30B-A3B Instruct 2507 (4-bit AWQ) + FP8 KV: upgraded 30B MoE on one L4",
             [("deep", "cyankiwi/Qwen3-30B-A3B-Instruct-2507-AWQ-4bit", [gpus[0]["index"]], 1.0)])
-        lay("Mistral Small 24B", "Mistral Small 24B (4-bit AWQ): strong 24B dense model with ~5.7 GB KV headroom on L4",
+        lay("Mistral Small 24B", "Mistral Small 24B (4-bit AWQ) + FP8 KV: strong 24B dense model with 32k context on L4",
             [("deep", "stelterlab/Mistral-Small-24B-Instruct-2501-AWQ", [gpus[0]["index"]], 1.0)])
         lay("Dual 9B + 4B (Parallel)", "Qwen3.5 9B (4-bit) deep + Qwen3.5 4B (4-bit) reader running side-by-side on one L4: fast Codex + instant doubts",
             [("deep", "cyankiwi/Qwen3.5-9B-AWQ-4bit", [gpus[0]["index"]], 0.62), ("reader", "cyankiwi/Qwen3.5-4B-AWQ-4bit", [gpus[0]["index"]], 0.36)])
         if sm >= 80:
             lay("gpt-oss 20B", "OpenAI's open 20B model (MXFP4) serves every role: an L4 runs it natively",
                 [("deep", "openai/gpt-oss-20b", [gpus[0]["index"]], 1.0)])
-        lay("Coder 14B", "Qwen2.5 Coder 14B (4-bit) with 32k context: dedicated dense code specialist",
+        lay("Coder 14B", "Qwen2.5 Coder 14B (4-bit) + FP8 KV with 32k context: dedicated dense code specialist",
             [("deep", "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ", [gpus[0]["index"]], 1.0)])
         lay("Full 9B", "Qwen3.5 9B in full FP16/BF16 precision (zero quantization loss)",
             [("deep", "Qwen/Qwen3.5-9B", [gpus[0]["index"]], 1.0)])
@@ -412,10 +420,17 @@ def presets(gpus: list[dict], host: dict | None = None) -> list[dict]:
     by_index = {g["index"]: g for g in gpus}
     for p in out:
         servers = []
-        for role, hf, idx, share in p["servers"]:
+        for item in p["servers"]:
+            role, hf, idx, share = item[:4]
+            opts = item[4] if len(item) > 4 else {}
             m = entry(hf)
-            plan = plan_for(m, [by_index[i] for i in idx], share)
-            servers.append(server(role, m, plan, gpus))
+            plan = plan_for(m, [by_index[i] for i in idx], share, ctx_want=int(opts.get("ctx_want", 32768)))
+            srv = server(role, m, plan, gpus)
+            if opts.get("hf_overrides"):
+                srv["hf_overrides"] = opts["hf_overrides"]
+            if opts.get("kv_offload_gb"):
+                srv["kv_offload_gb"] = int(opts["kv_offload_gb"])
+            servers.append(srv)
         p["servers"] = servers
         p["fits"] = _worst(p)
         p["engine"] = "vllm"
@@ -642,7 +657,9 @@ def server(role: str, m: dict, plan: dict, gpus: list[dict]) -> dict:
     return {"role": role, "engine": "vllm", "hf": m["hf"], "name": f"{m['label']} ({role})", "label": m["label"], "family": m.get("family"),
             "gpus": plan.get("gpus") or [], "tp": plan.get("tp", 1), "port": PORTS.get(role, 8003),
             "util": plan.get("util", 0.9), "ctx": plan.get("ctx", 16384), "seqs": 8 if plan.get("ctx", 0) >= 16384 else 6,
-            "dtype": "float16" if sm < 80 else "auto", "tool_parser": fam["tool_parser"],
+            "dtype": "float16" if sm < 80 else "auto", "kv_dtype": plan.get("kv_dtype", ""),
+            "hf_overrides": plan.get("hf_overrides", ""), "kv_offload_gb": int(plan.get("kv_offload_gb") or 0),
+            "tool_parser": fam["tool_parser"],
             "reasoning_parser": fam["reasoning_parser"], "mm": fam["mm"], "no_think": fam["no_think"],
             "weights_gib": m["weights_gib"], "fits": plan.get("fits", "no"), "why": plan.get("why", "")}
 

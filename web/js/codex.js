@@ -714,12 +714,17 @@ export function createCodex() {
         row.appendChild(inEl);
         requestAnimationFrame(() => { inEl.focus(); inEl.select(); });
       };
-      const renameBtn = h('button.cx-jrename', {
-        type: 'button',
+      const dotRenameBtn = h('span', {
+        class: 'cx-dot-edit',
+        role: 'button',
+        tabindex: '0',
         title: `Rename "${j.title}"`,
         'aria-label': `Rename ${j.title}`,
         onclick: startRename,
-      }, icon('pen', 11));
+        onkeydown: (ke) => { if (ke.key === 'Enter' || ke.key === ' ') { ke.preventDefault(); startRename(ke); } },
+      },
+        h('span', { class: 'cx-dot ' + (j.status || '') }),
+        h('span.cx-dot-pen', null, icon('pen', 11)));
       const delBtn = h('button.cx-jdel', {
         title: `Delete "${j.title}"`,
         onclick: async (e) => {
@@ -744,11 +749,10 @@ export function createCodex() {
           onclick: () => { loadJob(j.id); if (narrow()) setRail(false); },
           ondblclick: startRename,
         },
-        h('span', { class: 'cx-dot ' + (j.status || '') }),
+        dotRenameBtn,
         h('div.cx-jbody', null,
           h('div.cx-jname', null, j.title),
           h('div.cx-jmeta.mono', null, j.source_type === 'repo' ? 'repo · ' + meta : meta))),
-        renameBtn,
         delBtn);
       jobsBar.appendChild(row);
     }

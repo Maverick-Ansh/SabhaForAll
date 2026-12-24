@@ -2445,27 +2445,55 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
   .cx-ask-rz, .cx-ask-grip { display: none; }
 }
 
-/* ---------- Sidebar rename button & inline editor ---------- */
-.cx-jrename {
-  flex: none;
-  border: 0;
-  background: none;
-  color: var(--ink-3);
-  height: 26px;
-  min-width: 24px;
-  padding: 0 5px;
-  border-radius: 8px;
+/* ---------- Sidebar hover-pencil on status dot & inline editor ---------- */
+.cx-dot-edit {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  margin-left: -4px;
+  border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   cursor: pointer;
-  opacity: .42;
-  transition: opacity .12s, background .12s, color .12s;
+  transition: background .12s, color .12s;
 }
-.cx-job-row:hover .cx-jrename,
-.cx-job-row.active .cx-jrename,
-.cx-jrename:focus { opacity: 1; }
-.cx-jrename:hover { background: var(--wash); color: var(--sky); }
+.cx-dot-edit .cx-dot {
+  transition: opacity .12s ease, transform .12s ease;
+}
+.cx-dot-edit .cx-dot-pen {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: scale(.78);
+  color: var(--sky);
+  transition: opacity .12s ease, transform .12s ease;
+}
+.cx-job-chip.active .cx-dot-edit .cx-dot-pen {
+  color: var(--on-accent);
+}
+.cx-dot-edit:hover,
+.cx-dot-edit:focus-visible {
+  background: color-mix(in srgb, var(--sky) 16%, transparent);
+  outline: none;
+}
+.cx-job-chip.active .cx-dot-edit:hover {
+  background: rgba(255, 255, 255, .18);
+}
+.cx-dot-edit:hover .cx-dot,
+.cx-dot-edit:focus-visible .cx-dot {
+  opacity: 0;
+  transform: scale(.5);
+}
+.cx-dot-edit:hover .cx-dot-pen,
+.cx-dot-edit:focus-visible .cx-dot-pen {
+  opacity: 1;
+  transform: scale(1);
+}
 .cx-jrename-in {
   width: 100%;
   box-sizing: border-box;

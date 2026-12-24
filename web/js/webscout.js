@@ -14,6 +14,8 @@ import { md } from './md.js';
 import { toast } from './notify.js';
 
 const SIDE_KEY = 'sabha.webscout.rail';
+const ACTIVE_KEY = 'sabha.webscout.active';
+const DRAFT_KEY = 'sabha.webscout.draft';
 
 const MODE_LABELS = {
   shopping: 'Price Scout',
@@ -182,8 +184,13 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
   const qInput = h('input.ws-q', {
     placeholder: 'Search best prices, compare products, or deep-research anything…',
     'aria-label': 'Web Scout query',
+    oninput: () => { try { sessionStorage.setItem(DRAFT_KEY, qInput.value); } catch {} },
     onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); runSearch(); } },
   });
+  try {
+    const savedDraft = sessionStorage.getItem(DRAFT_KEY);
+    if (savedDraft) qInput.value = savedDraft;
+  } catch {}
   const modeSel = h('select.ws-sel', { 'aria-label': 'Search mode' },
     h('option', { value: '' }, 'Auto'),
     h('option', { value: 'shopping' }, 'Best Price'),
@@ -223,7 +230,11 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       cloud = res.cloud || {};
       railOpenCount.textContent = String(runs.length);
       paintRail();
-      if (autoOpenFirst && !activeId && runs.length) {
+      let savedId = null;
+      try { savedId = localStorage.getItem(ACTIVE_KEY); } catch {}
+      if (!activeId && savedId && runs.some((r) => r.id === savedId)) {
+        await openRun(savedId);
+      } else if (autoOpenFirst && !activeId && runs.length) {
         await openRun(runs[0].id);
       } else if (!activeRec) {
         paintStage();
@@ -255,6 +266,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
   async function openRun(id) {
     if (!id) return;
     activeId = id;
+    try { localStorage.setItem(ACTIVE_KEY, id); } catch {}
     closeDrawer();
     paintRail();
     stage.replaceChildren(h('div.ws-loading', null, h('span.ws-spin'), 'Loading saved search…'));
@@ -318,6 +330,7 @@ export function createWebScout({ onTurnIntoWatch } = {}) {
       });
       activeRec = rec;
       activeId = rec.id;
+      try { localStorage.setItem(ACTIVE_KEY, rec.id); sessionStorage.removeItem(DRAFT_KEY); } catch {}
       guideStep = 0;
       qInput.value = '';
       await loadList({ autoOpenFirst: false });

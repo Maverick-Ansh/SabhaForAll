@@ -392,10 +392,12 @@ def _as_model(srv: dict) -> dict:
     m = {"role": srv["role"], "engine": srv.get("engine") or "vllm", "name": srv.get("name") or f"{srv.get('label') or srv['hf']} ({srv['role']})", "hf": srv["hf"],
          "gpu": ",".join(map(str, gp)), "gpus": gp, "tp": int(srv.get("tp") or len(gp)), "port": int(srv.get("port") or catalog.PORTS.get(srv["role"], 8003)),
          "util": f"{float(srv.get('util') or 0.9):.2f}", "ctx": int(srv.get("ctx") or 32768), "seqs": int(srv.get("seqs") or 8),
-         "dtype": srv.get("dtype") or "float16", "tool_parser": srv.get("tool_parser", "qwen3_xml"),
+         "dtype": srv.get("dtype") or "float16", "kv_dtype": srv.get("kv_dtype") or "",
+         "hf_overrides": srv.get("hf_overrides") or "", "kv_offload_gb": int(srv.get("kv_offload_gb") or 0),
+         "tool_parser": srv.get("tool_parser", "qwen3_xml"),
          "reasoning_parser": srv.get("reasoning_parser", "qwen3"), "mm": bool(srv.get("mm", True)),
          "no_think": bool(srv.get("no_think", True)), "label": srv.get("label") or srv["hf"].split("/")[-1]}
-    m["sig"] = "|".join(str(m[k]) for k in ("engine", "hf", "gpu", "tp", "util", "ctx", "seqs", "dtype", "tool_parser", "reasoning_parser", "mm"))
+    m["sig"] = "|".join(str(m[k]) for k in ("engine", "hf", "gpu", "tp", "util", "ctx", "seqs", "dtype", "kv_dtype", "hf_overrides", "kv_offload_gb", "tool_parser", "reasoning_parser", "mm"))
     return m
 
 
@@ -1096,7 +1098,10 @@ def start_server(m: dict) -> None:
         return
     env = box_env()
     env.update(SABHA_TOOL_PARSER=m.get("tool_parser") or "", SABHA_REASONING_PARSER=m.get("reasoning_parser") or "",
-               SABHA_MM="1" if m.get("mm") else "0", SABHA_DTYPE=m.get("dtype") or "float16", SABHA_TP=str(m.get("tp") or 1))
+               SABHA_MM="1" if m.get("mm") else "0", SABHA_DTYPE=m.get("dtype") or "float16", SABHA_TP=str(m.get("tp") or 1),
+               SABHA_KV_DTYPE=str(m.get("kv_dtype") or ""),
+               SABHA_HF_OVERRIDES=str(m.get("hf_overrides") or ""),
+               SABHA_KV_OFFLOAD_GB=str(int(m.get("kv_offload_gb") or 0)))
     spawn(["bash", os.path.join(APP, "sabha", "research", "serve.sh"), role, str(m["gpu"]), str(m["port"]), m["hf"],
            m["util"], str(m["ctx"]), str(m["seqs"])], os.path.join(LOGS, f"{role}.serve.log"), env=env)
 

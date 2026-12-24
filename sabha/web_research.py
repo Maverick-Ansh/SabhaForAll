@@ -463,6 +463,7 @@ class WebResearchManager:
             if save:
                 self._save(rec)
                 self.runs[rec["id"]] = rec
+                self._cloud_mirror(rec)
             return rec
 
         # Stage 0: Front-Head Intent & Source Routing + Orthogonal Query Decomposition

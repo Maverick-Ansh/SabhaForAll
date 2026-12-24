@@ -662,12 +662,28 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     if (!query) return true;
     return `${b.id} ${b.title} ${b.core_purpose || ''} ${b.codebase_role || ''} ${b.cell_label}`.toLowerCase().includes(query);
   }
-  function focusState() {
-    // returns {lit: Set|null, edges: Set|null} — click-only focus (hover never dims adjacent cells)
-    if (askHits) {
-      const lit = new Set(askHits.keys());
-      return { lit, edges: new Set(rels.filter((r) => lit.has(r.from) && lit.has(r.to))) };
+  function zoomToBlock(id, { instant = false } = {}) {
+    const p = disp.get(id) || target(id);
+    if (!p) return;
+    spotlight = { kind: 'block', id, until: performance.now() + 2800 };
+    // Frame the clicked block up close (~1.05x zoom) offset slightly left of the inspector drawer
+    const padX = CW * 0.9;
+    const padY = CH * 1.4;
+    const inspShift = !insp.hidden && W > 680 ? 150 : 0;
+    const zTarget = clamp(Math.min((W - inspShift - 60) / (CW + padX * 2), (H - 80) / (CH + padY * 2)), 0.85, 1.35);
+    const cx = p.x + CW / 2 + (inspShift / 2) / zTarget;
+    const cy = p.y + CH / 2;
+    if (instant) {
+      cam = { x: cx, y: cy, z: zTarget };
+      fly = null; goal = null; vel = null; userMoved = true; dirty = true;
+    } else {
+      fly = { from: { ...cam }, to: { x: cx, y: cy, z: zTarget }, t0: performance.now(), dur: 460 };
+      goal = null; vel = null; userMoved = true; dirty = true;
     }
+  }
+
+  function focusState() {
+    // returns {lit: Set|null, edges: Set|null} — explicit user click (selected) ALWAYS takes priority over askHits
     const f = selected;
     if (f && f.kind === 'block') {
       const lit = new Set([f.id]);
@@ -687,6 +703,10 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
         if (own.has(r.from) || own.has(r.to)) { edges.add(r); lit.add(r.from); lit.add(r.to); }
       }
       return { lit, edges, own };
+    }
+    if (askHits) {
+      const lit = new Set(askHits.keys());
+      return { lit, edges: new Set(rels.filter((r) => lit.has(r.from) && lit.has(r.to))) };
     }
     if (marksOnly) {
       const lit = markedBlockIdSet();
@@ -1395,7 +1415,7 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
     const marked = isBlockMarked(id);
     const mainBtn = h('button', {
       class: 'se-chip' + (done ? ' is-done' : ''),
-      onclick: () => { select({ kind: 'block', id }); fitBlocks(neighbors(id)); },
+      onclick: () => { select({ kind: 'block', id }); zoomToBlock(id); },
     }, done ? h('span.se-chip-chk', { title: 'Done' }, icon('check', 10)) : h('i', { style: { background: col } }), h('b', null, b.id), h('span', null, b.title), extra ? h('em', null, extra) : null);
     if (!onToggleMark) return mainBtn;
     const bmBtn = h('button', {
@@ -1586,9 +1606,9 @@ export function createConstellation({ art, search = '', initialFocus = null, onJ
             h('div.se-hit-row', null,
               h('button.se-chip.hit', {
                 onclick: () => {
-                  // Inspect block while keeping lastAsk alive so user can click "← Answer" anytime!
+                  // Zoom right up close to the clicked block while keeping lastAsk alive for "← Answer"!
                   select({ kind: 'block', id: x.id });
-                  fitBlocks(neighbors(x.id));
+                  zoomToBlock(x.id);
                 },
               }, h('span.se-rank', null, String(i + 1)), h('b', null, x.id), h('span', null, x.title)),
               onToggleMark ? h('button', {

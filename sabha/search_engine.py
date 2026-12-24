@@ -106,10 +106,9 @@ INTENTS = (
 )
 
 _SHOPPING_RX = re.compile(
-    r"\b(price|prices|cheapest|best\s+deal|deals?|buy|discount|coupon|offer|offers|cost|budget|"
-    r"under\s*(?:₹|\$|rs\.?|inr|usd)?\s*\d|amazon|flipkart|croma|bestbuy|walmart|macbook|iphone|"
-    r"laptop|headphones?|monitor|gpu|rtx|flight|hotel|apartment|rent|compare\s+prices?|in\s+stock|"
-    r"boiler|stopwatch|watch|earbuds|phone|tablet|keyboard|mouse|ssd|ram|chair|desk)\b",
+    r"\b(price|prices|cheapest|best\s+deal|deals?|buy|buying|discount|coupon|offer|offers|cost|budget|"
+    r"under\s*(?:₹|\$|rs\.?|inr|usd)?\s*\d|amazon(?:\.in|\.com)?|flipkart|croma|bestbuy|walmart|"
+    r"compare\s+prices?|in\s+stock|mrp|sale\s+price|where\s+to\s+buy|₹\s*\d|rs\.?\s*\d)\b",
     re.I,
 )
 _PAPER_RX = re.compile(
@@ -1473,7 +1472,29 @@ def fetch_and_extract(url: str, *, timeout: float = 15.0, max_chars: int = 12000
             if not raw:
                 raw, ctype, final, status = _http_get(f"https://arxiv.org/abs/{aid}", timeout=timeout)
         else:
-            raw, ctype, final, status = _http_get(url, timeout=timeout)
+            raw, ctype, final, status = b"", "", url, 0
+            try:
+                raw, ctype, final, status = _http_get(url, timeout=timeout)
+            except webtools.WebError as first_err:
+                sc = int(getattr(first_err, "status_code", 0) or 0)
+                if sc in (403, 429, 503, 520, 521, 522, 525) or "blocked" in str(first_err).lower():
+                    # Retry with Rust Chrome TLS impersonation (primp) to bypass basic cloud-IP bot blocks
+                    try:
+                        import primp  # type: ignore
+                        pr = primp.Client(impersonate="chrome_131", timeout=min(12.0, timeout), follow_redirects=True).get(url)
+                        if pr.status_code < 400 and pr.content:
+                            raw = bytes(pr.content[:3_500_000])
+                            ctype = str(pr.headers.get("content-type", "text/html"))
+                            final = str(getattr(pr, "url", url) or url)
+                            status = int(pr.status_code)
+                        else:
+                            raise first_err
+                    except ImportError:
+                        raise first_err
+                    except Exception:
+                        raise first_err
+                else:
+                    raise first_err
         ms = int((time.time() - t0) * 1000)
         if raw[:5] == b"%PDF-" or "pdf" in ctype.lower():
             txt = webtools.tidy(webtools.pdf_to_text(raw))

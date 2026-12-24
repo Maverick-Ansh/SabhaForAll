@@ -18,6 +18,12 @@ REASP=${SABHA_REASONING_PARSER-qwen3}  # empty = off (a model family without a k
 EXTRA=(); [ -n "$REASP" ] && EXTRA+=(--reasoning-parser "$REASP")
 [ "${SABHA_MM:-1}" = 1 ] && EXTRA+=(--limit-mm-per-prompt '{"image":0,"video":0}')  # multimodal checkpoints: text only
 TP=${SABHA_TP:-1}; [ "$TP" -gt 1 ] && EXTRA+=(--tensor-parallel-size "$TP")       # GPU may be a list: 0,1
+KV_DTYPE=${SABHA_KV_DTYPE:-}; [ -n "$KV_DTYPE" ] && EXTRA+=(--kv-cache-dtype "$KV_DTYPE")
+HF_OVR=${SABHA_HF_OVERRIDES:-}; [ -n "$HF_OVR" ] && EXTRA+=(--hf-overrides "$HF_OVR")
+KV_OFFLOAD=${SABHA_KV_OFFLOAD_GB:-0}
+if [ "${KV_OFFLOAD:-0}" -gt 0 ] 2>/dev/null; then
+  EXTRA+=(--kv-offloading-backend native --kv-offloading-size "$KV_OFFLOAD")
+fi
 # FlashInfer's top-k/top-p sampler JIT-compiles on the first request and needs ninja + nvcc, which the Colab and
 # Kaggle images lack (A100 crash "No such file or directory: 'ninja'"). vLLM's own sampler needs no compile.
 export VLLM_USE_FLASHINFER_SAMPLER=${VLLM_USE_FLASHINFER_SAMPLER:-0}
