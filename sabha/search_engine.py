@@ -164,11 +164,19 @@ _HIGH_TRUST_DOMAINS = {
     "reliancedigital.in": 0.82, "bestbuy.com": 0.84, "walmart.com": 0.82, "apple.com": 0.90,
 }
 
+_SOCIAL_PROFILE_DOMAINS = frozenset({
+    "linkedin.com", "in.linkedin.com", "www.linkedin.com",
+    "instagram.com", "www.instagram.com",
+    "facebook.com", "m.facebook.com", "www.facebook.com",
+    "x.com", "twitter.com", "threads.net", "youtube.com", "www.youtube.com",
+    "crunchbase.com", "researchgate.net", "scholar.google.com",
+})
+
 _SPAM_OR_WALL_DOMAINS = frozenset({
-    "pinterest.com", "in.pinterest.com", "facebook.com", "m.facebook.com", "instagram.com",
-    "tiktok.com", "linkedin.com", "quora.com", "brainly.in", "brainly.com", "chegg.com",
+    "pinterest.com", "in.pinterest.com",
+    "tiktok.com", "quora.com", "brainly.in", "brainly.com", "chegg.com",
     "coursehero.com", "scribd.com", "slideshare.net", "studocu.com", "academia.edu",
-    "researchgate.net", "w3schools.in", "geeksforgeeks.org",
+    "w3schools.in", "geeksforgeeks.org",
     "toppr.com", "byjus.com", "vedantu.com", "doubtnut.com", "answers.com", "ask.com",
     "ehow.com", "wikihow.com", "buzzfeed.com", "boredpanda.com", "msn.com",
     "retailmenot.com", "coupondunia.in", "grabon.in", "desidime.com", "cashkaro.com",
@@ -179,8 +187,8 @@ _SPAM_OR_WALL_DOMAINS = frozenset({
 })
 
 _HARD_LOW_VALUE_DOMAINS = frozenset({
-    "pinterest.com", "in.pinterest.com", "facebook.com", "m.facebook.com", "instagram.com",
-    "tiktok.com", "chegg.com", "coursehero.com", "scribd.com", "studocu.com",
+    "pinterest.com", "in.pinterest.com",
+    "chegg.com", "coursehero.com", "scribd.com", "studocu.com",
     "answers.com", "ask.com", "retailmenot.com", "coupondunia.in", "grabon.in", "cashkaro.com",
     "brainly.in", "brainly.com", "doubtnut.com",
     "pornhub.com", "xvideos.com", "xnxx.com", "kisskh.co",
@@ -2410,28 +2418,142 @@ def _prov_ddg_instant(query: str, n: int) -> list[dict]:
 
 
 def _prov_yahoo(query: str, n: int) -> list[dict]:
-    """Yahoo organic search with RU= redirect unwrapping (independent discovery index)."""
-    raw, _, _, _ = _http_get("https://search.yahoo.com/search?" + urllib.parse.urlencode({"p": query, "ei": "UTF-8"}), timeout=12)
-    page = raw.decode("utf-8", "replace")
+    """Yahoo organic search with RU= redirect unwrapping (uses primp Rust Chrome TLS when available)."""
+    url = "https://search.yahoo.com/search?" + urllib.parse.urlencode({"p": query, "ei": "UTF-8"})
+    page = ""
+    try:
+        import primp  # type: ignore
+        r = primp.Client(impersonate="chrome_131", timeout=10).get(url)
+        if r.status_code == 200 and len(r.text or "") > 1000:
+            page = r.text
+    except Exception:
+        page = ""
+    if not page:
+        raw, _, _, _ = _http_get(url, timeout=12)
+        page = raw.decode("utf-8", "replace")
     out = []
     for block in re.split(r'(?=<div[^>]+class="[^"]*\balgo\b)', page)[1:]:
         m = re.search(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
         if not m:
             continue
-        url = html.unescape(m.group(1))
-        ru = re.search(r"/RU=([^/]+)/R[KT]=", url)
+        u = html.unescape(m.group(1))
+        ru = re.search(r"/RU=([^/]+)/R[KT]=", u)
         if ru:
-            url = urllib.parse.unquote(ru.group(1))
-        if not url.startswith("http") or "yahoo.com/" in webtools.domain_of(url):
+            u = urllib.parse.unquote(ru.group(1))
+        if not u.startswith("http") or "yahoo.com/" in webtools.domain_of(u):
             continue
         sn_m = re.search(r'<div[^>]+class="[^"]*compText[^"]*"[^>]*>(.*?)</div>', block, re.S)
         title = webtools._strip(m.group(2))
         if not title or len(title) < 3:
             continue
-        out.append({"title": title, "url": url, "snippet": webtools._strip(sn_m.group(1)) if sn_m else "", "date": ""})
+        out.append({"title": title, "url": u, "snippet": webtools._strip(sn_m.group(1)) if sn_m else "", "date": ""})
         if len(out) >= n:
             break
     return out
+
+
+def _prov_ddgs_meta(query: str, n: int) -> list[dict]:
+    """Zero-key multi-engine metasearch via `ddgs` (primp Rust TLS Chrome/Firefox impersonation).
+
+    Bypasses cloud-IP TLS fingerprinting cleanly across Yahoo (Bing organic index), Auto,
+    DuckDuckGo, Startpage, and Brave with fast retry on transient empty responses.
+    """
+    try:
+        from ddgs import DDGS  # type: ignore
+    except ImportError:
+        try:
+            from duckduckgo_search import DDGS  # type: ignore
+        except ImportError:
+            return []
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    # Try Yahoo first (direct clean HTTPS URLs, ~650ms on cloud IPs), retry once if transiently empty, then auto/ddg/startpage
+    plan = ("yahoo", "yahoo", "auto", "duckduckgo", "startpage")
+    for idx, backend in enumerate(plan):
+        if len(out) >= n:
+            break
+        if idx == 1 and out:
+            continue  # first yahoo succeeded, skip retry
+        try:
+            rows = DDGS(timeout=9).text(query, max_results=max(n, 6), backend=backend) or []
+        except Exception:
+            rows = []
+        for r in rows:
+            href = str(r.get("href") or r.get("url") or "").strip()
+            title = str(r.get("title") or "").strip()
+            body = str(r.get("body") or r.get("snippet") or "").strip()
+            if not title or not href:
+                continue
+            # Skip unresolved Brave relative redirects (/go/v1/...) and sponsored ad click trackers
+            if href.startswith("/") or not href.startswith("http"):
+                continue
+            hl = href.lower()
+            if any(ad in hl for ad in ("bing.com/aclick", "duckduckgo.com/y.js", "doubleclick.net", "googleadservices.com", "/cbclk?")):
+                continue
+            key = webtools.normalize_url(href) or href.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"title": title[:180], "url": href, "snippet": body[:420], "date": ""})
+            if len(out) >= n:
+                break
+        if out and backend in ("yahoo", "auto"):
+            break  # got clean organic results quickly
+    return out[:n]
+
+
+def _prov_github_users(query: str, n: int) -> list[dict]:
+    """Zero-key GitHub Users & Profiles Search API (~280ms) — finds developers, bios, companies & repos."""
+    q_clean = " ".join(_content_terms(query)[:4]) or query[:60]
+    if not q_clean or len(q_clean) < 3:
+        return []
+    hdrs = {"Accept": "application/vnd.github+json", "User-Agent": "SabhaSearch/3.0"}
+    gh_tok = os.environ.get("GITHUB_TOKEN", "").strip()
+    if gh_tok:
+        hdrs["Authorization"] = f"Bearer {gh_tok}"
+    url = "https://api.github.com/search/users?" + urllib.parse.urlencode({"q": q_clean, "per_page": min(n, 4)})
+    raw, _, _, _ = _http_get(url, timeout=8, headers=hdrs)
+    items = (json.loads(raw).get("items") or [])[:min(n, 3)]
+    out: list[dict] = []
+    for it in items:
+        login = str(it.get("login") or "").strip()
+        hurl = str(it.get("html_url") or "").strip()
+        if not login or not hurl:
+            continue
+        name, bio, comp, loc, blog, repos, followers = login, "", "", "", "", 0, 0
+        try:
+            uraw, _, _, _ = _http_get(f"https://api.github.com/users/{urllib.parse.quote(login)}", timeout=5, headers=hdrs)
+            ud = json.loads(uraw)
+            name = str(ud.get("name") or login).strip()
+            bio = str(ud.get("bio") or "").strip()
+            comp = str(ud.get("company") or "").strip()
+            loc = str(ud.get("location") or "").strip()
+            blog = str(ud.get("blog") or "").strip()
+            repos = int(ud.get("public_repos") or 0)
+            followers = int(ud.get("followers") or 0)
+        except Exception:
+            pass
+        bits = [f"GitHub profile @{login}"]
+        if comp:
+            bits.append(f"Company: {comp}")
+        if loc:
+            bits.append(f"Location: {loc}")
+        if repos:
+            bits.append(f"{repos} public repos")
+        if followers:
+            bits.append(f"{followers} followers")
+        if bio:
+            bits.append(f"Bio: {bio}")
+        if blog:
+            bits.append(f"Website: {blog}")
+        out.append({
+            "title": f"{name} (@{login}) · GitHub Profile",
+            "url": hurl,
+            "snippet": " · ".join(bits)[:420],
+            "date": "",
+        })
+    return out[:n]
 
 
 def _prov_news_rss(query: str, n: int, gl: str = "") -> list[dict]:
@@ -2674,15 +2796,129 @@ def _prov_hn(query: str, n: int) -> list[dict]:
     return webtools._hn(q_hn, min(n, 6))
 
 
+_YC_CACHE: dict[str, object] = {"ts": 0.0, "data": []}
+_YC_LOCK = threading.Lock()
+_STARTUP_RX = re.compile(r"\b(startup|startups|crunchbase|y\s*combinator|yc\s+batch|yc\b|funding|seed\s+round|series\s+[a-d]|founders?|venture\s+capital)\b", re.I)
+
+
+def _prov_yc_startups(query: str, n: int) -> list[dict]:
+    """Zero-key Open-Source Y Combinator Startups Directory (6,400+ companies, cached 6h)."""
+    now_t = time.time()
+    data: list[dict] = []
+    with _YC_LOCK:
+        if _YC_CACHE["data"] and (now_t - float(_YC_CACHE["ts"])) < 6 * 3600:
+            data = _YC_CACHE["data"]  # type: ignore
+    if not data:
+        raw, _, _, _ = _http_get("https://yc-oss.github.io/api/companies/all.json", timeout=12, max_bytes=16_000_000)
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            with _YC_LOCK:
+                _YC_CACHE["ts"] = now_t
+                _YC_CACHE["data"] = parsed
+            data = parsed
+    if not data:
+        return []
+    skip_words = {"startup", "startups", "crunchbase", "list", "lists", "scrape", "yc", "combinator", "company", "companies", "funding", "2025", "2026"}
+    terms = [t for t in _content_terms(query) if t not in skip_words][:6]
+    scored: list[tuple[float, dict]] = []
+    for c in data:
+        name = str(c.get("name") or "")
+        one = str(c.get("one_liner") or "")
+        desc = str(c.get("long_description") or "")
+        tags = " ".join(str(x) for x in (c.get("tags") or []))
+        ind = str(c.get("industry") or "") + " " + str(c.get("subindustry") or "")
+        blob = f"{name} {one} {tags} {ind} {desc[:300]}".lower()
+        if terms:
+            hits_t = sum(1 for t in terms if t in blob)
+            if hits_t == 0:
+                continue
+            sc = hits_t / len(terms)
+            if any(t in (name + " " + one).lower() for t in terms):
+                sc += 0.35
+        else:
+            sc = 0.5
+        batch = str(c.get("batch") or "")
+        if any(y in batch for y in ("2026", "2027", "2025", "W26", "S26", "W25", "S25", "F25", "X25")):
+            sc += 0.25
+        if str(c.get("status") or "").lower() == "active":
+            sc += 0.08
+        scored.append((sc, c))
+    scored.sort(key=lambda x: (-x[0], -(x[1].get("launched_at") or 0)))
+    out: list[dict] = []
+    for _sc, c in scored[:n]:
+        name = str(c.get("name") or "")
+        url = str(c.get("website") or c.get("url") or "").strip()
+        if not url.startswith("http"):
+            url = f"https://www.ycombinator.com/companies/{c.get('slug') or name.lower()}"
+        batch = str(c.get("batch") or "")
+        one = str(c.get("one_liner") or "").strip()
+        ind = str(c.get("subindustry") or c.get("industry") or "").strip()
+        tsize = c.get("team_size")
+        st = str(c.get("status") or "")
+        bits = [b for b in (f"YC {batch}" if batch else "", ind, f"Team: {tsize}" if tsize else "", st, one) if b]
+        out.append({
+            "title": f"{name} ({batch}) — YC Startup Directory" if batch else f"{name} — YC Startup Directory",
+            "url": url,
+            "snippet": " · ".join(bits)[:380],
+            "date": batch,
+        })
+    return out
+
+
 def _prov_arxiv(query: str, n: int) -> list[dict]:
-    q_clean = " ".join(_content_terms(query)[:5]) or query
-    hits = webtools.papers(q_clean, min(n, 6))
-    return [{
-        "title": p["title"],
-        "url": p["url"],
-        "snippet": (p.get("abstract") or "")[:340],
-        "date": webtools.fmt_date(p.get("date")),
-    } for p in hits]
+    """Zero-key arXiv search: uses live Daily RSS (`rss.arxiv.org`) for 'today/latest' queries + Atom API."""
+    want_today = bool(re.search(r"\b(today|today'?s|daily|latest|newest|just\s+published|recent|this\s+week)\b", query, re.I))
+    stop_q = {"today", "todays", "daily", "latest", "newest", "recent", "arxiv", "paper", "papers", "research", "new", "2025", "2026"}
+    terms = [t for t in _content_terms(query) if t not in stop_q][:6]
+    out: list[dict] = []
+    seen: set[str] = set()
+    if want_today:
+        try:
+            raw, _, _, _ = _http_get("https://rss.arxiv.org/rss/cs.AI", timeout=10, max_bytes=4_000_000, headers={"User-Agent": "SabhaSearch/3.0"})
+            rroot = ET.fromstring(raw)
+            pub_dt = webtools.fmt_date(rroot.findtext(".//channel/pubDate") or "")
+            scored_rss = []
+            for it in rroot.findall(".//item"):
+                title = " ".join((it.findtext("title") or "").split())
+                link = (it.findtext("link") or "").strip()
+                desc = webtools._strip(it.findtext("description") or "")
+                desc = re.sub(r"^arXiv:\S+\s+Announce\s+Type:\s+\S+\s+Abstract:\s*", "", desc, flags=re.I)
+                if not title or not link:
+                    continue
+                blob = f"{title} {desc}".lower()
+                if terms:
+                    m_cnt = sum(1 for t in terms if t in blob)
+                    if m_cnt == 0:
+                        continue
+                    score = m_cnt + (0.6 if any(t in title.lower() for t in terms) else 0.0)
+                else:
+                    score = 1.0
+                scored_rss.append((score, title, link, desc))
+            scored_rss.sort(key=lambda x: -x[0])
+            for _sc, title, link, desc in scored_rss[:n]:
+                seen.add(link)
+                out.append({
+                    "title": f"[arXiv Today] {title}",
+                    "url": link,
+                    "snippet": desc[:360],
+                    "date": pub_dt,
+                })
+        except Exception:
+            pass
+    if len(out) < n:
+        q_clean = " ".join(terms[:5]) or " ".join(_content_terms(query)[:5]) or query
+        hits = webtools.papers(q_clean, min(n, 6), newest=want_today)
+        for p in hits:
+            u = p.get("url") or ""
+            if u and u not in seen:
+                seen.add(u)
+                out.append({
+                    "title": p["title"],
+                    "url": u,
+                    "snippet": (p.get("abstract") or "")[:340],
+                    "date": webtools.fmt_date(p.get("date")),
+                })
+    return out[:n]
 
 
 # ---------------------------------------------------------------- Provider Half-Open Circuit Breaker (v2)
@@ -2956,48 +3192,52 @@ class DecisionHead:
         else:
             freshness = "evergreen"
 
-        # Optimal 16-provider zero-key mix & weights per intent (bing_rss + direct public APIs lead for cloud resilience!)
+        # Optimal 18-provider zero-key mix & weights per intent (ddgs_meta Rust-TLS + direct public APIs lead for cloud resilience!)
         recipes: dict[str, list[tuple[str, float]]] = {
             "shopping": [
-                ("amazon_in", 1.55), ("flipkart", 1.50), ("bing_rss", 1.30), ("bing_web", 1.22),
-                ("news_rss", 1.05), ("snapdeal", 1.00), ("ddg_lite", 1.05), ("yahoo_web", 0.90),
-                ("reddit", 0.95), ("local_index", 0.85),
+                ("amazon_in", 1.55), ("flipkart", 1.50), ("ddgs_meta", 1.45), ("bing_rss", 1.30),
+                ("bing_web", 1.22), ("news_rss", 1.05), ("snapdeal", 1.00), ("ddg_lite", 1.05),
+                ("yahoo_web", 0.95), ("reddit", 0.95), ("local_index", 0.85),
             ],
             "research_paper": [
-                ("arxiv", 1.45), ("openalex", 1.42), ("crossref", 1.30), ("bing_rss", 1.20),
-                ("huggingface", 1.15), ("github", 1.15), ("hn", 0.95), ("local_index", 1.10),
+                ("arxiv", 1.45), ("openalex", 1.42), ("crossref", 1.30), ("ddgs_meta", 1.35),
+                ("bing_rss", 1.20), ("huggingface", 1.15), ("github", 1.15), ("hn", 0.95), ("local_index", 1.10),
             ],
             "ml_models": [
-                ("huggingface", 1.45), ("github", 1.38), ("bing_rss", 1.28), ("bing_web", 1.20),
-                ("arxiv", 1.25), ("hn", 1.15), ("news_rss", 0.95), ("local_index", 1.05),
+                ("huggingface", 1.45), ("github", 1.38), ("ddgs_meta", 1.42), ("bing_rss", 1.28),
+                ("bing_web", 1.20), ("arxiv", 1.25), ("hn", 1.15), ("news_rss", 0.95), ("local_index", 1.05),
             ],
             "code_docs": [
-                ("github", 1.40), ("pypi", 1.32), ("stackexchange", 1.35), ("bing_rss", 1.28),
-                ("bing_web", 1.20), ("ddg_lite", 1.05), ("hn", 0.95), ("local_index", 1.05),
+                ("github", 1.40), ("ddgs_meta", 1.42), ("pypi", 1.32), ("stackexchange", 1.35),
+                ("bing_rss", 1.28), ("bing_web", 1.20), ("ddg_lite", 1.05), ("hn", 0.95), ("local_index", 1.05),
             ],
             "troubleshooting": [
-                ("stackexchange", 1.48), ("github", 1.38), ("bing_rss", 1.30), ("bing_web", 1.20),
-                ("hn", 1.0), ("ddg_lite", 1.05), ("reddit", 1.0), ("local_index", 1.0),
+                ("stackexchange", 1.48), ("github", 1.38), ("ddgs_meta", 1.45), ("bing_rss", 1.30),
+                ("bing_web", 1.20), ("hn", 1.0), ("ddg_lite", 1.05), ("reddit", 1.0), ("local_index", 1.0),
             ],
             "news_live": [
-                ("news_rss", 1.48), ("bing_rss", 1.30), ("bing_web", 1.15), ("hn", 1.05),
-                ("ddg_lite", 1.00), ("reddit", 0.95), ("yahoo_web", 0.90),
+                ("news_rss", 1.48), ("ddgs_meta", 1.45), ("bing_rss", 1.30), ("bing_web", 1.15),
+                ("hn", 1.05), ("ddg_lite", 1.00), ("reddit", 0.95), ("yahoo_web", 0.95),
             ],
             "factual_entity": [
-                ("wikipedia", 1.45), ("ddg_instant", 1.35), ("wikidata", 1.15), ("bing_rss", 1.25),
-                ("openalex", 1.05), ("local_index", 1.10),
+                ("ddgs_meta", 1.60), ("wikipedia", 1.40), ("github_users", 1.22), ("ddg_instant", 1.30),
+                ("wikidata", 1.15), ("bing_rss", 1.25), ("huggingface", 1.10), ("openalex", 1.05), ("local_index", 1.10),
             ],
             "general_web": [
-                ("bing_rss", 1.35), ("bing_web", 1.22), ("wikipedia", 1.05), ("ddg_instant", 1.05),
-                ("news_rss", 1.00), ("ddg_lite", 1.05), ("hn", 0.95), ("local_index", 1.05),
+                ("ddgs_meta", 1.68), ("github_users", 1.25), ("github", 1.15), ("huggingface", 1.15),
+                ("bing_rss", 1.25), ("bing_web", 1.18), ("wikipedia", 1.02), ("ddg_instant", 1.00),
+                ("news_rss", 0.98), ("ddg_lite", 0.95), ("hn", 0.90), ("local_index", 1.00),
             ],
         }
+        provs = list(recipes[intent])
+        if _STARTUP_RX.search(q) and not any(p[0] == "yc_startups" for p in provs):
+            provs.insert(1, ("yc_startups", 1.52))
         res = {
             "intent": intent,
             "freshness": freshness,
             "entities": _extract_entities(q),
             "terms": _content_terms(q),
-            "providers": recipes[intent],
+            "providers": provs,
         }
         self._route_cache.set(rkey, res, 3600.0)
         return res
@@ -3032,6 +3272,9 @@ class DecisionHead:
             elif dom.startswith("docs.") or ".readthedocs." in dom:
                 auth = 0.88
                 reasons.append("official_docs")
+            elif dom in _SOCIAL_PROFILE_DOMAINS:
+                auth = 0.72 if ent_cov >= 0.3 else 0.44
+                reasons.append("social_or_profile_snippet")
             elif dom in _HARD_LOW_VALUE_DOMAINS:
                 auth = 0.14
                 reasons.append("low_value_or_login_wall_domain")
@@ -3107,9 +3350,9 @@ class DecisionHead:
         feats = (rel_score, auth, rrf_norm, snip_ok, intent_adj, fresh_adj, consensus, -url_pen)
         pred = self.calibrator.predict(feats, base_pred)
 
-        if dom in _HARD_LOW_VALUE_DOMAINS or (ent_cov == 0.0 and len(entities) >= 2 and pred < 0.42) or pred < 0.32:
+        if dom in _HARD_LOW_VALUE_DOMAINS or (ent_cov == 0.0 and len(entities) >= 2 and pred < 0.42) or pred < 0.28:
             action = "drop"
-        elif dom in _PAYWALL_DOMAINS or "news.google.com/rss/articles/" in url or pred < 0.48:
+        elif dom in _SOCIAL_PROFILE_DOMAINS or dom in _PAYWALL_DOMAINS or "news.google.com/rss/articles/" in url or pred < 0.46:
             action = "snippet_only"
         else:
             action = "fetch"
@@ -3354,7 +3597,13 @@ class SabhaSearchEngine:
                     return []
                 ttl = 7 * 86400.0 if freshness == "recent" else 30 * 86400.0
                 return self.index.search_fts(query, limit=per_engine, max_age_s=ttl)
-            if name == "bing_rss":
+            if name == "ddgs_meta":
+                hits = _prov_ddgs_meta(query, per_engine)
+            elif name == "github_users":
+                hits = _prov_github_users(query, per_engine)
+            elif name == "yc_startups":
+                hits = _prov_yc_startups(query, per_engine)
+            elif name == "bing_rss":
                 hits = _prov_bing_rss(query, per_engine)
             elif name == "amazon_in":
                 hits = _prov_amazon_in(query, per_engine)
@@ -3706,12 +3955,63 @@ class SabhaSearchEngine:
     ) -> dict:
         """Complete single-call end-to-end search pipeline (Discover -> Triage -> Fetch+Judge+Backfill)."""
         t0 = time.time()
-        disc = self.discover([query], mode_hint=mode_hint, max_results=20, per_engine=6, gl=gl, use_cache=use_cache)
+        # Smart multi-entity query expansion: "Ansh Vivek and Baishnavi Jha" -> search combined + each entity!
+        q_list = [query]
+        split_parts = [p.strip() for p in re.split(r"\s+(?:and|&|vs\.?|versus)\s+|,\s+", query, flags=re.I) if len(p.strip()) >= 3]
+        if 2 <= len(split_parts) <= 3 and all(len(p.split()) <= 5 for p in split_parts):
+            for sp in split_parts:
+                if sp.lower() != query.lower():
+                    q_list.append(sp)
+        disc = self.discover(q_list, mode_hint=mode_hint, max_results=24, per_engine=6, gl=gl, use_cache=use_cache)
         tri = self.head.triage_candidates(query, disc["route"], disc["results"])
         bf = self.fetch_and_judge_with_backfill(
             query, disc["route"], tri["to_fetch"], target_good=target_good, max_fetch_total=max_fetch_total
         )
-        local_hits = sum(1 for p in bf["kept"] if p.get("via") == "local_index")
+        kept = list(bf["kept"])
+        # Preserve high-signal search-engine snippets (LinkedIn, Instagram, GitHub profiles, paywalled/walled pages)
+        # so social/person/company searches NEVER drop verified search snippets!
+        seen_urls = {webtools.normalize_url(p.get("url") or "") for p in kept}
+        snippet_pool = sorted(
+            tri["snippet_only"],
+            key=lambda x: (-float(x.get("utility_pred") or 0.0), -float(x.get("score") or 0.0)),
+        )
+        for s in snippet_pool:
+            nu = webtools.normalize_url(s.get("url") or "")
+            if not nu or nu in seen_urls:
+                continue
+            dom = (s.get("domain") or "").lower()
+            if (dom in _SOCIAL_PROFILE_DOMAINS and float(s.get("utility_pred") or 0.0) >= 0.42) or len(kept) < target_good:
+                seen_urls.add(nu)
+                kept.append({
+                    "url": s["url"], "final_url": s["url"], "domain": s.get("domain") or webtools.domain_of(s["url"]),
+                    "title": s.get("title") or s.get("domain") or "", "date": s.get("date") or "",
+                    "text": s.get("snippet") or "", "snippet": s.get("snippet") or "",
+                    "best_excerpt": f"{s.get('title') or ''}\n{s.get('snippet') or ''}".strip(),
+                    "engines": s.get("engines") or [], "via": "search_snippet",
+                    "utility": round(max(0.55, float(s.get("utility_pred") or 0.55)), 2),
+                    "verdict": "usable", "judge_reason": "verified_search_snippet", "ok": True,
+                })
+        # Final fallback: if fetched pages were blocked (login/JS wall) but had real search snippets, rescue them!
+        if len(kept) < min(3, target_good):
+            for c in disc["results"]:
+                nu = webtools.normalize_url(c.get("url") or "")
+                if not nu or nu in seen_urls or len(c.get("snippet") or "") < 25:
+                    continue
+                if (c.get("domain") or "").lower() in _HARD_LOW_VALUE_DOMAINS:
+                    continue
+                seen_urls.add(nu)
+                kept.append({
+                    "url": c["url"], "final_url": c["url"], "domain": c.get("domain") or webtools.domain_of(c["url"]),
+                    "title": c.get("title") or c.get("domain") or "", "date": c.get("date") or "",
+                    "text": c.get("snippet") or "", "snippet": c.get("snippet") or "",
+                    "best_excerpt": f"{c.get('title') or ''}\n{c.get('snippet') or ''}".strip(),
+                    "engines": c.get("engines") or [], "via": "search_snippet_fallback",
+                    "utility": 0.52, "verdict": "usable", "judge_reason": "snippet_rescue", "ok": True,
+                })
+                if len(kept) >= target_good:
+                    break
+        kept.sort(key=lambda x: -float(x.get("utility") or 0.0))
+        local_hits = sum(1 for p in kept if p.get("via") == "local_index")
         elapsed_ms = (time.time() - t0) * 1000.0
         self.telemetry.record_search(elapsed_ms, len(tri["dropped"]), local_hits)
         return {
@@ -3719,7 +4019,7 @@ class SabhaSearchEngine:
             "route": disc["route"],
             "engines": disc["engines"],
             "cache_hit": disc.get("cache_hit", False),
-            "kept": bf["kept"],
+            "kept": kept,
             "rejected": bf["rejected"],
             "snippet_only": tri["snippet_only"],
             "pre_dropped": len(tri["dropped"]),

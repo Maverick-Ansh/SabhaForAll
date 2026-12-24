@@ -46,6 +46,7 @@ from .team import Team, add_routes as add_team_routes
 from .personal import Personal, add_routes as add_personal_routes
 from .router import FleetRouter, add_routes as add_fleet_routes
 from .worldmodel import WorldModel, add_routes as add_worldmodel_routes
+from .battlefield import BattlefieldManager, add_routes as add_battlefield_routes
 from .codex import CodexManager, add_routes as add_codex_routes
 from .study import StudyManager, add_routes as add_study_routes
 from .web_research import WebResearchManager, add_routes as add_web_research_routes
@@ -138,6 +139,7 @@ class Hub:
         self.specialists = Specialists(self)  # hire a specialist model for a task (sabha/specialists.py)
         self.router = FleetRouter(self)  # unified OpenAI-compatible multi-box fleet router (sabha/router.py)
         self.worldmodel = WorldModel(self)  # ADITI Core v1.0 / Shrishti epistemic world model (sabha/worldmodel/)
+        self.battlefield = BattlefieldManager(self)  # Glass-box Agent x SWM transparency arena (sabha/battlefield/)
         self.codex = CodexManager(self)  # 2-agent multi-pass hierarchical Code Codex (sabha/codex.py)
         self.study = StudyManager(self)  # four guides read a paper with the learner (sabha/study.py)
         self.web_research = WebResearchManager(self)  # SOTA iterative deep web research & verified price scout
@@ -170,6 +172,7 @@ class Hub:
             self.desk.start()
             self.codex.start()
             self.ira.start()
+            self.battlefield.start()
             self.provision.start()
             self.specialists.recover()
             self.team.start()
@@ -189,6 +192,7 @@ class Hub:
         await self.ira.close()
         await self.study.close()
         await self.codex.close()
+        await self.battlefield.close()
         await self.worldmodel.close()
         await self.desk.close()
         await self.provision.close()
@@ -370,6 +374,11 @@ def _token_ok(request: web.Request, hub: Hub) -> bool:
         jt = getattr(hub.boxes, "join_token", "")
         if jt and hmac.compare_digest(supplied.encode(), jt.encode()):
             return True
+    # BattleField per-actor harness key: can ONLY hit /api/battlefield/v1/* and /api/battlefield/agent/*
+    if request.path.startswith("/api/battlefield/v1/") or request.path.startswith("/api/battlefield/agent/"):
+        bf = getattr(hub, "battlefield", None)
+        if bf is not None and supplied in bf.arena.keys:
+            return True
     # agents' token (sabha/provision.py): model provisioning, fleet LLM router, and world model deliberation
     scoped = (request.path == "/api/provision" or request.path.startswith("/api/provision/")
               or request.path.startswith("/api/fleet/v1/") or request.path.startswith("/api/team/agent/")
@@ -385,7 +394,7 @@ _LINK_PATHS = re.compile(
     r"|studies/[^/]+/(export\.(md|html)|original|asset/[^/]+|page/\d+\.png)"
     r"|codex/[^/]+/ideas\.md)$"
 )
-_COMPRESSIBLE_CT = ("application/json", "application/javascript", "text/", "image/svg+xml")
+_COMPRESSIBLE_CT = ("application/json", "application/x-ndjson", "application/javascript", "text/", "image/svg+xml")
 
 
 @web.middleware
@@ -1120,6 +1129,7 @@ def create_app(hub: Hub) -> web.Application:
     add_specialist_routes(r, _hub, _body)
     add_fleet_routes(r, _hub, _body)
     add_worldmodel_routes(r, _hub, _body)
+    add_battlefield_routes(r, _hub, _body)
     add_codex_routes(r, _hub, _body)
     add_study_routes(r, _hub, _body)
     add_web_research_routes(r, _hub, _body)

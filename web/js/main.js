@@ -13,6 +13,7 @@ import { createNirmana } from './nirmana.js';
 import { createDesk } from './desk.js';
 import { createCodex } from './codex.js';
 import { createIra } from './ira.js';
+import { createBattlefield } from './battlefield.js';
 import { createArchive } from './archive.js';
 import { createBoot } from './boot.js';
 import { createFloats } from './floats.js';
@@ -46,7 +47,7 @@ let helloHead = 0, helloSeen = false, pongSeen = false, conn = null, gateEl = nu
 initToken();
 
 // ---------- views ----------
-const views = { codex: createCodex(), research: createResearch(), desk: createDesk(), watch: createWatch(), talk: createTalk(), council: createStudy(), nirmana: createNirmana(), ira: createIra() };
+const views = { codex: createCodex(), research: createResearch(), desk: createDesk(), watch: createWatch(), talk: createTalk(), council: createStudy(), nirmana: createNirmana(), ira: createIra(), battlefield: createBattlefield() };
 let topbar = null;
 const archive = createArchive({ onCount: (n) => topbar && topbar.setArchiveCount(n) });
 topbar = createTopbar({
@@ -73,12 +74,12 @@ function viewToTop(v) {
 }
 
 function setMode(next) {
-  if (!MODES.includes(next)) next = 'watch';
+  if (!MODES.includes(next) && next !== 'battlefield') next = 'watch';
   if (next === mode) { viewToTop(views[mode]); return; }
   const prev = mode;
   mode = next;
   store.setUI({ mode });
-  topbar.setMode(mode);
+  topbar.setMode(MODES.includes(mode) ? mode : 'watch');
   try { localStorage.setItem('sabha.mode', mode); } catch { /* ignore */ }
   const deskLink = mode === 'desk' && /^#\/desk\/dj_[a-z0-9]+(?:\/guide)?$/i.test(location.hash);
   const codexLink = mode === 'codex' && /^#\/codex\/[^/]+\/see(?:\/(?:cell|block)\/[^/?#]+)?$/i.test(location.hash);
@@ -94,7 +95,7 @@ function setMode(next) {
   inEl.classList.remove('entering'); void inEl.offsetWidth; inEl.classList.add('entering');
   views[mode].setActive(true);
 }
-const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana|ira)\b/); return m ? m[1] : null; };
+const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana|ira|battlefield)\b/); return m ? m[1] : null; };
 addEventListener('hashchange', () => {
   const m = modeFromHash();
   if (m === 'desk' && mode === 'desk') views.desk.setActive(true);
@@ -114,6 +115,7 @@ nav.watchMission = (id) => {
   setMode('watch');
 };
 nav.openCrew = (tab) => openCrew(tab);
+nav.openBattlefield = () => setMode('battlefield');
 nav.openPalette = () => openPalette();
 setOpenMission((id, tab) => nav.openMission(id, tab));
 
