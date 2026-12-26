@@ -456,4 +456,11 @@ def classify_failure_event(
                 "title": f"Harness rewrote/compacted {lost} history tokens",
                 "detail": "Context rewrite by harness may cause amnesia or contradictory reasoning.",
             }
+    elif k == "note" and ev.get("bad") and "LOOP_COLLAPSE" in str(ev.get("text") or ""):
+        return {
+            "code": "LOOP_COLLAPSE",
+            "severity": "med",
+            "title": "Agent repeated an identical command (loop collapse)",
+            "detail": str(ev.get("text") or "")[:200],
+        }
     return None

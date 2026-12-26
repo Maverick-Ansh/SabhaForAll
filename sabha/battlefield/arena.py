@@ -24,6 +24,7 @@ import aiohttp
 
 from . import harness as H
 from .box import Box
+from .cswm import ContinualSWMRepo
 from .log import Log
 from .seed import ensure_seed_runs
 from .swm_bridge import SWMBridge
@@ -404,6 +405,22 @@ class Run:
 
     async def _after(self):
         await self.arena.store.save(self.log)
+        if self.meta.get("swm_policy", "gate") != "off" and self.arena.cswm is not None:
+            try:
+                idx = self.log.build_index()
+                raw_b = sum(len(x) for x in self.log.lines)
+                res = self.arena.cswm.consolidate_run_index(self.id, self.meta.get("task") or "", idx, raw_bytes=raw_b)
+                if res.get("added_kb") or res.get("added_quirks"):
+                    was = self.log.f is None
+                    if was:
+                        self.log.f = open(self.log.path, "a", encoding="utf-8")
+                    self.log.add("swm_consolidate", a="a", mode="auto", **{k: res.get(k) for k in ("added_kb", "added_quirks", "added_guards", "swm_bytes", "compression_ratio")})
+                    self.log.add("note", a="a", text=f"Continual SWM consolidated +{res['added_kb']} KB rule(s), +{res['added_quirks']} map quirk(s) ({res['swm_bytes']}B compressive).")
+                    if was:
+                        self.log.f.close()
+                        self.log.f = None
+            except Exception:
+                pass
         if self.reads:
             await self._late_reads()
             await self.arena.store.save(self.log)
@@ -550,7 +567,8 @@ class Arena:
         self.keys: dict[str, Actor] = {}
         self.models: list[dict] = []
         self.http: aiohttp.ClientSession | None = None
-        self.swm = SWMBridge(hub)
+        self.cswm = ContinualSWMRepo(self.data / "swm_repo")
+        self.swm = SWMBridge(hub, cswm=self.cswm)
         # Seed demo forensic sessions ONLY in demo mode (keeps real sessions decluttered from day 1!)
         if getattr(hub.cfg, "demo", False):
             ensure_seed_runs(self.data / "runs", self.store.gone)

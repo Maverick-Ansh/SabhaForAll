@@ -132,7 +132,18 @@ class WorldModel:
         attach_tap: bool = True,
     ) -> Dict[str, Any]:
         async with self._op_lock:
-            target = path.strip() or str(self.dir / "aditi_v1_prod_bundle.pt")
+            raw_path = path.strip()
+            base_dir = self.dir.resolve()
+            if not raw_path:
+                target_path = (base_dir / "aditi_v1_prod_bundle.pt").resolve()
+            else:
+                cand = Path(raw_path)
+                target_path = (cand if cand.is_absolute() else (base_dir / cand)).resolve()
+                try:
+                    target_path.relative_to(base_dir)
+                except ValueError:
+                    raise ApiError(403, f"world model bundle path must reside inside {base_dir}") from None
+            target = str(target_path)
             if not os.path.isfile(target):
                 raise ApiError(404, f"world model bundle not found: {target}")
 
@@ -235,7 +246,7 @@ class WorldModel:
         bad_action = str(body.get("bad_action") or "").strip()
         steps = int(body.get("steps") or 18)
         lr = float(body.get("lr") or 8e-4)
-        save = bool(body.get("save", False))
+        save = bool(body.get("save", True))
         if not (goal and valid_action and bad_action):
             raise ApiError(400, "goal, valid_action, and bad_action are required")
         steps = max(1, min(steps, 60))
@@ -244,7 +255,7 @@ class WorldModel:
             stats = await asyncio.to_thread(
                 self.engine.online_sculpt_blindspot, goal, state, valid_action, bad_action, steps, lr
             )
-            if save and self.bundle_path:
+            if save and self.bundle_path and hasattr(self.engine, "save"):
                 await asyncio.to_thread(self.engine.save, self.bundle_path)
                 stats["saved_to"] = self.bundle_path
         rec = {"ts": now(), "kind": "sculpt", "goal": goal[:180], **stats}

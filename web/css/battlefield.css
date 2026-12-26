@@ -339,6 +339,20 @@
 .bf-hs-code.med { background: var(--sun-soft); color: var(--sun-deep); }
 .bf-hs-card p { font-size: 12px; color: var(--ink-2); line-height: 1.45; margin: 0; }
 
+.bf-cswm-card { padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line-2); background: var(--card-strong); display: flex; flex-direction: column; gap: 9px; margin-bottom: 14px; }
+.bf-cswm-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--ink-2); }
+.bf-cswm-list { display: flex; flex-direction: column; gap: 5px; }
+.bf-cswm-row { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; align-items: baseline; font-size: 12px; padding: 5px 8px; border-radius: 8px; background: rgba(var(--ink-rgb), .03); }
+.bf-cswm-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 4px; border-top: 1px dashed var(--line-2); }
+.bf-cswm-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line-2); }
+.bf-cswm-tabs .bf-jmp.on { background: var(--lilac-soft); color: var(--lilac-deep); border-color: var(--lilac); font-weight: 700; }
+.bf-cswm-body { display: flex; flex-direction: column; gap: 8px; }
+.bf-cswm-actline { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bf-cswm-gcard { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line-2); background: rgba(var(--ink-rgb), .025); display: flex; flex-direction: column; gap: 6px; }
+.bf-cswm-add { display: grid; grid-template-columns: 115px 150px 1fr 1fr auto; gap: 6px; align-items: center; padding-top: 6px; border-top: 1px dashed var(--line-2); }
+.bf-code-pre { font: 11.5px/1.5 var(--f-mono); background: rgba(var(--ink-rgb), .05); padding: 8px 10px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; max-height: 260px; margin: 4px 0 0; }
+.bf-swm-det summary { cursor: pointer; font-size: 12px; color: var(--lilac-deep); font-weight: 600; }
+
 .bf-seg { display: grid; grid-template-columns: 74px minmax(0, 1fr); margin-bottom: 12px; }
 .bf-seg pre, .bf-files pre { font: 12px/1.55 var(--f-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .bf-wire { display: grid; grid-template-columns: 54px 92px minmax(0, 1fr); gap: 4px 12px; font-size: 12px; }

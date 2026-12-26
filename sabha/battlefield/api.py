@@ -76,9 +76,101 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
             "swm": bf.arena.swm.status(),
             "harnesses": [{"id": k, "name": v, "ready": H.installed(k)} for k, v in H.KINDS.items()],
             "tasks": [{"id": k, "title": t["title"], "task": t["task"]} for k, t in TASKS.items()],
+            "cswm": bf.arena.cswm.summary_stats(),
             "storage": bf.store.disk_usage(),
             "runs": bf.arena.list(),
         })
+
+    async def get_cswm(request):
+        return web.json_response(_mgr(request).arena.cswm.snapshot())
+
+    async def post_cswm_kb(request):
+        bf = _mgr(request)
+        b = await _body(request)
+        try:
+            entry = bf.arena.cswm.upsert_kb(
+                layer=str(b.get("layer") or "principles"),
+                key=str(b.get("key") or ""),
+                rule=str(b.get("rule") or ""),
+                why=str(b.get("why") or ""),
+                effective_from=b.get("effective_from"),
+                provenance=str(b.get("provenance") or "manual"),
+            )
+            return web.json_response({"ok": True, "entry": entry, "stats": bf.arena.cswm.summary_stats()})
+        except ValueError as e:
+            raise ApiError(400, str(e)) from None
+
+    async def post_cswm_guard(request):
+        bf = _mgr(request)
+        b = await _body(request)
+        try:
+            g = bf.arena.cswm.add_surgical_guard(
+                name=str(b.get("name") or ""),
+                pattern=str(b.get("pattern") or ""),
+                reason=str(b.get("reason") or "Custom surgical guard"),
+                remediation=str(b.get("remediation") or ""),
+                provenance=str(b.get("provenance") or "manual"),
+            )
+            return web.json_response({"ok": True, "guard": g, "stats": bf.arena.cswm.summary_stats()})
+        except (ValueError, Exception) as e:
+            raise ApiError(400, str(e)) from None
+
+    async def post_cswm_ast_guard(request):
+        bf = _mgr(request)
+        b = await _body(request)
+        try:
+            g = bf.arena.cswm.add_ast_guard(
+                name=str(b.get("name") or ""),
+                code=str(b.get("code") or ""),
+                reason=str(b.get("reason") or "Compiled AST semantic guard"),
+                remediation=str(b.get("remediation") or ""),
+                provenance=str(b.get("provenance") or "manual"),
+            )
+            return web.json_response({"ok": True, "guard": {k: v for k, v in g.items() if k != "code"}, "stats": bf.arena.cswm.summary_stats()})
+        except (ValueError, SyntaxError, Exception) as e:
+            raise ApiError(400, str(e)) from None
+
+    async def post_cswm_test(request):
+        """Live dry-run evaluator: test any bash/Python/SQL action against CSWM guards + ADITI SWM."""
+        bf = _mgr(request)
+        b = await _body(request)
+        action = str(b.get("action") or "").strip()
+        if not action:
+            raise ApiError(400, "action is required")
+        res = await bf.arena.swm.evaluate_action(
+            goal=str(b.get("goal") or "Live BattleField SWM dry-run probe"),
+            state=str(b.get("state") or "Interactive SWM tester"),
+            action=action,
+            label="dry_run",
+            policy="gate",
+        )
+        return web.json_response(res)
+
+    async def delete_cswm_kb(request):
+        bf = _mgr(request)
+        ok = bf.arena.cswm.delete_kb(request.match_info["layer"], request.match_info["key"])
+        return web.json_response({"ok": ok, "stats": bf.arena.cswm.summary_stats()})
+
+    async def delete_cswm_guard(request):
+        bf = _mgr(request)
+        ok = bf.arena.cswm.delete_guard(request.match_info["name"])
+        return web.json_response({"ok": ok, "stats": bf.arena.cswm.summary_stats()})
+
+    async def post_cswm_skill(request):
+        bf = _mgr(request)
+        b = await _body(request)
+        try:
+            sk = bf.arena.cswm.register_skill(
+                name=str(b.get("name") or ""),
+                description=str(b.get("description") or ""),
+                preconditions=list(b.get("preconditions") or []),
+                postconditions=list(b.get("postconditions") or []),
+                command_template=str(b.get("command_template") or ""),
+                provenance=str(b.get("provenance") or "manual"),
+            )
+            return web.json_response({"ok": True, "skill": sk, "stats": bf.arena.cswm.summary_stats()})
+        except ValueError as e:
+            raise ApiError(400, str(e)) from None
 
     async def create_run(request):
         bf = _mgr(request)
@@ -197,6 +289,51 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
             asyncio.create_task(bf.store.save(g))
             return web.json_response({"ok": True, **res, "storage": bf.store.disk_usage()})
 
+        if what == "consolidate":
+            g = await bf.arena.log(rid)
+            if not g:
+                raise ApiError(404, "This replay is gone.")
+            idx = g.build_index()
+            raw_b = sum(len(x) for x in g.lines)
+            if bool(body.get("use_llm")):
+                hub = _hub(request)
+                role = str(body.get("role") or "deep")
+                url = f"http://127.0.0.1:{hub.cfg.port}/api/fleet/v1/chat/completions"
+                tok = os.environ.get("SABHA_AGENT_TOKEN") or hub.cfg.token
+                headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {tok}"} if tok else {})}
+                sys_p = (
+                    "You are Sabha BattleField's SWM Consolidator (NeoCognition architecture). Compress the run into JSON inside ```json``` with keys: "
+                    'map_quirks ({k: rule}), kb_updates ([{layer: "facts|states|policies|principles|exceptions", key, rule, why, effective_from}]), '
+                    'skills ([{name, description, preconditions, postconditions, command_template}]), ast_guards ([{name, code, reason, remediation}]).'
+                )
+                usr_p = (
+                    f"Current SWM:\n{bf.arena.cswm.render_prompt_context(1200)}\n\n"
+                    f"Run Task: {g.meta.get('task', '')}\n"
+                    f"Hotspots: {json.dumps((idx.get('hotspots') or [])[:8])}\n"
+                    f"SWM Events: {json.dumps((idx.get('swm_events') or [])[:8])}\n"
+                    f"Interactions: {json.dumps((idx.get('interactions') or [])[-12:])}"
+                )
+                payload = {
+                    "model": role,
+                    "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                    "temperature": 0.0,
+                    "max_tokens": 900,
+                    "stream": False,
+                }
+                async with bf.arena.http.post(url, json=payload, headers=headers) as resp:
+                    if resp.status >= 400:
+                        raise ApiError(resp.status, f"Consolidator LLM failed: {(await resp.text())[:240]}")
+                    data = await resp.json()
+                txt = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                try:
+                    res = bf.arena.cswm.apply_llm_consolidation_json(rid, txt, raw_bytes=raw_b)
+                except Exception as e:
+                    res = bf.arena.cswm.consolidate_run_index(rid, g.meta.get("task") or "", idx, raw_bytes=raw_b)
+                    res["llm_fallback_error"] = str(e)[:160]
+                return web.json_response(res)
+            res = bf.arena.cswm.consolidate_run_index(rid, g.meta.get("task") or "", idx, raw_bytes=raw_b)
+            return web.json_response(res)
+
         if what == "sculpt":
             g = await bf.arena.log(rid)
             if not g:
@@ -293,12 +430,41 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
         def finish(got):
             return wire.parse("<think>" + got["raw"] if a.run.meta.get("thinking", True) else got["raw"], tools)
 
+        async def _swm_audit_external(parsed: dict) -> None:
+            """Gate/observe external harness tool calls (DeepSeek dsh, Sakana Code) through SWMBridge too."""
+            swm_pol = a.run.meta.get("swm_policy", "gate")
+            if swm_pol == "off" or a.run.arena.swm is None:
+                return
+            for call in (parsed.get("calls") or []):
+                args = call.get("args")
+                act_s = f"{call.get('name', 'tool')}: {json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args}"
+                swm_res = await a.run.arena.swm.evaluate_action(
+                    goal=a.run.meta.get("task", ""),
+                    state=f"External harness={a.harness_name}, agent={a.name}, turn={a.calls}",
+                    action=act_s[:1200],
+                    label=str(call.get("name") or "ext_tool"),
+                    token_discomfort=a.last_discomfort,
+                    token_fe_z=a.last_fe_z,
+                    policy=swm_pol,
+                )
+                a.log("swm", c=f"{a.id}{a.calls}", **swm_res)
+                if swm_res["verdict"] == "blocked":
+                    a.log("note", text=f"[ADITI SWM HARD BLOCK on {a.harness_name}] Blocked unsafe tool call: {act_s[:140]}", bad=True)
+                    parsed["calls"] = []
+                    parsed["text"] = (
+                        f"[ADITI SWM HARD BLOCK · H=1 PROBE] Blocked unsafe external tool call "
+                        f"(E_prod={swm_res['E_prod']}, zone={swm_res['routing_zone']}). Choose a safe step instead."
+                    )
+                    break
+
         if not body.get("stream"):
             try:
                 got = await turn
             except RuntimeError as e:
                 return web.json_response({"error": {"message": str(e), "type": "server_error"}}, status=400)
-            return web.json_response(whole(finish(got), got))
+            p_fin = finish(got)
+            await _swm_audit_external(p_fin)
+            return web.json_response(whole(p_fin, got))
         resp = web.StreamResponse(headers={"content-type": "text/event-stream", "cache-control": "no-cache"})
         await resp.prepare(request)
         try:
@@ -311,7 +477,9 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
             except (RuntimeError, asyncio.CancelledError) as e:
                 await resp.write(b"data: " + json.dumps({"error": {"message": str(e)}}).encode() + b"\n\n")
                 return resp
-            for f in frames(finish(got), got):
+            p_fin = finish(got)
+            await _swm_audit_external(p_fin)
+            for f in frames(p_fin, got):
                 await resp.write(f)
         except ConnectionResetError:
             pass
@@ -393,13 +561,21 @@ def add_routes(r: web.UrlDispatcher, _hub, _body) -> None:
         return web.json_response(res)
 
     r.add_get("/api/battlefield/state", get_state)
+    r.add_get("/api/battlefield/cswm", get_cswm)
+    r.add_post("/api/battlefield/cswm/kb", post_cswm_kb)
+    r.add_post("/api/battlefield/cswm/guard", post_cswm_guard)
+    r.add_post("/api/battlefield/cswm/ast_guard", post_cswm_ast_guard)
+    r.add_post("/api/battlefield/cswm/skill", post_cswm_skill)
+    r.add_post("/api/battlefield/cswm/test", post_cswm_test)
+    r.add_delete("/api/battlefield/cswm/kb/{layer}/{key}", delete_cswm_kb)
+    r.add_delete("/api/battlefield/cswm/guard/{name}", delete_cswm_guard)
     r.add_post("/api/battlefield/runs", create_run)
     r.add_post("/api/battlefield/runs/cleanup", post_cleanup)
     r.add_get("/api/battlefield/runs/{id}/index", get_index)
     r.add_get("/api/battlefield/runs/{id}/log", get_log)
     r.add_get("/api/battlefield/runs/{id}/events", get_events)
     r.add_post("/api/battlefield/runs/{id}/world", post_world)
-    r.add_post("/api/battlefield/runs/{id}/{act:say|stop|crown|read|delete|analyze|compact|sculpt}", post_action)
+    r.add_post("/api/battlefield/runs/{id}/{act:say|stop|crown|read|delete|analyze|compact|sculpt|consolidate}", post_action)
     r.add_delete("/api/battlefield/runs/{id}", delete_run)
     r.add_get("/api/battlefield/v1/models", v1_models)
     r.add_post("/api/battlefield/v1/chat/completions", v1_chat)

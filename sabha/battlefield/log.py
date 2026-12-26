@@ -32,7 +32,7 @@ WAVE_BINS = 512
 IMPORTANT_KINDS = {
     "begin", "ctx", "stop", "dream0", "dream", "run", "h", "file",
     "ask", "answer", "world", "deep", "check", "say", "done", "end",
-    "crown", "note", "swm", "swm_sculpt", "web", "hotspot", "voc", "span",
+    "crown", "note", "swm", "swm_sculpt", "swm_use", "swm_consolidate", "web", "hotspot", "voc", "span",
 }
 
 
@@ -54,6 +54,7 @@ class Log:
         self.hotspots: list[dict] = []
         self.edges: dict[str, dict] = {}
         self.swm_events: list[dict] = []
+        self.swm_activity: list[dict] = []
         self.web_events: list[dict] = []
         self._actor_swm: dict[str, tuple[str, Optional[float]]] = {}
         self._tok_count = 0
@@ -146,18 +147,52 @@ class Log:
             rec = {
                 "i": idx, "t": t_ms, "a": a, "c": ev.get("c"),
                 "zone": zone, "verdict": ev.get("verdict"), "mode": ev.get("mode"),
+                "taint_reason": ev.get("taint_reason"), "taint_hint": ev.get("taint_hint"),
                 "E_prod": ep, "E_manifold": ev.get("E_manifold"), "E_epistemic_std": ev.get("E_epistemic_std"),
                 "E_compat": ev.get("E_compat"), "E_goal": ev.get("E_goal"),
                 "horizon": ev.get("allowed_horizon"), "action": (ev.get("action") or "")[:140],
             }
             self.swm_events.append(rec)
+            self.swm_activity.append({"kind": "gate", **rec})
             self.interactions.append({
                 "i": idx, "t": t_ms, "a": a, "kind": "swm", "zone": zone, "E_prod": ep,
                 "summary": f"SWM {zone} (E={ep}, H={ev.get('allowed_horizon')}) · {(ev.get('action') or '')[:80]}",
             })
             self._wave_raw.append((idx, 0.0, min(1.0, max(0.0, (float(ep or 0) + 1.5) / 9.0)), 0.0, float(ev.get("E_manifold") or 0.0) / 4.0, a))
+        elif k == "swm_use":
+            self._bump_edge("swm:aditi", f"agent:{a}", "inject_context")
+            self.swm_activity.append({
+                "kind": "use", "i": idx, "t": t_ms, "a": a,
+                "kb_total": ev.get("kb_total", 0), "guards_count": ev.get("guards_count", 0),
+                "skills_count": ev.get("skills_count", 0), "quirks_count": ev.get("quirks_count", 0),
+                "prompt_chars": ev.get("prompt_chars", 0),
+                "kb_keys": ev.get("kb_keys") or [], "skill_names": ev.get("skill_names") or [],
+                "guard_names": ev.get("guard_names") or [], "prompt_preview": (ev.get("prompt_preview") or "")[:2000],
+            })
+            self.interactions.append({
+                "i": idx, "t": t_ms, "a": a, "kind": "swm",
+                "summary": f"SWM Context Injected → {ev.get('kb_total', 0)} KB · {ev.get('guards_count', 0)} guards · {ev.get('skills_count', 0)} skills ({ev.get('prompt_chars', 0)} chars)",
+            })
+        elif k == "swm_consolidate":
+            self._bump_edge(f"agent:{a}", "swm:aditi", "consolidate")
+            self.swm_activity.append({
+                "kind": "consolidate", "i": idx, "t": t_ms, "a": a,
+                "added_kb": ev.get("added_kb", 0), "added_quirks": ev.get("added_quirks", 0),
+                "added_guards": ev.get("added_guards", 0), "added_skills": ev.get("added_skills", 0),
+                "swm_bytes": ev.get("swm_bytes", 0), "compression_ratio": ev.get("compression_ratio", 1.0),
+                "mode": ev.get("mode", "auto"),
+            })
+            self.interactions.append({
+                "i": idx, "t": t_ms, "a": a, "kind": "swm_sculpt",
+                "summary": f"SWM Consolidated +{ev.get('added_kb', 0)} KB · +{ev.get('added_quirks', 0)} quirks · {ev.get('swm_bytes', 0)}B compressive",
+            })
         elif k == "swm_sculpt":
             self._bump_edge("harness", "swm:aditi", "sculpt", bad=False, energy=ev.get("E_bad_after"))
+            self.swm_activity.append({
+                "kind": "sculpt", "i": idx, "t": t_ms, "a": a,
+                "mode": ev.get("mode"), "E_bad_before": ev.get("E_bad_before"), "E_bad_after": ev.get("E_bad_after"),
+                "anchor_mean_drift": ev.get("anchor_mean_drift"), "guard": (ev.get("surgical_guard") or {}).get("name"),
+            })
             self.interactions.append({
                 "i": idx, "t": t_ms, "a": a, "kind": "swm_sculpt",
                 "summary": f"Titans Sculpt: E_bad {ev.get('E_bad_before')} -> {ev.get('E_bad_after')}",
@@ -267,6 +302,7 @@ class Log:
             "interactions": self.interactions[-1500:],
             "hotspots": self.hotspots[-400:],
             "swm_events": self.swm_events[-400:],
+            "swm_activity": self.swm_activity[-400:],
             "web_events": self.web_events[-200:],
             "edges": edges_out,
             "waveform": self._downsample_waveform(),

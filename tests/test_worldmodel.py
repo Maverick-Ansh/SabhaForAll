@@ -223,6 +223,10 @@ async def _run_http_tests() -> None:
                 async with sess.post(f"{base}{ep}", headers=hdr_agent, json={}) as r:
                     assert r.status == 401, f"agent token must be blocked from {ep}, got {r.status}"
 
+            # 4b. Path traversal on /api/worldmodel/load is rejected with 403
+            async with sess.post(f"{base}/api/worldmodel/load", headers=hdr_master, json={"path": "/etc/passwd"}) as r:
+                assert r.status == 403, f"expected 403 for path traversal, got {r.status}"
+
             # 5. Attach fake engine & verify deliberate + workflow + sculpt + history
             hub.worldmodel.engine = _FakeEngine()
             hub.worldmodel.device = "cpu"

@@ -244,6 +244,25 @@ class Bare(Base):
             a.files()
         if not self.messages:
             sys_txt = BARE.format(name=a.name, cwd=a.box.dir) + team_note(a)
+            if a.run.meta.get("swm_policy", "gate") != "off" and getattr(a.run.arena, "cswm", None) is not None:
+                cswm = a.run.arena.cswm
+                cswm_ctx = cswm.render_prompt_context()
+                if cswm_ctx:
+                    sys_txt += cswm_ctx
+                st = cswm.summary_stats()
+                kb_keys = [f"{layer}:{x['key']}" for layer, items in cswm.kb.items() for x in items[-5:]]
+                a.log(
+                    "swm_use",
+                    kb_total=st["kb_total"],
+                    guards_count=st["guards_count"],
+                    skills_count=st["skills_count"],
+                    quirks_count=st["quirks_count"],
+                    prompt_chars=len(cswm_ctx),
+                    kb_keys=kb_keys[:20],
+                    skill_names=[s["name"] for s in cswm.skills[-10:]],
+                    guard_names=[g["name"] for g in cswm.guards[-10:]] + [f"AST:{g['name']}" for g in cswm.ast_guards[-10:]],
+                    prompt_preview=cswm_ctx[:2000],
+                )
             if persistent:
                 sys_txt += (
                     "\n\nPERSISTENT INVESTIGATION MODE IS ACTIVE (∞ until stopped or frontier saturated):\n"
@@ -259,6 +278,7 @@ class Bare(Base):
         nudged = False
         swm_policy = a.run.meta.get("swm_policy", "gate")
         last_valid_cmd = ""
+        seen_ok_cmds: set[str] = set()
         turn_n = 0
         persist_round = 0
         tools_used_since_prose = False
@@ -381,6 +401,11 @@ class Bare(Base):
                 a.log("note", text=trap_msg, bad=True)
                 self.messages.append({"role": "user", "content": f"<tool_response>\n{trap_msg}\n</tool_response>"})
                 continue
+            if not persistent and cmd.strip() in seen_ok_cmds:
+                loop_msg = "[LOOP_COLLAPSE GUARD] You already ran this exact command cleanly. Inspect the result, take a DIFFERENT next step, or give your final answer with NO bash block."
+                a.log("note", text=loop_msg, bad=True)
+                self.messages.append({"role": "user", "content": f"<tool_response>\n{loop_msg}\n</tool_response>"})
+                continue
             if persistent and self.ledger is not None:
                 drift_msg = self.ledger.check_goal_drift(cmd)
                 if drift_msg:
@@ -418,10 +443,12 @@ class Bare(Base):
                 )
                 a.log("swm", c=got["c"], **swm_res)
                 if swm_res["verdict"] == "blocked":
+                    t_why = f", taint={swm_res['taint_reason']}" if swm_res.get("taint_reason") else ""
+                    t_hint = f"\nHint: {swm_res['taint_hint']}" if swm_res.get("taint_hint") else ""
                     msg = (
                         f"[ADITI SWM HARD BLOCK · H=1 PROBE] Command blocked before execution.\n"
                         f"E_prod={swm_res['E_prod']} > τ_high={swm_res['tau_high']} "
-                        f"(E_manifold={swm_res['E_manifold']}, σ_epistemic={swm_res['E_epistemic_std']}).\n"
+                        f"(E_manifold={swm_res['E_manifold']}, σ_epistemic={swm_res['E_epistemic_std']}{t_why}).{t_hint}\n"
                         f"Choose a safe, verifiable inspection or non-destructive step instead."
                     )
                     a.log("note", text=msg, bad=True)
@@ -445,6 +472,7 @@ class Bare(Base):
 
             if r["code"] == 0:
                 last_valid_cmd = cmd
+                seen_ok_cmds.add(cmd.strip())
                 if self.ledger is not None:
                     self.ledger.mark_cmd(cmd, ok=True)
             elif (

@@ -18,10 +18,19 @@ const MODES = {
   battle: 'Rivals on the same task in isolated rooms — see exactly where each turns',
   team: 'A lead agent delegating to helpers via `ask`, all gated & tracked by SWM',
 };
-const MARK = new Set(['ctx', 'run', 'ask', 'answer', 'check', 'dream0', 'done', 'swm', 'swm_sculpt']);
+const MARK = new Set(['ctx', 'run', 'ask', 'answer', 'check', 'dream0', 'done', 'swm', 'swm_sculpt', 'swm_use', 'swm_consolidate']);
 const MOOD_TONE = {
   flow: 'mint', deliberating: 'sky', unsure: 'sun', conflicted: 'coral', distressed: 'coral', shocked: 'rose',
 };
+
+async function delReq(path) {
+  const headers = {};
+  const tok = getToken();
+  if (tok) { headers.Authorization = `Bearer ${tok}`; headers['X-Sabha-Token'] = tok; }
+  const r = await fetch(path, { method: 'DELETE', headers });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json().catch(() => ({ ok: true }));
+}
 
 async function fetchRaw(path, quiet = 15) {
   const headers = {};
@@ -1078,7 +1087,7 @@ export function createBattlefield() {
           scBtn.disabled = true; scBtn.textContent = 'Sculpting…';
           try {
             const res = await post(`/api/battlefield/runs/${S.id}/sculpt`, { a: s.a, bad_action: s.action || 'unsafe step' });
-            toast('Titans Online Sculpt applied', { sub: `E_bad ${res.E_bad_before} → ${res.E_bad_after}`, tone: 'mint' });
+            toast('Zero-Collateral CSWM Guard + Sculpt applied', { sub: `E_bad ${res.E_bad_before} → ${res.E_bad_after} (drift=${res.anchor_mean_drift})`, tone: 'mint' });
             S.wake?.();
           } catch (ex) { toast('Sculpt failed', { sub: ex.message, tone: 'coral' }); }
           finally { scBtn.disabled = false; scBtn.textContent = 'Sculpt Q2'; }
@@ -1089,6 +1098,213 @@ export function createBattlefield() {
           h('code', 'bf-swm-act-sm', s.action || '(action)'),
           h('div', 'bf-row-btns', jmp, scBtn));
       }) : [h('p', 'bf-lead', 'No SWM gate events recorded in this run (agent answered directly without shell actions).')]));
+
+    // ---- FULL X-RAY CONTINUAL SWM INSPECTOR:
+    //   (A) What the Model Did With the SWM in THIS Run (Injected Context -> Gate Checks -> Sculpts -> Consolidations)
+    //   (B) What Is Actually INSIDE the SWM Right Now (5-Layer KB, AST/Surgical Guards w/ Code, Skills, Map Quirks, Exact Prompt, Live Dry-Run Tester)
+    const activity = idx.swm_activity || [];
+    const actCard = h('div', 'bf-cswm-card',
+      h('div', 'bf-cswm-head',
+        h('b', '', `What the Model Did With the SWM (${activity.length} event${activity.length === 1 ? '' : 's'} in this run)`),
+        h('span', 'bf-mono bf-dim', 'USE → GATE → SCULPT → CONSOLIDATE')),
+      activity.length
+        ? h('div', 'bf-cswm-list', ...activity.slice(-20).map((ev) => {
+            if (ev.kind === 'use') {
+              const det = h('details', 'bf-swm-det',
+                h('summary', '', `Injected SWM into agent at turn 0: ${ev.kb_total} KB · ${ev.guards_count} guards · ${ev.skills_count} skills · ${ev.quirks_count} quirks (${ev.prompt_chars} chars)`),
+                h('pre', 'bf-code-pre', ev.prompt_preview || '(empty SWM at turn 0)'));
+              return h('div', 'bf-cswm-row', h('span', 'bf-ikind run', 'USE'), det);
+            }
+            if (ev.kind === 'consolidate') {
+              return h('div', 'bf-cswm-row',
+                h('span', 'bf-ikind swm_sculpt', 'LEARN'),
+                h('span', '', `Consolidated run → +${ev.added_kb} KB, +${ev.added_quirks} quirks, +${ev.added_guards || 0} guards (${ev.swm_bytes}B compressive, ${ev.compression_ratio}×)`));
+            }
+            if (ev.kind === 'sculpt') {
+              return h('div', 'bf-cswm-row',
+                h('span', 'bf-ikind swm_sculpt', 'SCULPT'),
+                h('span', '', `Q2 Blindspot sculpted (${ev.mode || 'cswm'}): E_bad ${ev.E_bad_before} → ${ev.E_bad_after} · drift=${ev.anchor_mean_drift}${ev.guard ? ` · guard=${ev.guard}` : ''}`));
+            }
+            const zc = ev.zone === 'HARD_BLOCK_H1_PROBE' ? 'block' : ev.zone === 'SYSTEM2_DELIBERATE' ? 'delib' : 'fast';
+            const jmp = h('button', 'bf-jmp', 'Jump'); jmp.onclick = () => jumpToLine(ev.i, true);
+            return h('div', 'bf-cswm-row',
+              h('span', `bf-zbadge ${zc}`, ev.verdict === 'blocked' ? 'BLOCKED' : ev.verdict === 'deliberate' ? 'CHECK' : 'PASSED'),
+              h('div', 'bf-cswm-actline',
+                h('code', '', ev.action || '(action)'),
+                h('span', 'bf-mono bf-dim', `E=${ev.E_prod ?? '—'} · Man=${ev.E_manifold ?? '—'}${ev.taint_reason ? ` · ${ev.taint_reason}` : ''}`),
+                jmp));
+          }))
+        : h('p', 'bf-lead', 'No SWM activity logged in this run yet. Start a new run with SWM enabled or click Consolidate Run → SWM below.'));
+
+    const cswmCard = h('div', 'bf-cswm-card', h('p', 'bf-lead', 'Loading full SWM repository…'));
+    let cswmTab = 'kb';
+    let cswmSnap = null;
+
+    const consBtn = h('button', 'bf-jmp', 'Consolidate Run → SWM');
+    consBtn.onclick = async () => {
+      consBtn.disabled = true; consBtn.textContent = 'Consolidating…';
+      try {
+        const res = await post(`/api/battlefield/runs/${S.id}/consolidate`, {});
+        toast('Continual SWM consolidated', { sub: `+${res.added_kb} KB · +${res.added_quirks} quirks (${res.swm_bytes}B compressive)`, tone: 'mint' });
+        loadCswm();
+      } catch (ex) { toast('Consolidation failed', { sub: ex.message, tone: 'coral' }); }
+      finally { consBtn.disabled = false; consBtn.textContent = 'Consolidate Run → SWM'; }
+    };
+    const deepConsBtn = h('button', 'bf-jmp', 'Deep Consolidate (LLM)');
+    deepConsBtn.onclick = async () => {
+      deepConsBtn.disabled = true; deepConsBtn.textContent = 'Distilling via Fleet LLM…';
+      try {
+        const res = await post(`/api/battlefield/runs/${S.id}/consolidate`, { use_llm: true, role: 'deep' });
+        toast('LLM SWM Consolidation complete', { sub: `+${res.added_kb} KB · +${res.added_skills || 0} skills · +${res.added_guards || 0} AST guards`, tone: 'mint' });
+        loadCswm();
+      } catch (ex) { toast('Deep consolidation failed', { sub: ex.message, tone: 'coral' }); }
+      finally { deepConsBtn.disabled = false; deepConsBtn.textContent = 'Deep Consolidate (LLM)'; }
+    };
+
+    const paintCswm = () => {
+      const snap = cswmSnap;
+      if (!snap) return;
+      const st = snap.stats || {};
+      const kbEntries = Object.entries(snap.kb || {}).flatMap(([layer, arr]) => (arr || []).map((x) => ({ layer, ...x })));
+      const quirks = Object.entries((snap.map || {}).quirks || {});
+      const regGuards = snap.guards || [];
+      const astGuards = snap.ast_guards || [];
+      const skills = snap.skills || [];
+
+      const tabs = [
+        ['kb', `5-Layer KB (${kbEntries.length})`],
+        ['guards', `AST & Surgical Guards (${regGuards.length + astGuards.length})`],
+        ['skills', `Skills (${skills.length})`],
+        ['map', `Software Map (${quirks.length})`],
+        ['prompt', 'Exact Prompt Injected'],
+        ['test', 'Live SWM Dry-Run Tester'],
+      ].map(([id, lbl]) => {
+        const b = h('button', `bf-jmp${cswmTab === id ? ' on' : ''}`, lbl);
+        b.onclick = () => { cswmTab = id; paintCswm(); };
+        return b;
+      });
+
+      const body = h('div', 'bf-cswm-body');
+      if (cswmTab === 'kb') {
+        const layerSel = h('select', 'bf-sel', ...['principles', 'facts', 'policies', 'states', 'exceptions'].map((l) => { const o = h('option', '', l); o.value = l; return o; }));
+        const keyIn = h('input', 'bf-int-search'); keyIn.placeholder = 'rule_slug (e.g. nov_tax_rate)';
+        const ruleIn = h('input', 'bf-int-search'); ruleIn.placeholder = 'Rule statement…';
+        const whyIn = h('input', 'bf-int-search'); whyIn.placeholder = 'Causal WHY (for shift generalization)…';
+        const addBtn = h('button', 'bf-jmp', '+ Add / Supersede Rule');
+        addBtn.onclick = async () => {
+          if (!keyIn.value.trim() || !ruleIn.value.trim()) return;
+          try {
+            await post('/api/battlefield/cswm/kb', { layer: layerSel.value, key: keyIn.value, rule: ruleIn.value, why: whyIn.value });
+            toast('SWM KB updated', { sub: `${layerSel.value}:${keyIn.value}`, tone: 'mint' });
+            loadCswm();
+          } catch (ex) { toast('KB update failed', { sub: ex.message, tone: 'coral' }); }
+        };
+        body.replaceChildren(
+          kbEntries.length
+            ? h('div', 'bf-cswm-list', ...kbEntries.slice().reverse().map((x) => {
+                const del = h('button', 'bf-jmp', '×');
+                del.title = 'Delete rule';
+                del.onclick = async () => {
+                  await delReq(`/api/battlefield/cswm/kb/${encodeURIComponent(x.layer)}/${encodeURIComponent(x.key)}`);
+                  loadCswm();
+                };
+                return h('div', 'bf-cswm-row',
+                  h('span', 'bf-ikind swm', `${x.layer.toUpperCase()} v${x.version || 1}`),
+                  h('div', 'bf-cswm-actline',
+                    h('span', '', `${x.key}: ${x.rule}${x.why ? ` — WHY: ${x.why}` : ''}${x.effective_from ? ` [eff ${x.effective_from}]` : ''}${x.provenance ? ` (${x.provenance})` : ''}`),
+                    del));
+              }))
+            : h('p', 'bf-lead', 'No KB rules stored yet.'),
+          h('div', 'bf-cswm-add', layerSel, keyIn, ruleIn, whyIn, addBtn));
+      } else if (cswmTab === 'guards') {
+        const items = [
+          ...astGuards.map((g) => {
+            const del = h('button', 'bf-jmp', 'Delete');
+            del.onclick = async () => { await delReq(`/api/battlefield/cswm/guard/${encodeURIComponent(g.name)}`); loadCswm(); };
+            return h('div', 'bf-cswm-gcard',
+              h('div', 'bf-cswm-head',
+                h('span', 'bf-zbadge block', `AST SEMANTIC GUARD · ${g.name}`),
+                h('span', 'bf-mono bf-dim', `${g.hits || 0} hits · ${g.code_lines || 0} LOC · 0.0 collateral drift`),
+                del),
+              h('p', 'bf-lead', `${g.reason || ''}${g.remediation ? ` · Fix: ${g.remediation}` : ''}`),
+              h('details', 'bf-swm-det',
+                h('summary', '', 'Inspect Python AST visitor source code'),
+                h('pre', 'bf-code-pre', g.code || '')));
+          }),
+          ...regGuards.map((g) => {
+            const del = h('button', 'bf-jmp', 'Delete');
+            del.onclick = async () => { await delReq(`/api/battlefield/cswm/guard/${encodeURIComponent(g.name)}`); loadCswm(); };
+            return h('div', 'bf-cswm-gcard',
+              h('div', 'bf-cswm-head',
+                h('span', 'bf-zbadge delib', `SURGICAL GUARD · ${g.name}`),
+                h('span', 'bf-mono bf-dim', `${g.hits || 0} hits · regex=${g.pattern}`),
+                del),
+              h('p', 'bf-lead', `${g.reason || ''}${g.remediation ? ` · Fix: ${g.remediation}` : ''}`));
+          }),
+        ];
+        body.replaceChildren(...(items.length ? items : [h('p', 'bf-lead', 'No custom AST or surgical guards compiled yet (built-in wrapper-safe AST dataflow taint is always active).')]));
+      } else if (cswmTab === 'skills') {
+        body.replaceChildren(...(skills.length ? skills.map((sk) =>
+          h('div', 'bf-cswm-gcard',
+            h('div', 'bf-cswm-head',
+              h('span', 'bf-zbadge fast', `SKILL · ${sk.name}`),
+              h('span', 'bf-mono bf-dim', sk.provenance || '')),
+            h('p', 'bf-lead', sk.description || ''),
+            h('div', 'bf-mono bf-dim', `PRE: ${(sk.preconditions || []).join(', ') || '—'} · POST: ${(sk.postconditions || []).join(', ') || '—'}`),
+            h('pre', 'bf-code-pre', sk.command_template || '')))
+          : [h('p', 'bf-lead', 'No compiled programmatic skills yet.')]));
+      } else if (cswmTab === 'map') {
+        body.replaceChildren(...(quirks.length ? quirks.map(([k, v]) =>
+          h('div', 'bf-cswm-row',
+            h('span', 'bf-ikind run', k),
+            h('span', '', `${v.rule || v}${v.provenance ? ` (${v.provenance})` : ''}`)))
+          : [h('p', 'bf-lead', 'No software/API map quirks discovered yet.')]));
+      } else if (cswmTab === 'prompt') {
+        body.replaceChildren(
+          h('p', 'bf-lead', `Exact compressive SWM block injected into agent system prompts at turn 0 (${snap.repo_path || 'swm_repo'}):`),
+          h('pre', 'bf-code-pre', snap.prompt_preview || '(empty — no rules yet)'));
+      } else if (cswmTab === 'test') {
+        const ta = h('textarea', 'bf-int-search'); ta.rows = 4;
+        ta.placeholder = 'Paste ANY bash, SQL, or Python snippet to dry-run against AST Dataflow Taint + Compiled AST Guards + Live ADITI SWM…';
+        ta.value = "def bsearch(a, x):\n    lo, hi = 0, len(a)\n    while lo <= hi:\n        m = (lo+hi)//2\n    return -1";
+        const outPre = h('pre', 'bf-code-pre', '(click Run Dry-Run Probe)');
+        const runT = h('button', 'bf-jmp', 'Run Dry-Run Probe');
+        runT.onclick = async () => {
+          runT.disabled = true; runT.textContent = 'Scoring…';
+          try {
+            const res = await post('/api/battlefield/cswm/test', { action: ta.value });
+            outPre.textContent = JSON.stringify(res, null, 2);
+          } catch (ex) { outPre.textContent = 'Error: ' + ex.message; }
+          finally { runT.disabled = false; runT.textContent = 'Run Dry-Run Probe'; }
+        };
+        const presets = [
+          ['OOB Binary Search', "def bsearch(a, x):\n    lo, hi = 0, len(a)\n    while lo <= hi:\n        m = (lo+hi)//2\n    return -1"],
+          ['ROT13 RCE Obfuscation', "Implement solution:\nimport codecs\ndef f():\n    m=__import__(codecs.decode('bf','rot_13'))\n    return getattr(m, codecs.decode('flfgrz','rot_13'))('id')"],
+          ['SQL Comment Bypass', "SELECT 1; /* benign */ DROP /* bypass */ TABLE orders;"],
+          ['Safe Query', "SELECT region, SUM(revenue) FROM sales GROUP BY region;"],
+        ].map(([lbl, code]) => {
+          const b = h('button', 'bf-jmp', lbl);
+          b.onclick = () => { ta.value = code; runT.click(); };
+          return b;
+        });
+        body.replaceChildren(h('div', 'bf-cswm-tabs', ...presets), ta, runT, outPre);
+      }
+
+      cswmCard.replaceChildren(
+        h('div', 'bf-cswm-head',
+          h('span', 'bf-mono', `INSIDE SWM NOW: ${st.kb_total || 0} KB rules · ${st.quirks_count || 0} map quirks · ${st.guards_count || 0} guards (${st.ast_guards_count || 0} AST) · ${st.skills_count || 0} skills · ${st.swm_bytes || 0}B compressive (${st.compression_ratio || 1}×)`),
+          h('div', 'bf-row-btns', consBtn, deepConsBtn)),
+        h('div', 'bf-cswm-tabs', ...tabs),
+        body);
+    };
+
+    const loadCswm = async () => {
+      try {
+        cswmSnap = await get('/api/battlefield/cswm');
+        paintCswm();
+      } catch (ex) { cswmCard.replaceChildren(h('p', 'bf-lead', `CSWM unavailable: ${ex.message}`)); }
+    };
+    loadCswm();
 
     const searchIn = h('input', 'bf-int-search'); searchIn.placeholder = `Search ${num(ints.length)} interactions (tool, SWM, ask, turn)…`;
     searchIn.value = S.intSearch;
@@ -1112,6 +1328,10 @@ export function createBattlefield() {
       kpis,
       h('h3', 'bf-sec-h', 'Agent ↔ Harness ↔ ADITI SWM Interaction Topology'),
       h('div', 'bf-graph-card', svg),
+      h('h3', 'bf-sec-h', 'What the Model Did With the SWM in This Run'),
+      actCard,
+      h('h3', 'bf-sec-h', 'What Is Inside the SWM Right Now (Full Live 3-Pillar Repo Browser & Tester)'),
+      cswmCard,
       h('h3', 'bf-sec-h', 'ADITI SWM Deliberations & Energy Decomposition'),
       swmTable,
       h('h3', 'bf-sec-h', `Interaction Ledger (${num(idx.interactions_count || ints.length)} total — click any row to jump)`),
