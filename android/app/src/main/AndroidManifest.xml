@@ -22,33 +22,70 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Tap a .sabha file in Files / Downloads / WhatsApp / Telegram -->
+            <!-- 1. Official .sabha MIME type (no pathPattern so opaque content:// URIs work!) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" android:mimeType="application/vnd.sabha+zip" />
-                <data android:scheme="file" android:mimeType="application/vnd.sabha+zip" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/vnd.sabha+zip" />
             </intent-filter>
 
+            <!-- 2. WhatsApp / Telegram / Gmail / Downloads send unknown extensions like .sabha as application/octet-stream with opaque content:// URIs -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" android:mimeType="application/octet-stream" />
-                <data android:scheme="content" android:mimeType="application/zip" />
-                <data android:scheme="file" android:mimeType="*/*" android:host="*" android:pathPattern=".*\\.sabha" />
-                <data android:scheme="file" android:mimeType="*/*" android:host="*" android:pathPattern=".*\\..*\\.sabha" />
-                <data android:scheme="content" android:mimeType="*/*" android:host="*" android:pathPattern=".*\\.sabha" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="binary/octet-stream" />
             </intent-filter>
 
-            <!-- Share a .sabha file from WhatsApp / Telegram / Drive / Files -->
+            <!-- 3. File managers that sniff the ZIP header (PK\x03\x04) of .sabha files -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+            </intent-filter>
+
+            <!-- 4. Explicit .sabha filename extension match (for file managers using */* with filename in URI) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.sabha" />
+                <data android:pathPattern=".*\\..*\\.sabha" />
+                <data android:pathPattern=".*\\..*\\..*\\.sabha" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.sabha" />
+            </intent-filter>
+
+            <!-- 5. File managers that open .sabha without setting any MIME type -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.sabha" />
+                <data android:pathPattern=".*\\..*\\.sabha" />
+                <data android:pathPattern=".*\\..*\\..*\\.sabha" />
+            </intent-filter>
+
+            <!-- 6. Share -> Sabha Pocket from WhatsApp / Telegram / Drive / Files -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/vnd.sabha+zip" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/zip" />
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>

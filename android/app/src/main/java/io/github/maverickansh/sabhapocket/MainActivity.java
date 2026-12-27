@@ -175,9 +175,8 @@ public class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> {
                     Toast.makeText(this, "Imported: " + title, Toast.LENGTH_SHORT).show();
                     if (webReady) {
-                        pendingOpenUid = null;
-                        emitJs("window.__sabhaImporting && window.__sabhaImporting(false);"
-                                + "window.__sabhaImported && window.__sabhaImported(" + JSONObject.quote(uid) + ")");
+                        emitJs("if(window.__sabhaImported){window.__sabhaImporting && window.__sabhaImporting(false);"
+                                + "window.__sabhaImported(" + JSONObject.quote(uid) + ");}");
                     }
                 });
             } catch (Exception e) {
@@ -202,11 +201,6 @@ public class MainActivity extends AppCompatActivity {
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
             webReady = true;
-            String uid = pendingOpenUid;
-            if (uid != null) {
-                pendingOpenUid = null;
-                emitJs("window.__sabhaImported && window.__sabhaImported(" + JSONObject.quote(uid) + ")");
-            }
         }
 
         @Override
@@ -373,8 +367,15 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public String consumePendingImport() {
+            String uid = pendingOpenUid;
+            pendingOpenUid = null;
+            return uid != null ? uid : "";
+        }
+
+        @JavascriptInterface
         public String getAppVersion() {
-            return "1.0.0";
+            return "1.0.1";
         }
     }
 }

@@ -73,6 +73,7 @@ window.__sabhaImporting = (flag) => {
 };
 window.__sabhaImported = async (uid) => {
   importing = false;
+  if (Native && Native.consumePendingImport) Native.consumePendingImport();
   await refreshLibrary();
   if (uid) openBundle(uid);
 };
@@ -1436,5 +1437,10 @@ function openCodexReader(bundle) {
 // =========================================================================
 (async function boot() {
   await refreshLibrary();
-  renderHome();
+  const pending = Native && Native.consumePendingImport ? Native.consumePendingImport() : '';
+  if (pending) {
+    openBundle(pending);
+  } else {
+    renderHome();
+  }
 })();
