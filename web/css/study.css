@@ -82,14 +82,15 @@
 .st-progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--sky), var(--sun)); transition: width .12s linear; }
 
 /* Persistent sleek minimal Paper top bar (always accessible in Paper, Reflow, and Split modes) */
-.st-topbar { flex: none; z-index: 60; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+.st-topbar { flex: none; z-index: 60; display: flex; align-items: center; gap: 12px;
   min-height: 46px; padding: 6px 14px; border-bottom: 1px solid var(--line);
   background: rgba(var(--glass-rgb), .86); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
   flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
 .st-topbar::-webkit-scrollbar { display: none; }
-.st-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; }
-.st-bar-title { font: 600 13px/1.25 var(--f-ui); color: var(--ink); flex: 0 1 170px; min-width: 0;
+.st-bar-left { display: flex; align-items: center; gap: 8px; flex: none; }
+.st-bar-title { font: 600 13px/1.25 var(--f-ui); color: var(--ink); max-width: 190px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1460px) { .st-session[data-view-mode="original"] .st-bar-title { display: none; } }
 .st-bar-pdf { display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
 .st-bar-pdf[hidden] { display: none; }
 .st-topbar .st-head-acts { flex: none; margin-left: auto; flex-wrap: nowrap; white-space: nowrap; }
@@ -189,6 +190,10 @@
 }
 
 /* Zen Mode in Study: 100% pure unobstructed paper, zero visual distraction */
+.council.study.st-zen,
+.study.st-zen {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
 .study.st-zen .talk-rail,
 .study.st-zen .st-topbar,
 .study.st-zen .st-guides-pop,
