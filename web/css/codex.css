@@ -826,34 +826,52 @@
 
 /* Code lines + tappable disclosure triangle */
 .cx-code-area {
-  background: var(--paper);
-  overflow-x: hidden;
+  background: var(--gh-bg, var(--paper));
+  overflow-x: auto;
   overflow-y: hidden;
   max-width: 100%;
+  overscroll-behavior-x: contain;
   overscroll-behavior-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
 }
 .cx-loc {
   display: grid;
-  grid-template-columns: 5px 40px 26px minmax(0, 1fr);
+  grid-template-columns: 5px 44px 24px minmax(max-content, 1fr);
+  min-width: 100%;
+  width: max-content;
   align-items: start;
-  border-bottom: 1px solid color-mix(in srgb, var(--line-2) 60%, transparent);
+  border-bottom: 0;
+}
+.cx-loc:hover {
+  background: rgba(110, 118, 129, .08);
 }
 .cx-loc.match { background: rgba(var(--sky-rgb), .13); }
 .cx-loc-rail {
+  position: sticky;
+  left: 0;
+  z-index: 2;
   align-self: stretch;
-  background: var(--h, transparent);
-  opacity: .85;
+  background: var(--h, var(--gh-bg, var(--paper)));
+  opacity: .9;
 }
 .cx-loc-num {
-  padding: 4px 5px 4px 2px;
+  position: sticky;
+  left: 5px;
+  z-index: 2;
+  background: var(--gh-bg, var(--paper));
+  padding: 2px 10px 2px 4px;
   text-align: right;
-  font: 11px/1.55 var(--f-mono);
-  color: var(--ink-3);
+  font: 11.5px/21px var(--f-mono);
+  color: var(--gh-muted, var(--ink-3));
   user-select: none;
 }
 .cx-tri {
+  position: sticky;
+  left: 49px;
+  z-index: 2;
+  background: var(--gh-bg, var(--paper));
   border: none;
-  background: none;
   color: var(--ink-3);
   cursor: pointer;
   width: 26px;
@@ -871,18 +889,27 @@
 .cx-tri.open { color: var(--sky); background: var(--sky-soft); }
 .cx-tri.pending { opacity: .28; cursor: default; }
 .cx-loc-code {
-  padding: 4px 36px 4px 3px;
-  font: 12.5px/1.55 var(--f-mono);
-  color: var(--ink);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  min-width: 0;
+  padding: 2px 40px 2px 6px;
+  font: 12.5px/21px var(--f-mono);
+  color: var(--gh-ink, var(--ink));
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
   tab-size: 4;
+}
+.cx-tri-gap {
+  position: sticky;
+  left: 49px;
+  z-index: 2;
+  background: var(--gh-bg, var(--paper));
 }
 .cx-loc-drawer {
   grid-column: 2 / -1;
-  margin: 2px 12px 8px 6px;
+  position: sticky;
+  left: 54px;
+  max-width: min(860px, calc(100vw - 120px));
+  white-space: normal;
+  margin: 4px 12px 8px 6px;
   padding: 8px 12px;
   border-radius: 10px;
   background: var(--card);
@@ -1840,7 +1867,8 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
 .cx-loc.has-idea { background: color-mix(in srgb, var(--sun) 6%, transparent); }
 
 /* Inline idea composer + inline saved note cards */
-.cx-loc > .cx-idea-form, .cx-loc > .cx-idea-inline { grid-column: 2 / -1; margin: 4px 12px 8px 6px; }
+.cx-loc > .cx-idea-form, .cx-loc > .cx-idea-inline { grid-column: 2 / -1; position: sticky; left: 54px; max-width: min(820px, calc(100vw - 120px)); white-space: normal; margin: 4px 12px 8px 6px; }
+.cx-blk-banner, .cx-sub-strip { position: sticky; left: 0; max-width: 100%; }
 .cx-blk-banner > .cx-idea-form, .cx-blk-banner > .cx-idea-inline { margin-top: 8px; }
 .cx-idea-form {
   background: var(--card-solid, var(--card));
@@ -2796,17 +2824,21 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
 
 /* Pure GitHub Clean Mode refinements */
 .cx-clean .cx-loc {
-  grid-template-columns: 0 48px minmax(0, 1fr);
+  grid-template-columns: 0 50px minmax(max-content, 1fr);
   border-bottom: 0;
 }
 .cx-clean .cx-loc-rail { display: none; }
 .cx-clean .cx-loc-num {
-  color: var(--gh-muted); opacity: .7; padding: 1px 12px 1px 6px; font-size: 12px; line-height: 20px;
+  left: 0;
+  color: var(--gh-muted); opacity: .78; padding: 1px 12px 1px 8px; font-size: 12px; line-height: 21px;
 }
 .cx-clean .cx-loc-code {
-  padding: 1px 14px 1px 4px; font-size: 12.5px; line-height: 20px;
+  padding: 1px 24px 1px 6px; font-size: 12.5px; line-height: 21px;
 }
 .cx-clean .cx-code-area { padding: 8px 0; background: var(--gh-bg); }
+.cx-nb-codebox .cx-loc-num,
+.cx-nb-codebox .cx-tri,
+.cx-nb-codebox .cx-tri-gap { background: var(--gh-surface); }
 
 /* GitHub-style Markdown (.md files & .ipynb markdown cells) */
 .cx-gh-md, .cx-nb-md {

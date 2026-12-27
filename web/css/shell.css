@@ -127,7 +127,8 @@
 /* ================================================================ Zen Mode (zero-distraction reading for Study & Codex) */
 body.zen .topbar,
 body.zen .tabbar,
-body.zen .backdrop {
+body.zen .backdrop,
+body.zen .sf-root {
   display: none !important;
 }
 body.zen #app {
