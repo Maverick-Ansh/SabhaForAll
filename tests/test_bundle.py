@@ -174,3 +174,13 @@ def test_codex_bundle_roundtrip():
         parsed = json.loads(zf.read("artifact.json"))
         assert parsed["document"]["cells"][0]["cell_type"] == "markdown"
         assert parsed["line_explanations"]["1"]["1"] == "Assigns 42 to x."
+
+
+def test_link_paths_allow_sabha_downloads():
+    from sabha.server import _LINK_PATHS
+
+    assert _LINK_PATHS.match("/api/studies/st_abc123/export.sabha")
+    assert _LINK_PATHS.match("/api/codex/cx_abc123/export.sabha")
+    assert _LINK_PATHS.match("/api/codex/cx_abc123/artifact.html")
+    assert _LINK_PATHS.match("/api/codex/cx_abc123/artifact.json")
+

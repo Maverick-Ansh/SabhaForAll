@@ -391,8 +391,8 @@ _LINK_PATHS = re.compile(
     r"|desk/jobs/[^/]+/(export|file)"
     r"|voice/listen/[^/]+/audio"
     r"|specialists/[^/]+/export"
-    r"|studies/[^/]+/(export\.(md|html)|original|asset/[^/]+|page/\d+\.png)"
-    r"|codex/[^/]+/ideas\.md)$"
+    r"|studies/[^/]+/(export\.(md|html|sabha)|original|asset/[^/]+|page/\d+\.png)"
+    r"|codex/[^/]+/(ideas\.md|artifact\.(html|json)|export\.sabha))$"
 )
 _COMPRESSIBLE_CT = ("application/json", "application/x-ndjson", "application/javascript", "text/", "image/svg+xml")
 
