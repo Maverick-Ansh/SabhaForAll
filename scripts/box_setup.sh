@@ -59,6 +59,12 @@ else
   fi
 fi
 
+if [ "$WORKER" != 1 ]; then
+  # Install PDF rendering + extraction immediately (~3s) so as-is PDF paper reading works before vLLM finishes
+  python3 -c "import pymupdf" 2>/dev/null || python3 -c "import fitz" 2>/dev/null || pip install -q --only-binary=:all: pymupdf >/dev/null 2>&1 || say "pymupdf install skipped (pypdf fallback)"
+  python3 -c "import pypdf" 2>/dev/null || pip install -q pypdf >/dev/null 2>&1 || true
+fi
+
 if [ "$WANT_VLLM" = 1 ]; then
   VLLM_DIR="${SABHA_VLLM_DIR:-/opt/vllm}"
   if [ ! -x "$VLLM_DIR/bin/vllm" ] && [ ! -w /opt ]; then

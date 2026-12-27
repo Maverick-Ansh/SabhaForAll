@@ -663,6 +663,16 @@ export function createStudy() {
 
   function ensureOriginalPages() {
     if (!currentId || !paper || !paper.has_pdf) return;
+    if (!paper.page_count) {
+      if (!origFallback) {
+        origFallback = true;
+        const pdfUrl = authedUrl(`/api/studies/${enc(currentId)}/original`);
+        origPagesEl.replaceChildren(
+          h('iframe.st-pdf-embed', { src: pdfUrl, title: 'Original PDF paper' }));
+      }
+      renderPdfControls();
+      return;
+    }
     if (origPageEls.length === Math.max(1, paper.page_count || 1) && origPagesEl.childElementCount > 0) {
       renderPdfControls();
       return;
