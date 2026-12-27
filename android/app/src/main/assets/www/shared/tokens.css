@@ -1,0 +1,127 @@
+/* Sabha design tokens: "Lotus Minimal".
+   A lavender-white page, frosted white cards, deep indigo ink and violet-tinted hairlines. The one
+   accent is the lotus: violet into pink, kept for the mark, the core of the orbit, the active tab and
+   primary actions (those use the deeper --brand-ink so white text stays readable). Agents keep their own clear hues.
+   Every colour in the app comes from here. JS reads the *-rgb triplets for canvas work. */
+:root {
+  /* page and ink */
+  --paper: #F6F4FC;
+  --paper-2: #EDE9F8;
+  --paper-rgb: 246, 244, 252;
+  --paper-top: #FBFAFE;
+  --glass-rgb: 255, 255, 255;   /* frosted surfaces: rgba(var(--glass-rgb), a) */
+  --disc-rgb: 255, 255, 255;    /* the orbit's discs and labels (canvas) */
+  --card: rgba(255, 255, 255, .62);
+  --card-solid: #FFFFFF;
+  --card-strong: rgba(255, 255, 255, .86);
+  --glass-edge: rgba(255, 255, 255, .9);
+  --ink: #211D33;
+  --ink-2: #6A6580;
+  --ink-3: #857F9C;
+  --ink-rgb: 33, 29, 51;
+  --line: rgba(76, 58, 140, .13);
+  --line-2: rgba(76, 58, 140, .08);
+  --wash: rgba(76, 58, 140, .055);
+  --white: #FFFFFF;
+
+  /* agent hues: strong, rgb triplet, deep (legible as text on the page) */
+  --sun: #FF9F0A;   --sun-rgb: 255, 159, 10;   --sun-deep: #A85600;
+  --coral: #FF5A52; --coral-rgb: 255, 90, 82;  --coral-deep: #C4281D;
+  --mint: #34C26A;  --mint-rgb: 52, 194, 106;  --mint-deep: #1B7F3B;
+  --sky: #3B8BFF;   --sky-rgb: 59, 139, 255;   --sky-deep: #1D63D8;
+  --lilac: #8B7CF6; --lilac-rgb: 139, 124, 246; --lilac-deep: #5B4BD6;
+  --rose: #F0569A;  --rose-rgb: 240, 86, 154;  --rose-deep: #C2286E;
+
+  --sun-soft: rgba(var(--sun-rgb), .14);     --sun-glow: rgba(var(--sun-rgb), .42);
+  --coral-soft: rgba(var(--coral-rgb), .11); --coral-glow: rgba(var(--coral-rgb), .40);
+  --mint-soft: rgba(var(--mint-rgb), .13);   --mint-glow: rgba(var(--mint-rgb), .40);
+  --sky-soft: rgba(var(--sky-rgb), .11);     --sky-glow: rgba(var(--sky-rgb), .40);
+  --lilac-soft: rgba(var(--lilac-rgb), .12); --lilac-glow: rgba(var(--lilac-rgb), .40);
+  --rose-soft: rgba(var(--rose-rgb), .11);   --rose-glow: rgba(var(--rose-rgb), .40);
+
+  /* the lotus: mark, orbit core, active tab, primary buttons, verdict frame */
+  --core-a: #8B7CF6; --core-a-rgb: 139, 124, 246;
+  --core-b: #E58AD0; --core-b-rgb: 229, 138, 208;
+  --action: #6553E0;
+  --brand: linear-gradient(135deg, #9D8FFA 0%, var(--core-a) 46%, #C583E6 100%);
+  /* fills that carry white text: every stop is at least 4.8:1 against white */
+  --brand-ink: linear-gradient(135deg, #6F5CE8 0%, #5B4BD6 46%, #9A4FC8 100%);
+  --brand-soft: linear-gradient(135deg, rgba(var(--core-a-rgb), .12), rgba(var(--core-b-rgb), .12));
+
+  /* status */
+  --st-running: var(--mint);
+  --st-needs: var(--sun);
+  --st-failed: var(--coral);
+  --st-done: var(--ink);
+  --st-queued: var(--ink-3);
+
+  /* background mist */
+  --wash-peach: rgba(var(--core-b-rgb), .16);
+  --wash-sky: rgba(var(--core-a-rgb), .17);
+  --wash-mint: rgba(255, 255, 255, .7);
+  --dot-grid: transparent;
+
+  /* type */
+  --f-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
+  --f-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
+  --f-mono: "SF Mono", ui-monospace, "Geist Mono", "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+
+  /* shape */
+  --r-card: 22px;
+  --r-sm: 12px;
+  --r-pill: 999px;
+  --shadow: 0 0 0 .5px rgba(76, 58, 140, .07), 0 1px 1px rgba(76, 58, 140, .04), 0 18px 40px -20px rgba(76, 58, 140, .28);
+  --shadow-sm: 0 0 0 .5px rgba(76, 58, 140, .07), 0 6px 16px -9px rgba(76, 58, 140, .3);
+  --shadow-lg: 0 0 0 .5px rgba(76, 58, 140, .08), 0 34px 74px -28px rgba(60, 40, 130, .42), 0 4px 12px -6px rgba(60, 40, 130, .1);
+  --blur: blur(26px) saturate(1.7);
+
+  /* motion */
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --spring: cubic-bezier(.34, 1.4, .5, 1);
+  --t-fast: 180ms;
+  --t: 240ms;
+  --t-slow: 360ms;
+
+  /* layout */
+  --topbar-h: 60px;
+  --roster-w: 264px;
+  --stream-w: 420px;
+  --timeline-h: 112px;
+}
+
+/* Dark: "Lotus at night". The same lotus on a deep indigo page; glass turns smoky, hairlines glow faintly violet,
+   the deep hue variants lighten so text in an agent's hue stays readable. The top bar toggle sets data-theme;
+   without a choice the system setting decides. */
+:root { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #13111F;
+  --paper-2: #0D0B17;
+  --paper-rgb: 19, 17, 31;
+  --paper-top: #1A1730;
+  --glass-rgb: 40, 36, 64;
+  --disc-rgb: 44, 40, 70;
+  --card: rgba(34, 31, 56, .62);
+  --card-solid: #1D1A2F;
+  --card-strong: rgba(36, 33, 58, .9);
+  --glass-edge: rgba(255, 255, 255, .07);
+  --ink: #EDEBF7;
+  --ink-2: #ABA6C4;
+  --ink-3: #8C87A8;
+  --ink-rgb: 237, 235, 247;
+  --line: rgba(186, 174, 255, .15);
+  --line-2: rgba(186, 174, 255, .08);
+  --wash: rgba(186, 174, 255, .07);
+  --sun-deep: #FFB648;   --coral-deep: #FF8178;  --mint-deep: #57D98A;
+  --sky-deep: #78AEFF;   --lilac-deep: #AEA2FF;  --rose-deep: #FF82B8;
+  --sun-soft: rgba(var(--sun-rgb), .18);     --coral-soft: rgba(var(--coral-rgb), .17); --mint-soft: rgba(var(--mint-rgb), .17);
+  --sky-soft: rgba(var(--sky-rgb), .17);     --lilac-soft: rgba(var(--lilac-rgb), .2);  --rose-soft: rgba(var(--rose-rgb), .17);
+  --action: #A193FF;
+  --brand-soft: linear-gradient(135deg, rgba(var(--core-a-rgb), .2), rgba(var(--core-b-rgb), .18));
+  --wash-peach: rgba(var(--core-b-rgb), .09);
+  --wash-sky: rgba(var(--core-a-rgb), .13);
+  --wash-mint: rgba(255, 255, 255, .025);
+  --shadow: 0 0 0 .5px rgba(0, 0, 0, .3), 0 1px 1px rgba(0, 0, 0, .2), 0 18px 40px -20px rgba(0, 0, 0, .7);
+  --shadow-sm: 0 0 0 .5px rgba(0, 0, 0, .3), 0 6px 16px -9px rgba(0, 0, 0, .6);
+  --shadow-lg: 0 0 0 .5px rgba(0, 0, 0, .35), 0 34px 74px -28px rgba(0, 0, 0, .8), 0 4px 12px -6px rgba(0, 0, 0, .4);
+}

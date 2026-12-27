@@ -1452,6 +1452,10 @@ export function createCodex() {
     }, icon('log', 13), `Outputs (${cellsWithOut.length})`) : null;
     actions.push(
       outToggleBtn,
+      h('button.btn.ghost.sm', {
+        title: 'Download portable .sabha bundle for Sabha Pocket phone app (Code + Line-by-line + SeeEverything)',
+        onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/export.sabha`),
+      }, icon('download', 13), '.sabha'),
       h('button.btn.ghost.sm', { title: 'Offline HTML artifact', onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/artifact.html`) }, 'HTML'),
       h('button.btn.ghost.sm', { onclick: () => openArtifactUrl(`/api/codex/${enc(art.id)}/artifact.json`) }, 'JSON'),
       delBtn);

@@ -37,6 +37,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import exchanges, study_docs, study_export, webtools
+from .bundle import MIME_SABHA, build_study_bundle, safe_bundle_filename
 from .codex import _parse_json_obj, _pick_model
 from .talk import ChatError, stream_chat, strip_think
 from .util import ApiError, atomic_write_bytes, atomic_write_json, inside, new_id, now, short
@@ -346,6 +347,8 @@ class StudyManager:
         self.explaining: dict[tuple[str, int], asyncio.Task] = {}
         self._papers: OrderedDict[str, dict] = OrderedDict()
         self._explains: OrderedDict[str, dict] = OrderedDict()
+        self._regions_cache: OrderedDict[str, list[dict]] = OrderedDict()
+        self._pack_tasks: dict[str, asyncio.Task] = {}
         self._cache_limit = 20
         self._remote: dict[str, dict] = {}
         self._remote_ts: float = 0.0
@@ -363,7 +366,7 @@ class StudyManager:
             self.studies[st["id"]] = st
 
     async def close(self) -> None:
-        tasks = list(self.tasks.values()) + list(self.explaining.values())
+        tasks = list(self.tasks.values()) + list(self.explaining.values()) + list(self._pack_tasks.values())
         for t in tasks:
             t.cancel()
         if tasks:
@@ -416,6 +419,41 @@ class StudyManager:
             self._explains.move_to_end(sid)
         return self._explains[sid]
 
+    def _regions(self, sid: str) -> list[dict]:
+        if sid not in self._regions_cache:
+            try:
+                raw = json.loads((self._dir(sid) / "regions.json").read_text("utf-8"))
+                self._regions_cache[sid] = raw if isinstance(raw, list) else []
+            except (OSError, ValueError):
+                self._regions_cache[sid] = []
+            self._regions_cache.move_to_end(sid)
+            while len(self._regions_cache) > self._cache_limit:
+                self._regions_cache.popitem(last=False)
+        else:
+            self._regions_cache.move_to_end(sid)
+        return self._regions_cache[sid]
+
+    def _save_region(self, sid: str, rec: dict) -> None:
+        regs = self._regions(sid)
+        bb = rec.get("bbox") or []
+        pg = rec.get("page")
+        out = [
+            r for r in regs
+            if not (
+                r.get("page") == pg
+                and isinstance(r.get("bbox"), list)
+                and len(r["bbox"]) == 4
+                and len(bb) == 4
+                and all(abs(r["bbox"][k] - bb[k]) < 0.025 for k in range(4))
+            )
+        ]
+        out.append(rec)
+        if len(out) > 120:
+            out = out[-120:]
+        self._regions_cache[sid] = out
+        if self._dir(sid).is_dir():
+            atomic_write_json(self._dir(sid) / "regions.json", out)
+
     def _summary(self, s: dict) -> dict:
         return (
             {k: s.get(k) for k in ("id", "title", "status", "created_ts")}
@@ -464,6 +502,8 @@ class StudyManager:
             items[f"studies/{sid}/paper.json"] = d / "paper.json"
         if (d / "explains.json").is_file():
             items[f"studies/{sid}/explains.json"] = d / "explains.json"
+        if (d / "regions.json").is_file():
+            items[f"studies/{sid}/regions.json"] = d / "regions.json"
         assets_dir = d / "assets"
         if assets_dir.is_dir():
             budget = 12 * 2**20
@@ -563,7 +603,7 @@ class StudyManager:
             shutil.copy2(sp, dest / "study.json")
         except Exception as e:
             raise ApiError(404, f"could not pull study {sid} from cloud: {str(e)[:160]}") from None
-        for fname in ("paper.json", "explains.json"):
+        for fname in ("paper.json", "explains.json", "regions.json"):
             try:
                 fp = hf_hub_download(repo, f"studies/{sid}/{fname}", repo_type="dataset", token=tok, local_dir=str(cache_dir))
                 shutil.copy2(fp, dest / fname)
@@ -1165,7 +1205,10 @@ class StudyManager:
             cache[str(i)] = text
             if self._dir(st["id"]).is_dir():
                 atomic_write_json(self._dir(st["id"]) / "explains.json", cache)
-            st["guides"]["lantern"]["extra"] = {"explained": len(cache)}
+            st["guides"]["lantern"]["extra"] = {
+                **(st["guides"]["lantern"].get("extra") or {}),
+                "explained": len(cache),
+            }
             self._save(st)
             self._cloud_mirror(st)
             return text
@@ -1310,7 +1353,8 @@ class StudyManager:
         )
         stream_cb = (lambda piece: self._emit_ephemeral("study.region_delta", {"id": sid, "req_id": req_id, "delta": piece})) if req_id else None
         text = _clean_lantern_math(await self._ask(st, "lantern", user, 720, f"region p.{page}", on_delta=stream_cb))
-        return {
+        res = {
+            "id": new_id("rg"),
             "img": reg["img"],
             "page": page,
             "bbox": reg["bbox"],
@@ -1318,7 +1362,113 @@ class StudyManager:
             "caption": cap,
             "extracted_text": _clip(best_txt, 1400),
             "text": text,
+            "ts": now(),
         }
+        self._save_region(sid, res)
+        st["guides"]["lantern"]["extra"] = {
+            **(st["guides"]["lantern"].get("extra") or {}),
+            "explained": len(self._explained(sid)),
+            "regions": len(self._regions(sid)),
+        }
+        self._save(st)
+        self._cloud_mirror(st)
+        return res
+
+    # ------------------------------------------------------------ batch pack all Lantern for offline .sabha
+
+    def explain_all(self, sid: str) -> dict:
+        """Pre-explain all paragraphs/equations/figures so a `.sabha` bundle has complete offline Lantern."""
+        st = self.get(sid)
+        if st["status"] != "ready":
+            raise ApiError(409, "the paper is not ready yet")
+        paper = self.paper(sid)
+        targets = [p["i"] for p in paper["paras"] if p.get("kind") in ("p", "eq", "fig")]
+        cache = self._explained(sid)
+        already = sum(1 for i in targets if str(i) in cache)
+        total = len(targets)
+        existing = self._pack_tasks.get(sid)
+        if existing and not existing.done():
+            return {"ok": True, "packing": True, "explained": already, "total": total}
+        if already >= total:
+            st["guides"]["lantern"]["extra"] = {
+                **(st["guides"]["lantern"].get("extra") or {}),
+                "explained": len(cache),
+                "total": total,
+                "packing": False,
+                "regions": len(self._regions(sid)),
+            }
+            self._save(st)
+            return {"ok": True, "packing": False, "explained": already, "total": total}
+
+        async def _runner() -> None:
+            sem = asyncio.Semaphore(4)
+            st["guides"]["lantern"]["extra"] = {
+                **(st["guides"]["lantern"].get("extra") or {}),
+                "explained": len(self._explained(sid)),
+                "total": total,
+                "packing": True,
+                "regions": len(self._regions(sid)),
+            }
+            self._save(st)
+            try:
+                await self._wait_model(st, "lantern")
+
+                async def _one(idx: int) -> None:
+                    if str(idx) in self._explained(sid):
+                        return
+                    async with sem:
+                        try:
+                            await self._explain_one(st, paper, idx, refresh=False)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            log.warning("study %s explain_all para %s: %s", sid, idx, e)
+
+                todo = [idx for idx in targets if str(idx) not in self._explained(sid)]
+                await asyncio.gather(*(_one(idx) for idx in todo))
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._pack_tasks.pop(sid, None)
+                if sid in self.studies:
+                    cur = self.studies[sid]
+                    cur["guides"]["lantern"]["extra"] = {
+                        **(cur["guides"]["lantern"].get("extra") or {}),
+                        "explained": len(self._explained(sid)),
+                        "total": total,
+                        "packing": False,
+                        "regions": len(self._regions(sid)),
+                    }
+                    self._save(cur)
+                    self._cloud_mirror(cur)
+
+        t = asyncio.create_task(_runner())
+        self._pack_tasks[sid] = t
+        return {"ok": True, "packing": True, "explained": already, "total": total}
+
+    def stop_explain_all(self, sid: str) -> dict:
+        t = self._pack_tasks.pop(sid, None)
+        if t and not t.done():
+            t.cancel()
+        if sid in self.studies:
+            st = self.studies[sid]
+            st["guides"]["lantern"]["extra"] = {
+                **(st["guides"]["lantern"].get("extra") or {}),
+                "packing": False,
+                "explained": len(self._explained(sid)),
+            }
+            self._save(st)
+        return {"ok": True, "packing": False}
+
+    def export_bundle(self, sid: str) -> tuple[bytes, str]:
+        st = self.get_or_pull(sid)
+        try:
+            paper = self.paper(sid)
+        except ApiError:
+            paper = {"sections": [], "paras": []}
+        data = build_study_bundle(st, paper, self._explained(sid), self._regions(sid), self._dir(sid))
+        fname = safe_bundle_filename((st.get("paper") or {}).get("title") or st.get("title") or sid, sid)
+        return data, fname
 
     # ------------------------------------------------------------ ask a guide anything
 
@@ -1486,6 +1636,7 @@ def add_routes(router, hub_of, body_of) -> None:
             "sections": p["sections"],
             "paras": p["paras"],
             "explains": m._explained(sid),
+            "regions": m._regions(sid),
             "has_pdf": has_pdf,
             "page_count": int(p.get("page_count") or 0),
             "page_sizes": p.get("page_sizes") or [],
@@ -1586,6 +1737,25 @@ def add_routes(router, hub_of, body_of) -> None:
     async def explain_region(request):
         return web.json_response(await mgr(request).explain_region(request.match_info["id"], await body_of(request)))
 
+    async def explain_all(request):
+        return web.json_response(mgr(request).explain_all(request.match_info["id"]))
+
+    async def stop_explain_all(request):
+        return web.json_response(mgr(request).stop_explain_all(request.match_info["id"]))
+
+    async def export_sabha(request):
+        m = mgr(request)
+        sid = request.match_info["id"]
+        data, fname = await asyncio.to_thread(m.export_bundle, sid)
+        return web.Response(
+            body=data,
+            content_type=MIME_SABHA,
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-cache",
+            },
+        )
+
     async def ask(request):
         return web.json_response(await mgr(request).ask(request.match_info["id"], await body_of(request)))
 
@@ -1611,8 +1781,11 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/studies/{id}/save", save_)
     router.add_get("/api/studies/{id}/export.md", export_md)
     router.add_get("/api/studies/{id}/export.html", export_html)
+    router.add_get("/api/studies/{id}/export.sabha", export_sabha)
     router.add_post("/api/studies/{id}/explain", explain)
     router.add_post("/api/studies/{id}/explain_region", explain_region)
+    router.add_post("/api/studies/{id}/explain_all", explain_all)
+    router.add_post("/api/studies/{id}/explain_all/stop", stop_explain_all)
     router.add_post("/api/studies/{id}/ask", ask)
     router.add_post("/api/studies/{id}/guides/{g}/run", run)
     router.add_post("/api/studies/{id}/stop", stop)

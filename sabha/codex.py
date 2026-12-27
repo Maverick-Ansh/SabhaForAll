@@ -33,6 +33,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .codex_extract import extract_file, extract_text
+from .bundle import MIME_SABHA, build_codex_bundle, safe_bundle_filename
 from .codex_export import render_html
 from .codex_links import code_relations, extract_outline, file_links, merge as merge_relations
 from .codex_repo import RepoCache
@@ -3909,6 +3910,19 @@ def add_routes(router, hub_of, body_of) -> None:
             headers={"Content-Disposition": f'attachment; filename="{safe_title}-codex.json"'},
         )
 
+    async def codex_sabha(request):
+        art = await asyncio.to_thread(cx(request).get_or_pull, request.match_info["id"])
+        data = await asyncio.to_thread(build_codex_bundle, art)
+        fname = safe_bundle_filename(art.get("title") or art["id"], art["id"])
+        return web.Response(
+            body=data,
+            content_type=MIME_SABHA,
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-cache",
+            },
+        )
+
     router.add_get("/api/codex", codex_list)
     router.add_post("/api/codex/upload", codex_upload)
     router.add_post("/api/codex/sync", codex_sync)
@@ -3937,5 +3951,6 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_delete("/api/codex/{id}", codex_delete)
     router.add_get("/api/codex/{id}/artifact.html", codex_html)
     router.add_get("/api/codex/{id}/artifact.json", codex_json)
+    router.add_get("/api/codex/{id}/export.sabha", codex_sabha)
     router.add_get("/api/archive", archive_get)
     router.add_post("/api/archive/sync", archive_sync)

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle golden lantern glow ring -->
+    <path
+        android:fillColor="#26FFB224"
+        android:pathData="M54,54m-29,0a29,29 0,1 1,58 0a29,29 0,1 1,-58 0" />
+    <!-- Outer Sabha lotus petals -->
+    <path
+        android:fillColor="#A78BFA"
+        android:pathData="M54,26 C61,36 65,46 65,57 C65,65 60,72 54,75 C48,72 43,65 43,57 C43,46 47,36 54,26 Z" />
+    <path
+        android:fillColor="#7C5CFC"
+        android:pathData="M54,74 C44,72 34,65 30,54 C28,48 29,41 33,37 C38,44 43,55 54,74 Z" />
+    <path
+        android:fillColor="#7C5CFC"
+        android:pathData="M54,74 C64,72 74,65 78,54 C80,48 79,41 75,37 C70,44 65,55 54,74 Z" />
+    <!-- Warm Lantern flame core -->
+    <path
+        android:fillColor="#FFB224"
+        android:pathData="M54,42 C57.5,48 59.5,53 59.5,58 C59.5,61.6 57,64.5 54,64.5 C51,64.5 48.5,61.6 48.5,58 C48.5,53 50.5,48 54,42 Z" />
+    <path
+        android:fillColor="#FFF3C4"
+        android:pathData="M54,51 C55.6,54 56.5,56.5 56.5,58.5 C56.5,60.2 55.4,61.5 54,61.5 C52.6,61.5 51.5,60.2 51.5,58.5 C51.5,56.5 52.4,54 54,51 Z" />
+</vector>

@@ -1135,7 +1135,13 @@ export function createStudy() {
     if (g.state === 'working') return g.note || 'Reading';
     if (g.state === 'failed') return g.error || 'Something went wrong';
     if (g.state === 'stopped') return 'Stopped before it finished';
-    if (gid === 'lantern') { const n = (g.extra || {}).explained || 0; return n ? `${n} paragraphs explained so far` : 'Ready when you are'; }
+    if (gid === 'lantern') {
+      const ex = g.extra || {};
+      const n = ex.explained || 0;
+      const tot = ex.total || (paper ? (paper.paras || []).filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig').length : 0);
+      if (ex.packing) return `Packing for offline… ${n} / ${tot || '?'}`;
+      return n ? `${n}${tot ? ` / ${tot}` : ''} explained for offline` : 'Ready when you are';
+    }
     return `${(g.tour || []).length} stops ready`;
   }
 
@@ -1147,12 +1153,44 @@ export function createStudy() {
       const btn = ready
         ? h('button.btn.sm.st-card-go', { onclick: () => { showGuidesPop = false; guidesPop.hidden = true; openTour(meta.id); } }, meta.go, chev('r'))
         : canRun ? h('button.btn.sm.ghost', { onclick: () => runGuide(meta.id) }, g.state === 'off' ? 'Ask ' + meta.name : 'Try again') : null;
+      let packBtn = null;
+      if (meta.id === 'lantern' && study && study.status === 'ready' && paper) {
+        const ex = g.extra || {};
+        const tot = ex.total || (paper.paras || []).filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig').length;
+        const doneN = ex.explained || explains.size || 0;
+        if (ex.packing) {
+          packBtn = h('button.btn.sm.ghost', {
+            title: 'Stop pre-explaining remaining paragraphs',
+            onclick: async () => {
+              try {
+                await post(`/api/studies/${enc(study.id)}/explain_all/stop`);
+                toast('Stopped Lantern packing');
+              } catch (e) { toast('Could not stop packing', { sub: e.message, tone: 'coral' }); }
+            },
+          }, icon('stop', 12), `Stop (${doneN}/${tot})`);
+        } else if (tot > 0 && doneN < tot) {
+          packBtn = h('button.btn.sm.ghost', {
+            title: 'Pre-explain all paragraphs & figures in the background so your .sabha phone download has complete offline Lantern',
+            onclick: async () => {
+              try {
+                const r = await post(`/api/studies/${enc(study.id)}/explain_all`);
+                toast('Packing all Lantern for offline', { sub: `${r.explained}/${r.total} ready — download .sabha anytime` });
+              } catch (e) { toast('Could not start packing', { sub: e.message, tone: 'coral' }); }
+            },
+          }, icon('download', 12), `Pack all (${doneN}/${tot})`);
+        } else if (tot > 0) {
+          packBtn = h('button.btn.sm.ghost', {
+            title: 'All paragraphs explained — download .sabha for Sabha Pocket',
+            onclick: () => openExportUrl(`/api/studies/${enc(study.id)}/export.sabha`),
+          }, icon('download', 12), '.sabha ready');
+        }
+      }
       const isOn = tour && tour.gid === meta.id;
       return h('div', { class: `st-card ${g.state || ''}${isOn ? ' on' : ''}`, 'data-hue': meta.hue },
         h('div.st-card-top', null, h('span.st-glyph', null, glyph(meta.id, 18)),
           h('div.st-card-names', null, h('div.st-card-name', null, meta.name), h('div.micro.st-card-role', null, meta.role))),
         h('div.st-card-line', null, stateLine(meta.id, g)),
-        h('div.st-card-foot', null, btn));
+        h('div.st-card-foot', null, btn, packBtn));
     });
     clear(cardsEl);
     cardsEl.append(...buildList());
@@ -1326,6 +1364,10 @@ export function createStudy() {
       }, icon('check', 13), 'Save');
       headActs.append(
         saveBtn,
+        h('button.btn.ghost.sm', {
+          title: 'Download portable .sabha bundle for Sabha Pocket phone app (PDF + Lantern + Guides)',
+          onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.sabha`),
+        }, icon('download', 13), '.sabha'),
         h('button.btn.ghost.sm', { title: 'Download full analysis as Markdown', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.md?download=1`) }, 'MD'),
         h('button.btn.ghost.sm', { title: 'Open offline HTML report', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.html`) }, 'HTML'));
     }
