@@ -497,7 +497,7 @@ function openPaperReader(bundle) {
     saveLocal();
   }
 
-  function highlightPdf(pg, bbox) {
+  function highlightPdf(pg, bbox, shouldScroll = true) {
     for (const r of pageRecs) r.hl.hidden = true;
     if (!pg || !pageRecs[pg - 1]) return;
     const rec = pageRecs[pg - 1];
@@ -509,7 +509,7 @@ function openPaperReader(bundle) {
       rec.hl.style.width = `${Math.min(100, Math.max(3, (x1 - x0 + 0.016) * 100)).toFixed(2)}%`;
       rec.hl.style.height = `${Math.min(100, Math.max(2, (y1 - y0 + 0.01) * 100)).toFixed(2)}%`;
     }
-    scrollToPdfPage(pg, bbox, true);
+    if (shouldScroll) scrollToPdfPage(pg, bbox, true);
   }
 
   // ---------- Reflow view ----------
@@ -548,9 +548,68 @@ function openPaperReader(bundle) {
   }
 
   // ---------- Lantern / Region / Guide Bottom Sheet ----------
+  function detectCurPdfPage() {
+    if (!pageRecs.length) return curPage;
+    const cr = pdfScroll.getBoundingClientRect();
+    const midY = cr.top + cr.height * 0.34;
+    let best = curPage, bestD = Infinity;
+    for (const r of pageRecs) {
+      const rr = r.wrap.getBoundingClientRect();
+      if (rr.top <= midY && rr.bottom >= midY) return r.page;
+      const d = Math.abs((rr.top + rr.bottom) * 0.5 - midY);
+      if (d < bestD) { bestD = d; best = r.page; }
+    }
+    return best;
+  }
+
   function firstParaOnPage(pg) {
-    const hit = readableParas.find((p) => p.page === pg) || readableParas.find((p) => (p.page || 0) >= pg);
-    return hit ? hit.i : (readableParas[0] ? readableParas[0].i : 0);
+    if (!readableParas.length) return 0;
+    const onPg = readableParas.filter((p) => p.page === pg);
+    if (onPg.length) {
+      const rec = pageRecs[pg - 1];
+      if (rec) {
+        const cr = pdfScroll.getBoundingClientRect();
+        const wr = rec.wrap.getBoundingClientRect();
+        if (wr.height > 40) {
+          const frac = Math.max(0, Math.min(1, (cr.top + cr.height * 0.30 - wr.top) / wr.height));
+          let best = onPg[0], bestD = Infinity;
+          for (const p of onPg) {
+            if (!Array.isArray(p.bbox) || p.bbox.length !== 4) continue;
+            const d = Math.abs((p.bbox[1] + p.bbox[3]) * 0.5 - frac);
+            if (d < bestD) { bestD = d; best = p; }
+          }
+          return best.i;
+        }
+      }
+      return onPg[0].i;
+    }
+    const withPage = readableParas.filter((p) => Number(p.page) > 0);
+    if (withPage.length) {
+      let best = withPage[0], bestD = Infinity;
+      for (const p of withPage) {
+        const d = Math.abs(p.page - pg);
+        if (d < bestD) { bestD = d; best = p; }
+      }
+      return best.i;
+    }
+    const totalPgs = Math.max(1, paper.page_count || 1);
+    const frac = Math.max(0, Math.min(1, (pg - 1) / Math.max(1, totalPgs - 1)));
+    return readableParas[Math.min(readableParas.length - 1, Math.round(frac * (readableParas.length - 1)))].i;
+  }
+
+  function visibleReflowPara() {
+    const sr = reflowScroll.getBoundingClientRect();
+    const targetY = sr.top + sr.height * 0.28;
+    let bestIdx = null, bestD = Infinity;
+    for (const elP of reflowCol.querySelectorAll('[data-i]')) {
+      const r = elP.getBoundingClientRect();
+      const idx = Number(elP.dataset.i);
+      if (!Number.isFinite(idx)) continue;
+      if (r.top <= targetY && r.bottom >= targetY) return idx;
+      const d = Math.abs((r.top + r.bottom) * 0.5 - targetY);
+      if (d < bestD) { bestD = d; bestIdx = idx; }
+    }
+    return bestIdx != null ? bestIdx : (readableParas[0]?.i ?? 0);
   }
 
   function toggleLantern() {
@@ -560,20 +619,29 @@ function openPaperReader(bundle) {
     }
     lanternOn = true;
     docked = false;
-    openLanternPara(hasPdf && mode === 'pdf' ? firstParaOnPage(curPage) : (readableParas[0]?.i ?? 0));
+    if (hasPdf && mode === 'pdf') {
+      curPage = detectCurPdfPage();
+      openLanternPara(firstParaOnPage(curPage), { keepPosition: true });
+    } else {
+      openLanternPara(visibleReflowPara(), { keepPosition: true });
+    }
   }
 
-  function openLanternPara(idx) {
+  function openLanternPara(idx, opts = {}) {
     const p = paraById.get(idx) || readableParas[0];
     if (!p) return;
     lanternOn = true;
     docked = false;
     activeGuide = { kind: 'lantern', i: p.i };
-    if (mode === 'pdf' && p.page) highlightPdf(p.page, p.bbox || null);
+    const shouldScroll = !opts.keepPosition;
+    if (mode === 'pdf' && p.page) highlightPdf(p.page, p.bbox || null, shouldScroll);
     if (mode === 'reflow') {
       for (const el of reflowCol.querySelectorAll('.pk-reflow-p.active')) el.classList.remove('active');
       const el = reflowCol.querySelector(`[data-i="${p.i}"]`);
-      if (el) { el.classList.add('active'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+      if (el) {
+        el.classList.add('active');
+        if (shouldScroll) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
     }
     renderSheet();
     renderSubbar();

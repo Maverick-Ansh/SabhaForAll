@@ -423,10 +423,28 @@ export function createStudy() {
       }
       if (best !== origPage) {
         origPage = best;
+        saveReadingPos(currentId, { page: origPage });
         renderPdfControls();
       }
     });
   }, { passive: true });
+
+  function saveReadingPos(sid, patch) {
+    if (!sid) return;
+    try {
+      const key = `sabha.study.pos.${sid}`;
+      const cur = JSON.parse(localStorage.getItem(key) || '{}');
+      localStorage.setItem(key, JSON.stringify({ ...cur, ...patch, ts: Date.now() }));
+    } catch { /* ignore */ }
+  }
+
+  function loadReadingPos(sid) {
+    if (!sid) return null;
+    try {
+      const raw = localStorage.getItem(`sabha.study.pos.${sid}`);
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
 
   // ---------- tactile touch-to-lower / press-to-peek & dockable guide window ----------
   // Touching OR pressing anywhere on the text/doc side (`stage`) smoothly lowers Lantern/guide
@@ -993,14 +1011,15 @@ export function createStudy() {
     if (scrollIntoView) scrollToOrigPage(origHighlight.page, origHighlight.bbox, true);
   }
 
-  function syncOriginalToPara(p, hue = 'sun') {
+  function syncOriginalToPara(p, hue = 'sun', scrollIntoView = true) {
     if (!paper || !paper.has_pdf || !p) return;
     if (p.page && p.page >= 1) {
       origPage = p.page;
+      saveReadingPos(currentId, { page: origPage, para: p.i });
       origHighlight = { page: p.page, bbox: p.bbox || null, hue, i: p.i };
       if (viewMode !== 'reader') {
         ensureOriginalPages();
-        updateOriginalHighlight(true);
+        updateOriginalHighlight(scrollIntoView);
       }
     }
   }
@@ -1028,12 +1047,76 @@ export function createStudy() {
     );
   }
 
+  function detectCurrentOrigPage() {
+    if (!origPageEls.length) return origPage;
+    const cr = origCanvas.getBoundingClientRect();
+    const midY = cr.top + cr.height * 0.34;
+    let best = origPage;
+    let bestDist = Infinity;
+    for (const item of origPageEls) {
+      const r = item.wrap.getBoundingClientRect();
+      if (r.top <= midY && r.bottom >= midY) return item.page;
+      const d = Math.abs((r.top + r.bottom) / 2 - midY);
+      if (d < bestDist) { bestDist = d; best = item.page; }
+    }
+    return best;
+  }
+
   function firstParaOnPage(pg) {
     if (!paper || !paper.paras) return 0;
-    const hit = paper.paras.find((p) => p.page === pg && (p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig'));
-    if (hit) return hit.i;
-    const after = paper.paras.find((p) => (p.page || 0) >= pg && (p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig'));
-    return after ? after.i : firstPara(null);
+    const readable = paper.paras.filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig');
+    if (!readable.length) return 0;
+    const onPg = readable.filter((p) => p.page === pg);
+    if (onPg.length) {
+      // Pick the paragraph closest to where the reader's eyes currently are on this PDF page!
+      const rec = origPageEls[pg - 1];
+      if (rec) {
+        const cr = origCanvas.getBoundingClientRect();
+        const wr = rec.wrap.getBoundingClientRect();
+        if (wr.height > 40) {
+          const focusFrac = Math.max(0, Math.min(1, (cr.top + cr.height * 0.32 - wr.top) / wr.height));
+          let best = onPg[0], bestD = Infinity;
+          for (const p of onPg) {
+            if (!Array.isArray(p.bbox) || p.bbox.length !== 4) continue;
+            const mid = (p.bbox[1] + p.bbox[3]) * 0.5;
+            const d = Math.abs(mid - focusFrac);
+            if (d < bestD) { bestD = d; best = p; }
+          }
+          return best.i;
+        }
+      }
+      return onPg[0].i;
+    }
+    // Nearest paragraph by page number (never snap back to page 1!)
+    const withPage = readable.filter((p) => Number(p.page) > 0);
+    if (withPage.length) {
+      let best = withPage[0], bestD = Infinity;
+      for (const p of withPage) {
+        const d = Math.abs(p.page - pg);
+        if (d < bestD) { bestD = d; best = p; }
+      }
+      return best.i;
+    }
+    // If paras lack page numbers (e.g. HTML extract), map proportionally by page progress
+    const totalPgs = Math.max(1, paper.page_count || 1);
+    const frac = Math.max(0, Math.min(1, (pg - 1) / Math.max(1, totalPgs - 1)));
+    return readable[Math.min(readable.length - 1, Math.round(frac * (readable.length - 1)))].i;
+  }
+
+  function visibleReflowPara() {
+    if (!paper || !paper.paras) return 0;
+    const sr = scroller.getBoundingClientRect();
+    const targetY = sr.top + sr.height * 0.28;
+    let bestIdx = null, bestD = Infinity;
+    for (const elP of paperEl.querySelectorAll('.st-p[data-i]')) {
+      const r = elP.getBoundingClientRect();
+      const idx = Number(elP.dataset.i);
+      if (!Number.isFinite(idx) || !isReadable(idx)) continue;
+      if (r.top <= targetY && r.bottom >= targetY) return idx;
+      const d = Math.abs((r.top + r.bottom) * 0.5 - targetY);
+      if (d < bestD) { bestD = d; bestIdx = idx; }
+    }
+    return bestIdx != null ? bestIdx : firstPara(mark ? mark.i : null);
   }
 
   function toggleLantern() {
@@ -1043,10 +1126,14 @@ export function createStudy() {
       return;
     }
     setDocked(false);
-    const startIdx = (viewMode !== 'reader' && paper.has_pdf)
-      ? firstParaOnPage(origPage)
-      : firstPara(mark ? mark.i : null);
-    openLantern(startIdx);
+    if (viewMode !== 'reader' && paper.has_pdf) {
+      origPage = detectCurrentOrigPage();
+      const startIdx = firstParaOnPage(origPage);
+      openLantern(startIdx, false, { keepPosition: true });
+    } else {
+      const startIdx = visibleReflowPara();
+      openLantern(startIdx, false, { keepPosition: true });
+    }
   }
 
   // ---------- Lightbox for extracted figures ----------
@@ -1319,6 +1406,12 @@ export function createStudy() {
         h('span', null, otherActive ? G[tour.gid].name : 'Guides'),
         chev(showGuidesPop ? 'u' : 'd')));
 
+      // Prominent direct .sabha offline phone download right next to Guides (never clipped off-screen!)
+      headActs.append(h('button.btn.ghost.sm', {
+        title: 'Download portable .sabha bundle for Sabha Pocket phone app (PDF + Lantern + Guides)',
+        onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.sabha`),
+      }, icon('download', 13), '.sabha'));
+
       // Clean Paper (as-is PDF) vs Reflow switch
       if (paper && paper.has_pdf) {
         const modes = innerWidth >= 1220
@@ -1364,10 +1457,6 @@ export function createStudy() {
       }, icon('check', 13), 'Save');
       headActs.append(
         saveBtn,
-        h('button.btn.ghost.sm', {
-          title: 'Download portable .sabha bundle for Sabha Pocket phone app (PDF + Lantern + Guides)',
-          onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.sabha`),
-        }, icon('download', 13), '.sabha'),
         h('button.btn.ghost.sm', { title: 'Download full analysis as Markdown', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.md?download=1`) }, 'MD'),
         h('button.btn.ghost.sm', { title: 'Open offline HTML report', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.html`) }, 'HTML'));
     }
@@ -1520,11 +1609,15 @@ export function createStudy() {
         }
         renderPaper();
         // Default PDFs straight to untouched Original Paper mode (as-is arXiv joy, no re-render!)
+        const savedPos = loadReadingPos(id);
         if (!viewModePinned) {
           setViewMode(p.has_pdf ? 'original' : 'reader', false);
         } else {
           if (viewMode !== 'reader' && p.has_pdf) ensureOriginalPages();
           renderHead();
+        }
+        if (savedPos && savedPos.page > 1 && p.has_pdf && p.page_count >= savedPos.page) {
+          requestAnimationFrame(() => scrollToOrigPage(savedPos.page, null, false));
         }
       }
     } catch { /* not ready yet */ }
@@ -1583,11 +1676,12 @@ export function createStudy() {
   }
   const paraEl = (i) => paperEl.querySelector(`.st-p[data-i="${i}"]`);
 
-  function spot(at, hue) {
+  function spot(at, hue, opts = {}) {
     unmark();
     if (!at || !paper || !paper.paras[at.i]) return null;
     const item = paper.paras[at.i];
-    syncOriginalToPara(item, hue);
+    const shouldScroll = !opts.keepPosition;
+    syncOriginalToPara(item, hue, shouldScroll);
     const p = paraEl(at.i);
     if (!p) return null;
     p.classList.add('st-focus'); p.setAttribute('data-hue', hue);
@@ -1595,7 +1689,7 @@ export function createStudy() {
       paintPara(p, item.text, at.s, at.e);
       mark = { i: at.i };
     }
-    if (viewMode !== 'original') bring(p);
+    if (shouldScroll && viewMode !== 'original') bring(p);
     return p;
   }
   function bring(target) {
@@ -1709,10 +1803,12 @@ export function createStudy() {
   function openTour(gid, idx = 0) {
     setDocked(false);
     if (gid === 'lantern') {
-      const startIdx = (viewMode !== 'reader' && paper && paper.has_pdf)
-        ? firstParaOnPage(origPage)
-        : firstPara(mark ? mark.i : null);
-      openLantern(startIdx);
+      if (viewMode !== 'reader' && paper && paper.has_pdf) {
+        origPage = detectCurrentOrigPage();
+        openLantern(firstParaOnPage(origPage), false, { keepPosition: true });
+      } else {
+        openLantern(visibleReflowPara(), false, { keepPosition: true });
+      }
       return;
     }
     const g = study && study.guides[gid];
@@ -1818,7 +1914,7 @@ export function createStudy() {
     return root;
   }
 
-  async function openLantern(i, forceRefresh = false) {
+  async function openLantern(i, forceRefresh = false, opts = {}) {
     if (!paper) return;
     i = firstPara(i);
     const item = paper.paras[i];
@@ -1827,7 +1923,7 @@ export function createStudy() {
     const total = paper.paras.filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig').length;
     const k = paper.paras.slice(0, i + 1).filter((p) => p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig').length;
     const secTitle = (paper.sections[item.sec] || {}).title || '';
-    spot({ i }, 'sun');
+    spot({ i }, 'sun', opts);
     const slot = h('div.st-lantern');
     const jump = h('select.st-jump', { 'aria-label': 'Jump to a section', onchange: (e) => { const f = +e.target.value; openLantern(firstPara(nextPara(f - 1) ?? f)); } },
       paper.sections.map((s, n) => h('option', { value: s.first, selected: n === item.sec }, s.title)));
