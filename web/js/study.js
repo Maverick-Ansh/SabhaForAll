@@ -636,21 +636,34 @@ export function createStudy() {
     origCanvas.scrollTo({ top: Math.max(0, targetTop), behavior: smooth ? 'smooth' : 'auto' });
   }
 
-  function loadOrigPageImg(rec) {
-    if (!rec || rec.loaded || origFallback || !currentId) return;
+  function loadOrigPageImg(rec, retry = 0) {
+    if (!rec || (rec.loaded && retry === 0) || origFallback || !currentId) return;
     rec.loaded = true;
-    const url = authedUrl(`/api/studies/${enc(currentId)}/page/${rec.page}.png`);
+    const base = authedUrl(`/api/studies/${enc(currentId)}/page/${rec.page}.png`);
+    const url = retry > 0 ? `${base}${base.includes('?') ? '&' : '?'}r=${retry}&t=${Date.now()}` : base;
+    rec.wrap.classList.remove('err');
+    const oldErr = rec.wrap.querySelector('.st-orig-retry');
+    if (oldErr) oldErr.remove();
     rec.img.onerror = () => {
-      if (origFallback) return;
-      origFallback = true;
-      const pdfUrl = authedUrl(`/api/studies/${enc(currentId)}/original`);
-      origPagesEl.replaceChildren(
-        h('object.st-pdf-embed', { data: `${pdfUrl}#page=${origPage}`, type: 'application/pdf' },
-          h('div.st-pdf-fallback', null,
-            h('p.dim', null, 'Open the original PDF directly in your browser:'),
-            h('a.btn.brand.sm', { href: pdfUrl, target: '_blank', rel: 'noopener' }, icon('download', 14), 'Open Original PDF'))));
+      if (retry < 2) {
+        setTimeout(() => { if (rec.wrap.isConnected) loadOrigPageImg(rec, retry + 1); }, 1100 * (retry + 1));
+        return;
+      }
+      rec.loaded = false;
+      rec.wrap.classList.add('err');
+      if (!rec.wrap.querySelector('.st-orig-retry')) {
+        const pdfUrl = authedUrl(`/api/studies/${enc(currentId)}/original`);
+        rec.wrap.appendChild(h('div.st-orig-retry', null,
+          h('span.dim', null, `Page ${rec.page} failed to load`),
+          h('div.st-orig-retry-acts', null,
+            h('button.btn.brand.sm', { type: 'button', onclick: () => loadOrigPageImg(rec, 1) }, 'Retry page'),
+            h('a.btn.ghost.sm', { href: pdfUrl, target: '_blank', rel: 'noopener' }, 'Open PDF ↗'))));
+      }
     };
-    rec.img.onload = () => { rec.wrap.classList.add('loaded'); };
+    rec.img.onload = () => {
+      rec.wrap.classList.add('loaded');
+      rec.wrap.classList.remove('err');
+    };
     rec.img.src = url;
   }
 
@@ -738,11 +751,11 @@ export function createStudy() {
           const rec = origPageEls[pg - 1];
           if (rec) loadOrigPageImg(rec);
         }
-      }, { root: origCanvas, rootMargin: '900px 0px' });
+      }, { root: origCanvas, rootMargin: '360px 0px' });
       for (const rec of origPageEls) origIo.observe(rec.wrap);
     }
-    // Load first 3 pages immediately for instant crispness
-    for (let i = 0; i < Math.min(3, origPageEls.length); i++) loadOrigPageImg(origPageEls[i]);
+    // Load first 2 pages immediately for fast, gentle startup even on 100+ page PDFs
+    for (let i = 0; i < Math.min(2, origPageEls.length); i++) loadOrigPageImg(origPageEls[i]);
     updateOriginalHighlight(false);
   }
 

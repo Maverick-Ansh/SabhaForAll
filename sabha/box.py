@@ -638,10 +638,15 @@ def ensure_hub_alive(quiet: bool = False) -> str:
     tunnel_dead = TUNNEL == "cloudflared" and bool(hub_pid) and not find("cloudflared tunnel")
     hub_unresponsive = False
     if hub_pid and not tunnel_dead:
-        try:
-            http_json("GET", f"http://127.0.0.1:{PORT}/api/boot", token=get_token(), timeout=5)
-        except Exception:
-            hub_unresponsive = True
+        hub_unresponsive = True
+        for attempt in range(3):
+            try:
+                http_json("GET", f"http://127.0.0.1:{PORT}/api/boot", token=get_token(), timeout=10)
+                hub_unresponsive = False
+                break
+            except Exception:
+                if attempt < 2:
+                    time.sleep(3)
     if not hub_pid or tunnel_dead or hub_unresponsive:
         reason = "hub stopped" if not hub_pid else ("tunnel dropped" if tunnel_dead else "hub unresponsive")
         if not quiet:

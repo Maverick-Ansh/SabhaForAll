@@ -1421,6 +1421,8 @@ def add_routes(router, hub_of, body_of) -> None:
             "Cache-Control": "public, max-age=3600",
         })
 
+    page_sem = asyncio.Semaphore(2)
+
     async def page_png(request):
         m = mgr(request)
         sid = request.match_info["id"]
@@ -1433,10 +1435,14 @@ def add_routes(router, hub_of, body_of) -> None:
         if not pdf.is_file():
             raise ApiError(404, "original PDF is not available for this study")
         out_path = m._dir(sid) / "pages" / f"page_{n}.png"
-        try:
-            rendered = await asyncio.to_thread(study_docs.render_pdf_page, pdf, n, out_path)
-        except webtools.WebError as e:
-            raise ApiError(404 if "out of range" in str(e) else 501, str(e)) from None
+        if not out_path.is_file():
+            async with page_sem:
+                try:
+                    rendered = await asyncio.to_thread(study_docs.render_pdf_page, pdf, n, out_path)
+                except webtools.WebError as e:
+                    raise ApiError(404 if "out of range" in str(e) else 501, str(e)) from None
+        else:
+            rendered = out_path
         return web.FileResponse(rendered, headers={
             "Content-Type": "image/png",
             "Cache-Control": "public, max-age=3600",
