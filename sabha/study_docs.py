@@ -1942,6 +1942,7 @@ def extract_pdf_region(pdf_path: Path, page_num: int, bbox: list[float], assets_
         rect = fitz.Rect(x0 * pw, y0 * ph, x1 * pw, y1 * ph)
 
         # Render crisp high-DPI crop PNG
+        import hashlib
         assets_dir.mkdir(parents=True, exist_ok=True)
         key = hashlib.sha1(f"{page_num}:{x0:.4f},{y0:.4f},{x1:.4f},{y1:.4f}".encode()).hexdigest()[:10]
         img_name = f"reg_p{page_num}_{key}.png"
