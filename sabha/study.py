@@ -1216,6 +1216,110 @@ class StudyManager:
                 + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_TASK}")
         return _clean_lantern_math(await self._ask(st, "lantern", user, 520, f"paragraph {i}", on_delta=stream_cb))
 
+    async def explain_region(self, sid: str, body: dict) -> dict:
+        """Crop & explain an exact user-selected PDF region [x0, y0, x1, y1] on `page` (diagrams, figures, scanned text, equations)."""
+        st = self.get(sid)
+        if st["status"] != "ready":
+            raise ApiError(409, "the paper is not ready yet")
+        pdf = self._dir(sid) / "source.pdf"
+        if not pdf.is_file():
+            raise ApiError(404, "original PDF is not available for region selection")
+        try:
+            page = int(body.get("page") or 1)
+        except (TypeError, ValueError):
+            raise ApiError(400, "page must be an integer") from None
+        bbox = body.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            raise ApiError(400, "bbox must be [x0, y0, x1, y1]")
+        req_id = _s(body.get("req_id"), 48)
+        paper = self.paper(sid)
+        try:
+            reg = await asyncio.to_thread(study_docs.extract_pdf_region, pdf, page, bbox, self._dir(sid) / "assets")
+        except webtools.WebError as e:
+            raise ApiError(400, str(e)) from None
+
+        # Gather tight surrounding context: same page + adjacent pages + any paragraphs mentioning this Figure/Table!
+        same_pg = [p["text"] for p in paper["paras"] if p.get("page") == page and p.get("text")]
+        adj_pg = [p["text"] for p in paper["paras"] if p.get("page") in (page - 1, page + 1) and p.get("text")]
+        ref_hits: list[str] = []
+        cap = reg.get("caption") or ""
+        m_ref = re.search(r"\b(Figure|Fig\.?|Table|Algorithm)\s*([\dA-Z]+(?:[.\-–][\dA-Za-z]+)*)", cap, re.I)
+        if m_ref:
+            num_tok = m_ref.group(2)
+            pat = re.compile(rf"\b(?:Fig(?:ure)?\.?|Table|Algorithm)\s*{re.escape(num_tok)}\b", re.I)
+            for p in paper["paras"]:
+                t = p.get("text") or ""
+                if pat.search(t) and t not in ref_hits:
+                    ref_hits.append(t)
+                    if len(ref_hits) >= 4:
+                        break
+
+        atlas = (st["guides"]["atlas"].get("extra") or {}).get("one_line") or _clip(st["paper"]["abstract"], 600)
+        best_txt = reg.get("ocr_text") or reg.get("pdf_text") or ""
+        if reg.get("ocr_text") and reg.get("pdf_text") and reg["ocr_text"] != reg["pdf_text"]:
+            selected_block = (
+                f"HIGH-DPI OCR OF SELECTED REGION:\n{_clip(reg['ocr_text'], 1800)}\n\n"
+                f"EMBEDDED PDF TEXT IN REGION:\n{_clip(reg['pdf_text'], 1000)}"
+            )
+        elif best_txt:
+            selected_block = f"TEXT / LABELS INSIDE SELECTED REGION:\n{_clip(best_txt, 2200)}"
+        else:
+            selected_block = "(Visual diagram / figure region with minimal text labels — use caption & surrounding page text.)"
+
+        ctx_parts = []
+        if cap:
+            ctx_parts.append(f"NEARBY CAPTION: {cap}")
+        if ref_hits:
+            ctx_parts.append("WHERE THE PAPER DISCUSSES THIS FIGURE/TABLE:\n" + "\n\n".join(_clip(x, 600) for x in ref_hits[:3]))
+        if same_pg:
+            ctx_parts.append(f"REST OF PAGE {page}:\n" + _clip("\n\n".join(same_pg), 1800))
+        elif reg.get("page_text"):
+            ctx_parts.append(f"REST OF PAGE {page}:\n" + _clip(reg["page_text"], 1800))
+        if adj_pg:
+            ctx_parts.append(f"ADJACENT PAGE CONTEXT (p.{page - 1}/p.{page + 1}):\n" + _clip("\n\n".join(adj_pg[:4]), 1000))
+
+        kind = reg["kind"]
+        if kind == "figure":
+            task = (
+                "The reader dragged a spotlight over this FIGURE / DIAGRAM on the original PDF page.\n"
+                "Explain it clearly and concretely using the labels/OCR from the diagram, its caption, and how the paper describes it:\n"
+                "**What this figure shows** Walk through the actual components, arrows/nodes/axes, and structure shown.\n"
+                "**How it works step by step** Trace an example or flow through the diagram in plain English.\n"
+                "**Why it matters here** 1–2 crisp sentences tying it to the paper's architecture/claim.\n"
+                "Be accurate — never invent labels not present in the OCR/context. Keep it crisp and insightful (under 240 words)."
+            )
+        elif kind == "equation":
+            task = LANTERN_EQUATION_TASK
+        else:
+            task = (
+                "The reader highlighted this exact region on the original PDF page.\n"
+                "Ignore any minor OCR typos from old scans and explain what this highlighted passage/box means clearly:\n"
+                "1) Plain-English explanation of what it says.\n"
+                "**Why it is here** How it fits into this section of the paper.\n"
+                "**Key terms / notation** (only if non-obvious terms or symbols appear).\n"
+                "Keep it crisp, clear, and under 210 words."
+            )
+
+        user = (
+            f"PAPER: {st['paper']['title']}\n"
+            f"THE PAPER IN ONE LINE: {atlas}\n"
+            f"PAGE: {page} (selected {kind})\n\n"
+            f"{selected_block}\n\n"
+            + "\n\n".join(ctx_parts)
+            + f"\n\n{task}"
+        )
+        stream_cb = (lambda piece: self._emit_ephemeral("study.region_delta", {"id": sid, "req_id": req_id, "delta": piece})) if req_id else None
+        text = _clean_lantern_math(await self._ask(st, "lantern", user, 720, f"region p.{page}", on_delta=stream_cb))
+        return {
+            "img": reg["img"],
+            "page": page,
+            "bbox": reg["bbox"],
+            "kind": kind,
+            "caption": cap,
+            "extracted_text": _clip(best_txt, 1400),
+            "text": text,
+        }
+
     # ------------------------------------------------------------ ask a guide anything
 
     async def ask(self, sid: str, body: dict) -> dict:
@@ -1236,6 +1340,9 @@ class StudyManager:
         selection = _s(body.get("selection"), 900)
         if selection:
             here += f"\nEXACT HIGHLIGHTED TEXT THE LEARNER SELECTED:\n\"{selection}\"\n"
+        reg_ctx = _s(body.get("region_context"), 1800)
+        if reg_ctx:
+            here += f"\nSELECTED PDF REGION CONTEXT:\n{reg_ctx}\n"
         stop = body.get("stop") if isinstance(body.get("stop"), dict) else {}
         if stop:
             here += f"\nWHAT YOU WERE SHOWING: {_s(stop.get('title'), 120)}: {_s(stop.get('say'), 700)}\n"
@@ -1476,6 +1583,9 @@ def add_routes(router, hub_of, body_of) -> None:
     async def explain(request):
         return web.json_response(await mgr(request).explain(request.match_info["id"], await body_of(request)))
 
+    async def explain_region(request):
+        return web.json_response(await mgr(request).explain_region(request.match_info["id"], await body_of(request)))
+
     async def ask(request):
         return web.json_response(await mgr(request).ask(request.match_info["id"], await body_of(request)))
 
@@ -1502,6 +1612,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_get("/api/studies/{id}/export.md", export_md)
     router.add_get("/api/studies/{id}/export.html", export_html)
     router.add_post("/api/studies/{id}/explain", explain)
+    router.add_post("/api/studies/{id}/explain_region", explain_region)
     router.add_post("/api/studies/{id}/ask", ask)
     router.add_post("/api/studies/{id}/guides/{g}/run", run)
     router.add_post("/api/studies/{id}/stop", stop)

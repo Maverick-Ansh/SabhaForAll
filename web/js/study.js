@@ -29,6 +29,37 @@ const BUSY = ['working', 'waiting'];
 const DOC_ACCEPT = '.pdf,.docx,.pptx,.md,.markdown,.txt,.html,.htm,.tex';
 const DOC_EXTS = new Set(['.pdf', '.docx', '.pptx', '.md', '.markdown', '.txt', '.html', '.htm', '.tex']);
 
+// Lazy client-side PDF.js loader (jsDelivr CDN, cached by browser) for zero-latency 60fps local page rendering
+const PDFJS_VER = '4.10.38';
+const PDFJS_BASE = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VER}/build/`;
+let pdfjsLib = null;
+let pdfjsPromise = null;
+function ensurePdfJs() {
+  if (pdfjsLib) return Promise.resolve(pdfjsLib);
+  if (!pdfjsPromise) {
+    pdfjsPromise = import(PDFJS_BASE + 'pdf.min.mjs')
+      .then((m) => {
+        if (m && m.GlobalWorkerOptions) m.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.mjs';
+        pdfjsLib = m;
+        return m;
+      })
+      .catch(() => null);
+  }
+  return pdfjsPromise;
+}
+
+// Heuristic: detect garbled embedded OCR layers in old scanned PDFs so clicks route through crisp region OCR
+function looksNoisyScan(text) {
+  const t = String(text || '').trim();
+  if (t.length < 30) return true;
+  const words = t.split(/\s+/);
+  let bad = 0;
+  for (const w of words) {
+    if (/[^A-Za-z0-9.,;:!?()[\]{}\-+=/\\'"%$]/.test(w) || (w.length >= 5 && (w.match(/[A-Z]/g) || []).length >= 3 && /[a-z]/.test(w))) bad++;
+  }
+  return (bad / Math.max(1, words.length)) > 0.2;
+}
+
 function glyph(id, size = 20) {
   return h('svg', { viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5,
     'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, (GLYPH[id] || []).map(([t, a]) => h(t, a)));
@@ -70,9 +101,13 @@ export function createStudy() {
   let origPage = 1;                     // active visible page in Original PDF viewer
   let origZoom = 1.0;                   // zoom scale for Original PDF page stack
   let origHighlight = null;             // { page, bbox, hue, i }
-  let origPageEls = [];                 // [{ page, wrap, img, hitsEl, hlEl, loaded }]
+  let origPageEls = [];                 // [{ page, wrap, canvas, img, hitsEl, hlEl, loaded, renderedZoom, rendering }]
   let origIo = null;                    // IntersectionObserver for lazy-loading crisp PDF pages
   let origFallback = false;             // true if PyMuPDF page PNG renderer unavailable
+  let pdfDoc = null;                    // client-side PDF.js document instance (zero-latency local render)
+  let pdfDocId = null;                  // study id currently loaded in pdfDoc
+  let pdfDocFailed = false;             // true if PDF.js unavailable -> graceful server PNG fallback
+  let lasso = null;                     // active click-and-drag yellow Lantern spotlight { page, wrap, boxEl, x0, y0, x1, y1, dragged }
   let showGuidesPop = false;            // compact Guides dropdown in top bar
   let zenMode = false;                  // zero-distraction full-screen reading mode
   let pendingFile = null;               // File chosen via upload picker or dropzone
@@ -419,9 +454,13 @@ export function createStudy() {
     const meta = G[tour.gid];
     let sub = meta.role;
     if (tour.gid === 'lantern' && paper) {
-      const total = paper.paras.filter((p) => p.kind === 'p').length;
-      const k = paper.paras.slice(0, tour.i + 1).filter((p) => p.kind === 'p').length;
-      sub = paper.paras[tour.i]?.kind === 'fig' ? `Figure · tap to raise` : `para ${k} of ${total}`;
+      if (tour.region) {
+        sub = `Selection · p. ${tour.region.page}`;
+      } else {
+        const total = paper.paras.filter((p) => p.kind === 'p').length;
+        const k = paper.paras.slice(0, tour.i + 1).filter((p) => p.kind === 'p').length;
+        sub = paper.paras[tour.i]?.kind === 'fig' ? `Figure · tap to raise` : `para ${k} of ${total}`;
+      }
     } else if (study && study.guides[tour.gid]) {
       const len = (study.guides[tour.gid].tour || []).length;
       sub = `${tour.idx + 1} of ${len}`;
@@ -504,9 +543,10 @@ export function createStudy() {
     if (peek && peek.mode === 'touch' && e.touches.length === 0) endPeek(false);
   }, { passive: true });
 
-  // Mouse press-and-hold on the text/doc stage (desktop)
+  // Mouse press-and-hold on the reflow text stage (desktop); PDF pages use click-and-drag yellow Lantern spotlight!
   stage.addEventListener('pointerdown', (e) => {
     if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('.st-orig-pane')) return;
     if (!canStartPeekTarget(e.target)) return;
     beginPeek('mouse', e.pointerId, e.clientX, e.clientY, e.target);
   });
@@ -605,11 +645,22 @@ export function createStudy() {
     if (tour && !win.hidden && !docked && !raf) raf = requestAnimationFrame(drawWire);
   }
 
+  let zoomReRenderT = 0;
   function applyOrigZoom() {
     const pct = Math.round(origZoom * 100);
     const maxW = Math.round(860 * origZoom);
     origPagesEl.style.setProperty('--st-pdf-w', `${maxW}px`);
     renderPdfControls();
+    if (pdfDoc && origPageEls.length) {
+      clearTimeout(zoomReRenderT);
+      zoomReRenderT = setTimeout(() => {
+        const cr = origCanvas.getBoundingClientRect();
+        for (const rec of origPageEls) {
+          const r = rec.wrap.getBoundingClientRect();
+          if (r.bottom >= cr.top - 500 && r.top <= cr.bottom + 500) renderOrigPage(rec, true);
+        }
+      }, 180);
+    }
     return pct;
   }
 
@@ -620,10 +671,10 @@ export function createStudy() {
     renderPdfControls();
     const rec = origPageEls[pg - 1];
     if (!rec) return;
-    loadOrigPageImg(rec);
+    renderOrigPage(rec);
     // Preload immediate neighbors for zero-flicker reading
-    if (origPageEls[pg - 2]) loadOrigPageImg(origPageEls[pg - 2]);
-    if (origPageEls[pg]) loadOrigPageImg(origPageEls[pg]);
+    if (origPageEls[pg - 2]) renderOrigPage(origPageEls[pg - 2]);
+    if (origPageEls[pg]) renderOrigPage(origPageEls[pg]);
     const cr = origCanvas.getBoundingClientRect();
     const wr = rec.wrap.getBoundingClientRect();
     let targetTop = wr.top - cr.top + origCanvas.scrollTop - 16;
@@ -636,15 +687,95 @@ export function createStudy() {
     origCanvas.scrollTo({ top: Math.max(0, targetTop), behavior: smooth ? 'smooth' : 'auto' });
   }
 
+  async function initClientPdf(studyId) {
+    if (!studyId || pdfDocId === studyId || pdfDocFailed) return;
+    pdfDocId = studyId;
+    const mod = await ensurePdfJs();
+    if (!mod || studyId !== currentId) {
+      if (!mod) pdfDocFailed = true;
+      return;
+    }
+    try {
+      const url = authedUrl(`/api/studies/${enc(studyId)}/original`);
+      const loadingTask = mod.getDocument({ url, disableAutoFetch: false, disableStream: false });
+      const loaded = await loadingTask.promise;
+      if (studyId !== currentId) { try { loaded.destroy(); } catch { /* ignore */ } return; }
+      pdfDoc = loaded;
+      // Immediately render all currently visible pages locally at 60fps!
+      const cr = origCanvas.getBoundingClientRect();
+      for (const rec of origPageEls) {
+        const r = rec.wrap.getBoundingClientRect();
+        if (r.bottom >= cr.top - 700 && r.top <= cr.bottom + 700) renderOrigPage(rec, true);
+      }
+    } catch {
+      if (studyId === currentId) {
+        pdfDocFailed = true;
+        // Fall back seamlessly to server PNGs for visible pages
+        const cr = origCanvas.getBoundingClientRect();
+        for (const rec of origPageEls) {
+          const r = rec.wrap.getBoundingClientRect();
+          if (r.bottom >= cr.top - 400 && r.top <= cr.bottom + 400) loadOrigPageImg(rec);
+        }
+      }
+    }
+  }
+
+  async function renderOrigPage(rec, forceCanvas = false) {
+    if (!rec || origFallback || !currentId) return;
+    // Fast path: client-side PDF.js local canvas render (~15ms, zero per-page tunnel latency!)
+    if (pdfDoc && !pdfDocFailed) {
+      const targetScale = Math.min(2.3, Math.max(1.35, (window.devicePixelRatio || 1.25) * origZoom * 1.15));
+      if (!forceCanvas && rec.renderedZoom && Math.abs(rec.renderedZoom - targetScale) < 0.15) return;
+      if (rec.rendering) return;
+      rec.rendering = true;
+      try {
+        const pdfPage = await pdfDoc.getPage(rec.page);
+        if (!rec.wrap.isConnected) return;
+        const baseVp = pdfPage.getViewport({ scale: 1 });
+        const cssW = Math.max(320, rec.wrap.clientWidth || Math.round(860 * origZoom));
+        const dpr = Math.min(2.2, window.devicePixelRatio || 1.25);
+        const effScale = Math.min(3.0, (cssW * dpr) / Math.max(1, baseVp.width));
+        const vp = pdfPage.getViewport({ scale: effScale });
+        const c = rec.canvas;
+        c.width = Math.round(vp.width);
+        c.height = Math.round(vp.height);
+        c.hidden = false;
+        const ctx = c.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, c.width, c.height);
+          await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
+          rec.renderedZoom = targetScale;
+          rec.loaded = true;
+          rec.img.hidden = true;
+          rec.wrap.classList.add('loaded');
+          rec.wrap.classList.remove('err');
+          const oldErr = rec.wrap.querySelector('.st-orig-retry');
+          if (oldErr) oldErr.remove();
+        }
+      } catch {
+        loadOrigPageImg(rec);
+      } finally {
+        rec.rendering = false;
+      }
+      return;
+    }
+    // While PDF.js is still downloading the initial PDF bytes, render first 2 pages via server PNG for instant paint;
+    // if PDF.js is unavailable, use server PNG for all pages.
+    if (pdfDocFailed || rec.page <= 2) loadOrigPageImg(rec);
+  }
+
   function loadOrigPageImg(rec, retry = 0) {
     if (!rec || (rec.loaded && retry === 0) || origFallback || !currentId) return;
     rec.loaded = true;
+    rec.img.hidden = false;
     const base = authedUrl(`/api/studies/${enc(currentId)}/page/${rec.page}.png`);
     const url = retry > 0 ? `${base}${base.includes('?') ? '&' : '?'}r=${retry}&t=${Date.now()}` : base;
     rec.wrap.classList.remove('err');
     const oldErr = rec.wrap.querySelector('.st-orig-retry');
     if (oldErr) oldErr.remove();
     rec.img.onerror = () => {
+      if (pdfDoc && !pdfDocFailed) { renderOrigPage(rec, true); return; }
       if (retry < 2) {
         setTimeout(() => { if (rec.wrap.isConnected) loadOrigPageImg(rec, retry + 1); }, 1100 * (retry + 1));
         return;
@@ -669,9 +800,78 @@ export function createStudy() {
 
   function clearOriginalPages() {
     if (origIo) { origIo.disconnect(); origIo = null; }
+    if (pdfDoc) { try { pdfDoc.destroy(); } catch { /* ignore */ } pdfDoc = null; }
+    pdfDocId = null;
+    pdfDocFailed = false;
     origPageEls = [];
     origFallback = false;
     clear(origPagesEl);
+  }
+
+  // Click-and-drag glowing yellow Lantern spotlight on ANY PDF page (works naturally anytime, even with Lantern OFF or in Zen Mode!)
+  function wirePageLasso(wrap, pg) {
+    wrap.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      if (e.target.closest('.st-orig-retry, a')) return;
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 20) return;
+      const sx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const sy = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      lasso = {
+        page: pg, wrap, rect, pid: e.pointerId,
+        startX: e.clientX, startY: e.clientY,
+        sx, sy, ex: sx, ey: sy, dragged: false, boxEl: null,
+      };
+      try { wrap.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    });
+    wrap.addEventListener('pointermove', (e) => {
+      if (!lasso || lasso.wrap !== wrap || e.pointerId !== lasso.pid) return;
+      const dist = Math.hypot(e.clientX - lasso.startX, e.clientY - lasso.startY);
+      if (!lasso.dragged && dist < 8) return;
+      if (!lasso.dragged) {
+        lasso.dragged = true;
+        lasso.boxEl = h('div.st-lasso-box', null, h('span.st-lasso-tag', null, 'Release for Lantern'));
+        wrap.appendChild(lasso.boxEl);
+        wrap.classList.add('st-lassoing');
+      }
+      const r = lasso.rect;
+      lasso.ex = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      lasso.ey = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+      const x0 = Math.min(lasso.sx, lasso.ex), x1 = Math.max(lasso.sx, lasso.ex);
+      const y0 = Math.min(lasso.sy, lasso.ey), y1 = Math.max(lasso.sy, lasso.ey);
+      lasso.boxEl.style.left = `${(x0 * 100).toFixed(2)}%`;
+      lasso.boxEl.style.top = `${(y0 * 100).toFixed(2)}%`;
+      lasso.boxEl.style.width = `${Math.max(0.5, (x1 - x0) * 100).toFixed(2)}%`;
+      lasso.boxEl.style.height = `${Math.max(0.5, (y1 - y0) * 100).toFixed(2)}%`;
+    });
+    const finishLasso = (e, cancelled = false) => {
+      if (!lasso || lasso.wrap !== wrap || e.pointerId !== lasso.pid) return;
+      const cur = lasso;
+      lasso = null;
+      try { wrap.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      wrap.classList.remove('st-lassoing');
+      if (cur.boxEl) cur.boxEl.remove();
+      if (cancelled) return;
+      if (cur.dragged) {
+        suppressClickUntil = performance.now() + 300;
+        const x0 = Math.min(cur.sx, cur.ex), x1 = Math.max(cur.sx, cur.ex);
+        const y0 = Math.min(cur.sy, cur.ey), y1 = Math.max(cur.sy, cur.ey);
+        if ((x1 - x0) * cur.rect.width >= 14 || (y1 - y0) * cur.rect.height >= 12) {
+          setDocked(false);
+          openLanternRegion(cur.page, [x0, y0, x1, y1]);
+        }
+        return;
+      }
+      // Single click on an unmapped diagram/image area while Lantern is ON: explain that visual region directly!
+      if (tour && tour.gid === 'lantern' && !e.target.closest('.st-orig-hit')) {
+        const cx = cur.sx, cy = cur.sy;
+        const bx = [Math.max(0.05, cx - 0.34), Math.max(0.04, cy - 0.14), Math.min(0.95, cx + 0.34), Math.min(0.96, cy + 0.14)];
+        setDocked(false);
+        openLanternRegion(cur.page, bx);
+      }
+    };
+    wrap.addEventListener('pointerup', (e) => finishLasso(e, false));
+    wrap.addEventListener('pointercancel', (e) => finishLasso(e, true));
   }
 
   function ensureOriginalPages() {
@@ -687,6 +887,7 @@ export function createStudy() {
       return;
     }
     if (origPageEls.length === Math.max(1, paper.page_count || 1) && origPagesEl.childElementCount > 0) {
+      initClientPdf(currentId);
       renderPdfControls();
       return;
     }
@@ -707,7 +908,8 @@ export function createStudy() {
     for (let pg = 1; pg <= total; pg++) {
       const sz = sizes[pg - 1];
       const aspect = (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) ? `${sz[0]} / ${sz[1]}` : '612 / 792';
-      const img = h('img.st-orig-img', { alt: `Page ${pg}`, draggable: 'false', decoding: 'async' });
+      const canvas = h('canvas.st-orig-canvas-pg', { hidden: true });
+      const img = h('img.st-orig-img', { alt: `Page ${pg}`, draggable: 'false', decoding: 'async', hidden: true });
       const hlEl = h('div.st-orig-hl', { hidden: true });
       const hitsEl = h('div.st-orig-hits');
       const pgParas = parasByPage.get(pg) || [];
@@ -715,11 +917,13 @@ export function createStudy() {
         const [x0, y0, x1, y1] = p.bbox;
         const w = Math.max(2, (x1 - x0) * 100);
         const ht = Math.max(1.4, (y1 - y0) * 100);
+        const area = (x1 - x0) * (y1 - y0);
+        const isVisualOrScan = p.kind === 'fig' || (area >= 0.08 && looksNoisyScan(p.text));
         hitsEl.appendChild(h('button', {
           type: 'button',
-          class: 'st-orig-hit',
+          class: 'st-orig-hit' + (isVisualOrScan ? ' is-fig' : ''),
           'data-i': String(p.i),
-          title: p.kind === 'fig' ? 'Ask Lantern to explain this figure' : p.kind === 'eq' ? 'Ask Lantern to explain this equation' : 'Ask Lantern to explain this paragraph',
+          title: isVisualOrScan ? 'Click or drag to have Lantern explain this figure/diagram' : p.kind === 'eq' ? 'Ask Lantern to explain this equation' : 'Ask Lantern to explain this paragraph (or drag anywhere to spotlight)',
           style: {
             left: `${Math.max(0, x0 * 100).toFixed(2)}%`,
             top: `${Math.max(0, y0 * 100).toFixed(2)}%`,
@@ -731,13 +935,15 @@ export function createStudy() {
             if (performance.now() < suppressClickUntil) return;
             if (!tour) return;
             setDocked(false);
-            openLantern(p.i);
+            if (isVisualOrScan) openLanternRegion(p.page, p.bbox);
+            else openLantern(p.i);
           },
         }));
       }
       const badge = h('span.st-orig-pgbadge.micro', null, String(pg));
-      const wrap = h('div.st-orig-page', { 'data-page': String(pg), style: { aspectRatio: aspect } }, img, hitsEl, hlEl, badge);
-      origPageEls.push({ page: pg, wrap, img, hitsEl, hlEl, loaded: false });
+      const wrap = h('div.st-orig-page', { 'data-page': String(pg), style: { aspectRatio: aspect } }, canvas, img, hitsEl, hlEl, badge);
+      wirePageLasso(wrap, pg);
+      origPageEls.push({ page: pg, wrap, canvas, img, hitsEl, hlEl, loaded: false, renderedZoom: 0, rendering: false });
       frag.appendChild(wrap);
     }
     origPagesEl.appendChild(frag);
@@ -749,13 +955,14 @@ export function createStudy() {
           if (!en.isIntersecting) continue;
           const pg = Number(en.target.dataset.page);
           const rec = origPageEls[pg - 1];
-          if (rec) loadOrigPageImg(rec);
+          if (rec) renderOrigPage(rec);
         }
-      }, { root: origCanvas, rootMargin: '360px 0px' });
+      }, { root: origCanvas, rootMargin: '600px 0px' });
       for (const rec of origPageEls) origIo.observe(rec.wrap);
     }
-    // Load first 2 pages immediately for fast, gentle startup even on 100+ page PDFs
-    for (let i = 0; i < Math.min(2, origPageEls.length); i++) loadOrigPageImg(origPageEls[i]);
+    // Kick off client-side PDF.js download ONCE + paint first 2 pages right away
+    initClientPdf(currentId);
+    for (let i = 0; i < Math.min(2, origPageEls.length); i++) renderOrigPage(origPageEls[i]);
     updateOriginalHighlight(false);
   }
 
@@ -767,7 +974,7 @@ export function createStudy() {
     if (!tour || !origHighlight || !origPageEls.length) return;
     const rec = origPageEls[origHighlight.page - 1];
     if (!rec) return;
-    loadOrigPageImg(rec);
+    renderOrigPage(rec);
     rec.wrap.classList.add('st-orig-active');
     if (Array.isArray(origHighlight.bbox) && origHighlight.bbox.length === 4) {
       const [x0, y0, x1, y1] = origHighlight.bbox;
@@ -1188,8 +1395,9 @@ export function createStudy() {
     renderOutline();
   }
 
-  // ---------- real-time WS updates + live token streaming for Lantern & Ask ----------
+  // ---------- real-time WS updates + live token streaming for Lantern, Region Spotlight & Ask ----------
   const lanternStreams = new Map(); // `${sid}:${i}` -> { slot, sv, started }
+  const regionStreams = new Map();  // reqId -> { slot, sv, started }
   const askStreams = new Map();     // reqId -> { box, sv, started }
   let askSeq = 0;
 
@@ -1200,7 +1408,15 @@ export function createStudy() {
     if (t === 'study.lantern_delta' && d.id === currentId && d.delta) {
       const key = `${d.id}:${d.i}`;
       const st = lanternStreams.get(key);
-      if (st && tour && tour.gid === 'lantern' && tour.i === d.i) {
+      if (st && tour && tour.gid === 'lantern' && !tour.region && tour.i === d.i) {
+        if (!st.started) { st.started = true; st.slot.replaceChildren(st.sv.el); }
+        st.sv.append(d.delta);
+      }
+      return;
+    }
+    if (t === 'study.region_delta' && d.id === currentId && d.req_id && d.delta) {
+      const st = regionStreams.get(d.req_id);
+      if (st && tour && tour.gid === 'lantern' && tour.region && tour.region.reqId === d.req_id) {
         if (!st.started) { st.started = true; st.slot.replaceChildren(st.sv.el); }
         st.sv.append(d.delta);
       }
@@ -1500,7 +1716,17 @@ export function createStudy() {
 
   function step(d) {
     if (!tour) return;
-    if (tour.gid === 'lantern') { const j = d > 0 ? nextPara(tour.i) : prevPara(tour.i); if (j != null) openLantern(j); return; }
+    if (tour.gid === 'lantern') {
+      if (tour.region) {
+        const baseIdx = firstParaOnPage(tour.region.page);
+        const j = d > 0 ? baseIdx : (prevPara(baseIdx) ?? baseIdx);
+        if (j != null) openLantern(j);
+        return;
+      }
+      const j = d > 0 ? nextPara(tour.i) : prevPara(tour.i);
+      if (j != null) openLantern(j);
+      return;
+    }
     const n = tour.idx + d, len = study.guides[tour.gid].tour.length;
     if (n < 0) return;
     if (n >= len) { closeTour(); return; }
@@ -1613,6 +1839,70 @@ export function createStudy() {
     } catch (e) {
       lanternStreams.delete(streamKey);
       if (tour && tour.gid === 'lantern' && tour.i === i) slot.replaceChildren(h('div.st-err', null, e.message), h('button.btn.sm.ghost', { onclick: () => openLantern(i, forceRefresh) }, 'Try again'));
+    }
+  }
+
+  // ---------- Lantern Custom Region Spotlight (click-and-drag yellow box or click any scanned diagram/figure) ----------
+  async function openLanternRegion(page, bbox) {
+    if (!paper || !currentId || !paper.has_pdf) return;
+    const reqId = `reg_${Date.now().toString(36)}_${++askSeq}`;
+    const regState = { page, bbox, reqId, ctx: '' };
+    tour = { gid: 'lantern', i: firstParaOnPage(page), region: regState };
+    origPage = page;
+    origHighlight = { page, bbox, hue: 'sun' };
+    unmark();
+    ensureOriginalPages();
+    updateOriginalHighlight(false);
+
+    const cropSlot = h('div.st-reg-crop', { hidden: true });
+    const slot = h('div.st-lantern');
+    slot.append(h('div.st-think.big', null, h('i'), h('i'), h('i')), h('div.micro.dim', null, `Lantern is reading your highlighted selection on page ${page}…`));
+
+    const back = h('button.btn.ghost.sm', { onclick: () => step(-1) }, chev('l'), 'Back');
+    const next = h('button.btn.brand.sm.st-next', { onclick: () => step(1) }, 'Next', chev('r'));
+    const retryBtn = h('button.btn.ghost.icon.sm', {
+      type: 'button',
+      title: 'Re-explain this highlighted region',
+      onclick: () => openLanternRegion(page, bbox),
+    }, icon('refresh', 13));
+    const sugs = ['Walk through every label & arrow in this selection', 'How does this connect to the rest of the paper?'];
+    frame(
+      'lantern',
+      `spotlight · page ${page}`,
+      [cropSlot, slot],
+      [h('span.micro.dim', null, 'Drag anywhere on PDF to spotlight'), retryBtn, h('span.spacer'), back, next],
+      () => ({ region_context: regState.ctx || `Page ${page} selected region` }),
+      false,
+      page,
+      sugs,
+    );
+
+    const sv = createStreamView();
+    regionStreams.set(reqId, { slot, sv, started: false });
+    try {
+      const r = await post(`/api/studies/${enc(currentId)}/explain_region`, { page, bbox, req_id: reqId });
+      const st = regionStreams.get(reqId);
+      regionStreams.delete(reqId);
+      if (!tour || tour.gid !== 'lantern' || !tour.region || tour.region.reqId !== reqId) return;
+      regState.ctx = [r.caption ? `Caption: ${r.caption}` : '', r.extracted_text ? `Extracted text/OCR:\n${r.extracted_text}` : '', `Lantern explanation:\n${r.text || ''}`].filter(Boolean).join('\n\n');
+      if (r.img) {
+        const imgUrl = authedUrl(`/api/studies/${enc(currentId)}/asset/${enc(r.img)}`);
+        cropSlot.hidden = false;
+        cropSlot.replaceChildren(
+          h('img.st-lantern-fig', {
+            src: imgUrl,
+            alt: r.caption || `Selected region on page ${page}`,
+            onclick: () => openLightbox({ i: tour.i, img: r.img, page, bbox, caption: r.caption || `Page ${page} selection` }),
+          }),
+          r.caption ? h('div.micro.dim.st-reg-cap', null, r.caption) : null);
+      }
+      if (st && st.started) { st.sv.finish(r.text); enhanceLanternMd(st.sv.el); }
+      else slot.replaceChildren(enhanceLanternMd(md(r.text)));
+    } catch (e) {
+      regionStreams.delete(reqId);
+      if (tour && tour.gid === 'lantern' && tour.region && tour.region.reqId === reqId) {
+        slot.replaceChildren(h('div.st-err', null, e.message), h('button.btn.sm.ghost', { onclick: () => openLanternRegion(page, bbox) }, 'Try again'));
+      }
     }
   }
 

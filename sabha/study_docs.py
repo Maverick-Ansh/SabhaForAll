@@ -1851,8 +1851,8 @@ def extract_pdf(pdf_path: Path, assets_dir: Path | None = None, *, title_hint: s
     return out
 
 
-def render_pdf_page(pdf_path: Path, page_num: int, out_path: Path, scale: float = 2.0) -> Path:
-    """Render 1-indexed PDF page to PNG (cached at out_path). Raises WebError if unavailable."""
+def render_pdf_page(pdf_path: Path, page_num: int, out_path: Path, scale: float = 1.75) -> Path:
+    """Render 1-indexed PDF page to PNG/JPEG (cached at out_path). Raises WebError if unavailable."""
     if out_path.is_file() and out_path.stat().st_size > 100:
         return out_path
     try:
@@ -1864,12 +1864,152 @@ def render_pdf_page(pdf_path: Path, page_num: int, out_path: Path, scale: float 
         if page_num < 1 or page_num > len(doc):
             raise webtools.WebError(f"page {page_num} out of range (1..{len(doc)})")
         pg = doc[page_num - 1]
-        # Keep max dimension <= 2200px so pages stay ultra-sharp yet fast over mobile tunnels
+        # Keep max dimension <= 1900px so pages stay crisp yet fast over tunnels
         max_dim = max(float(pg.rect.width), float(pg.rect.height), 1.0)
-        eff = min(scale, 2200.0 / max_dim)
+        eff = min(scale, 1900.0 / max_dim)
         pix = pg.get_pixmap(matrix=fitz.Matrix(eff, eff), alpha=False)
-        atomic_write_bytes(out_path, pix.tobytes("png"))
+        if out_path.suffix.lower() in (".jpg", ".jpeg"):
+            atomic_write_bytes(out_path, pix.tobytes("jpeg", jpg_quality=84))
+        else:
+            atomic_write_bytes(out_path, pix.tobytes("png"))
         return out_path
+    finally:
+        doc.close()
+
+
+_CAP_RE = re.compile(r"\b(?:Figure|Fig\.?|Table|Algorithm|Listing|Equation|Eq\.?)\s*[\dA-Z]+(?:[.\-–][\dA-Za-z]+)*[^\n]{0,220}", re.I)
+
+
+def _looks_noisy_ocr(text: str) -> bool:
+    """Heuristic: detect garbled embedded OCR layers in old scanned PDFs so high-DPI Tesseract runs on the crop."""
+    t = (text or "").strip()
+    if len(t) < 35:
+        return True
+    words = t.split()
+    if not words:
+        return True
+    weird = sum(1 for w in words if re.search(r"[^A-Za-z0-9.,;:!?()\[\]{}\-+=/\\'\"%$]", w) or (len(w) >= 5 and sum(c.isupper() for c in w) >= 3 and any(c.islower() for c in w)))
+    return (weird / len(words)) > 0.22
+
+
+def _ocr_image_bytes(png_path: Path) -> str:
+    """Run local Tesseract OCR on a cropped PNG if tesseract is installed on the box."""
+    import shutil
+    import subprocess
+    exe = shutil.which("tesseract")
+    if not exe:
+        return ""
+    for psm in ("6", "11"):
+        try:
+            r = subprocess.run(
+                [exe, str(png_path), "stdout", "--psm", psm, "-l", "eng"],
+                capture_output=True, text=True, timeout=14,
+            )
+            txt = (r.stdout or "").strip()
+            if txt and len(txt) >= 8:
+                return re.sub(r"\n{3,}", "\n\n", txt)[:3500]
+        except Exception:
+            continue
+    return ""
+
+
+def extract_pdf_region(pdf_path: Path, page_num: int, bbox: list[float], assets_dir: Path) -> dict:
+    """Crop an exact normalized [x0, y0, x1, y1] region from page_num, extract embedded text + OCR + nearby caption."""
+    try:
+        fitz = _pymupdf()
+    except ImportError:
+        raise webtools.WebError("PyMuPDF is not installed on this box for region cropping") from None
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        raise webtools.WebError("bbox must be [x0, y0, x1, y1]")
+    x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in bbox]
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    if (x1 - x0) < 0.015:
+        cx = (x0 + x1) * 0.5
+        x0, x1 = max(0.0, cx - 0.04), min(1.0, cx + 0.04)
+    if (y1 - y0) < 0.012:
+        cy = (y0 + y1) * 0.5
+        y0, y1 = max(0.0, cy - 0.03), min(1.0, cy + 0.03)
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        if page_num < 1 or page_num > len(doc):
+            raise webtools.WebError(f"page {page_num} out of range (1..{len(doc)})")
+        pg = doc[page_num - 1]
+        pw, ph = float(pg.rect.width), float(pg.rect.height)
+        rect = fitz.Rect(x0 * pw, y0 * ph, x1 * pw, y1 * ph)
+
+        # Render crisp high-DPI crop PNG
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha1(f"{page_num}:{x0:.4f},{y0:.4f},{x1:.4f},{y1:.4f}".encode()).hexdigest()[:10]
+        img_name = f"reg_p{page_num}_{key}.png"
+        out_path = assets_dir / img_name
+        if not (out_path.is_file() and out_path.stat().st_size > 100):
+            rdim = max(rect.width, rect.height, 1.0)
+            eff = min(2.8, 1600.0 / rdim)
+            eff = max(eff, 1.5)
+            pix = pg.get_pixmap(matrix=fitz.Matrix(eff, eff), clip=rect, alpha=False)
+            atomic_write_bytes(out_path, pix.tobytes("png"))
+
+        pdf_text = re.sub(r"\s+\n", "\n", (pg.get_text("text", clip=rect) or "").strip())
+        # Look for nearby Figure / Table / Equation captions right below or above the selected box
+        below = fitz.Rect(max(0.0, (x0 - 0.08) * pw), min(ph, y1 * ph), min(pw, (x1 + 0.08) * pw), min(ph, (y1 + 0.09) * ph))
+        above = fitz.Rect(max(0.0, (x0 - 0.08) * pw), max(0.0, (y0 - 0.07) * ph), min(pw, (x1 + 0.08) * pw), max(0.0, y0 * ph))
+        near_txt = (pg.get_text("text", clip=below) or "") + "\n" + (pg.get_text("text", clip=above) or "")
+        m_cap = _CAP_RE.search(pdf_text) or _CAP_RE.search(near_txt)
+        caption = re.sub(r"\s+", " ", m_cap.group(0)).strip() if m_cap else ""
+
+        # Check if region contains diagrams/vector drawings or raster image scans
+        has_img = False
+        try:
+            for info in pg.get_image_info(xrefs=False):
+                ib = info.get("bbox")
+                if ib and fitz.Rect(ib).intersects(rect):
+                    has_img = True
+                    break
+        except Exception:
+            pass
+        n_drawings = 0
+        try:
+            for d in pg.get_drawings():
+                dr = d.get("rect")
+                if dr and fitz.Rect(dr).intersects(rect):
+                    n_drawings += 1
+                    if n_drawings >= 8:
+                        break
+        except Exception:
+            pass
+
+        # Run crisp Tesseract OCR when embedded text is sparse, noisy/garbled (old scanned PDFs), or visual diagram
+        ocr_text = ""
+        if len(pdf_text) < 320 or _looks_noisy_ocr(pdf_text) or has_img or n_drawings >= 6:
+            ocr_text = _ocr_image_bytes(out_path)
+
+        # Classify region kind cleanly
+        area = (x1 - x0) * (y1 - y0)
+        if caption and re.match(r"^(?:Figure|Fig\.?|Table|Algorithm)", caption, re.I):
+            kind = "figure"
+        elif (has_img or n_drawings >= 8) and area >= 0.045 and len(pdf_text) < 350:
+            kind = "figure"
+        elif area < 0.07 and re.search(r"[=∑∫√±×÷λθασμΔ∇]|\\frac|\(\d+\)", (ocr_text or pdf_text)):
+            kind = "equation"
+        else:
+            kind = "passage"
+
+        page_text = re.sub(r"\n{3,}", "\n\n", (pg.get_text("text") or "").strip())[:3200]
+        return {
+            "img": img_name,
+            "page": page_num,
+            "bbox": [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)],
+            "kind": kind,
+            "caption": caption,
+            "pdf_text": pdf_text[:2800],
+            "ocr_text": ocr_text[:2800],
+            "page_text": page_text,
+            "has_visual": has_img or n_drawings >= 6,
+        }
     finally:
         doc.close()
 
