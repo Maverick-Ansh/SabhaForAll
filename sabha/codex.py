@@ -964,7 +964,7 @@ class CodexManager:
             try:
                 log.info("Re-hydrating %d repo files for mega-codex %s from %s", len(repo_files), cid, repo_url)
                 scan = await self.repos.scan(repo_url)
-                rec = self.repos.get(scan["scan_id"])
+                rec = self.repos.get(scan["id"])
                 picks = [{"path": f["path"], "mode": f.get("mode", "map")} for f in repo_files if f.get("path")]
                 rebuilt = await self.repos.build_doc(rec, picks)
                 if rebuilt.get("cells"):
