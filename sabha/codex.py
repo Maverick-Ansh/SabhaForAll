@@ -816,6 +816,9 @@ class CodexManager:
         hp = self._html_path(cid)
         if hp.is_file():
             items[f"codex/{cid}/artifact.html"] = hp
+        dp = self._doc_path(cid)
+        if dp.is_file():
+            items[f"codex/{cid}/doc.json"] = dp
         sync.mirror_later(items, f"sabha codex: {art.get('title') or cid}")
 
     def _cloud_delete(self, cid: str) -> None:
@@ -916,10 +919,71 @@ class CodexManager:
             shutil.copy2(hp, self._html_path(cid))
         except Exception:
             pass
+        try:
+            dp = hf_hub_download(repo, f"codex/{cid}/doc.json", repo_type="dataset", token=tok, local_dir=str(cache_dir))
+            shutil.copy2(dp, self._doc_path(cid))
+        except Exception:
+            pass
         art = json.loads(self._artifact_path(cid).read_text("utf-8"))
+        local_dp = self._doc_path(cid)
+        if (art.pop("_doc_external", False) or not (art.get("doc") or {}).get("cells")) and local_dp.is_file():
+            try:
+                art["doc"] = json.loads(local_dp.read_text("utf-8"))
+            except Exception:
+                pass
         self.jobs[cid] = art
         self.hub.bus.emit("codex.updated", {"job": self._summary(art)}, ephemeral=True)
         return {**art, "has_html": self._html_path(cid).is_file(), "on_box": True, "in_cloud": True}
+
+    async def ensure_hydrated(self, cid: str) -> dict:
+        """Ensure mega-scale cloud jobs (>25k LOC) have full `doc.cells` hydrated before serving or exporting `.sabha`."""
+        art = await asyncio.to_thread(self.get_or_pull, cid)
+        doc = art.get("doc") or {}
+        if doc.get("cells"):
+            return art
+        # 1. Try local doc.json if it exists
+        dp = self._doc_path(cid)
+        if dp.is_file():
+            try:
+                full_doc = await asyncio.to_thread(lambda: json.loads(dp.read_text("utf-8")))
+                if full_doc.get("cells"):
+                    art["doc"] = full_doc
+                    art.pop("_doc_external", None)
+                    if cid in self.jobs:
+                        self.jobs[cid]["doc"] = full_doc
+                    return art
+            except Exception:
+                pass
+        # 2. Re-hydrate source cells straight from GitHub if this was a mega-repo archived before doc.json mirroring
+        repo = doc.get("repo") or {}
+        repo_url = repo.get("url") or (
+            f"https://github.com/{repo['owner']}/{repo['repo']}" if repo.get("owner") and repo.get("repo") else ""
+        )
+        repo_files = repo.get("files") or []
+        if repo_url and repo_files:
+            try:
+                log.info("Re-hydrating %d repo files for mega-codex %s from %s", len(repo_files), cid, repo_url)
+                scan = await self.repos.scan(repo_url)
+                rec = self.repos.get(scan["scan_id"])
+                picks = [{"path": f["path"], "mode": f.get("mode", "map")} for f in repo_files if f.get("path")]
+                rebuilt = await self.repos.build_doc(rec, picks)
+                if rebuilt.get("cells"):
+                    # Keep existing repo metadata & stats intact while restoring full cells
+                    merged_doc = {**doc, "cells": rebuilt["cells"]}
+                    if rebuilt.get("repo") and rebuilt["repo"].get("files"):
+                        merged_doc["repo"] = {**repo, "files": rebuilt["repo"]["files"]}
+                    art["doc"] = merged_doc
+                    art.pop("_doc_external", None)
+                    if cid in self.jobs:
+                        self.jobs[cid]["doc"] = merged_doc
+                        self.jobs[cid].pop("_doc_external", None)
+                    dp.parent.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(dp.write_text, json.dumps(merged_doc, ensure_ascii=False), "utf-8")
+                    self._cloud_mirror(self.jobs.get(cid, art))
+                    log.info("Re-hydrated %d cells for %s", len(rebuilt["cells"]), cid)
+            except Exception as e:
+                log.warning("Could not re-hydrate mega-codex %s from GitHub: %s", cid, e)
+        return art
 
     def list(self) -> dict:
         merged: dict[str, dict] = {}
@@ -3794,7 +3858,7 @@ def add_routes(router, hub_of, body_of) -> None:
         return web.json_response(cx(request).explain_cells(request.match_info["id"], b.get("cells") or []))
 
     async def codex_get(request):
-        return web.json_response(await asyncio.to_thread(cx(request).get_or_pull, request.match_info["id"]))
+        return web.json_response(await cx(request).ensure_hydrated(request.match_info["id"]))
 
     async def codex_pull(request):
         return web.json_response(await asyncio.to_thread(cx(request).pull_from_cloud, request.match_info["id"]))
@@ -3888,7 +3952,7 @@ def add_routes(router, hub_of, body_of) -> None:
     async def codex_html(request):
         mgr = cx(request)
         cid = request.match_info["id"]
-        art = await asyncio.to_thread(mgr.get_or_pull, cid)
+        art = await mgr.ensure_hydrated(cid)
         p = mgr._html_path(cid)
         # Always re-render fresh if still running or missing so partial artifacts are exportable anytime!
         html = render_html(art)
@@ -3902,7 +3966,7 @@ def add_routes(router, hub_of, body_of) -> None:
         return web.Response(text=html, content_type="text/html", charset="utf-8", headers=headers)
 
     async def codex_json(request):
-        art = await asyncio.to_thread(cx(request).get_or_pull, request.match_info["id"])
+        art = await cx(request).ensure_hydrated(request.match_info["id"])
         safe_title = re.sub(r"[^A-Za-z0-9._\-]+", "_", art.get("title") or art["id"]).strip("_") or art["id"]
         return web.Response(
             text=json.dumps(art, indent=2, ensure_ascii=False),
@@ -3911,7 +3975,7 @@ def add_routes(router, hub_of, body_of) -> None:
         )
 
     async def codex_sabha(request):
-        art = await asyncio.to_thread(cx(request).get_or_pull, request.match_info["id"])
+        art = await cx(request).ensure_hydrated(request.match_info["id"])
         data = await asyncio.to_thread(build_codex_bundle, art)
         fname = safe_bundle_filename(art.get("title") or art["id"], art["id"])
         return web.Response(

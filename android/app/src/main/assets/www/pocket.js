@@ -30,6 +30,21 @@ function toggleScheme() {
   window.dispatchEvent(new Event('sabha-theme'));
 }
 
+const PK_ICONS = {
+  back: 'M15 18l-6-6 6-6',
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  share: 'M18 5a3 3 0 1 0-2.83 4l-6.34 3.17a3 3 0 1 0 0 3.66l6.34 3.17a3 3 0 1 0 .9-1.79l-6.34-3.17a3.1 3.1 0 0 0 0-.08l6.34-3.17A3 3 0 0 0 18 5z',
+  wrap: 'M4 6h16M4 12h13a3 3 0 0 1 0 6h-5M15 15l-3 3 3 3',
+};
+function pkIcon(name, size = 16) {
+  const d = PK_ICONS[name];
+  if (!d) return icon(name, size);
+  return h('svg', {
+    width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+    stroke: 'currentColor', 'stroke-width': '1.9', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  }, h('path', { d }));
+}
+
 function copyToClipboard(text, label = 'Copied') {
   if (Native && Native.copyText) {
     Native.copyText(text);
@@ -40,6 +55,14 @@ function copyToClipboard(text, label = 'Copied') {
     navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => toast('Copy failed'));
   } else {
     toast('Clipboard unavailable');
+  }
+}
+
+function shareTextNative(text) {
+  if (Native && Native.shareText) {
+    Native.shareText(text);
+  } else {
+    copyToClipboard(text, 'Copied to clipboard');
   }
 }
 
@@ -293,7 +316,7 @@ function openPaperReader(bundle) {
     h('span', null, 'Lantern'), h('span.pk-sw-track', null, h('i.pk-sw-thumb')));
   const zenBtn = h('button.pk-btn.ghost.icon.sm', { title: 'Zen mode', onclick: () => setZenMode(true) }, icon('expand', 14));
   const topbar = h('header.pk-topbar', null,
-    h('button.pk-btn.ghost.icon.sm', { title: 'Library', onclick: async () => { await refreshLibrary(); renderHome(); } }, icon('chevron-left', 16)),
+    h('button.pk-btn.ghost.icon.sm', { title: 'Library', onclick: async () => { await refreshLibrary(); renderHome(); } }, pkIcon('back', 18)),
     h('div.pk-topbar-title.pk-ellipsis', null, (st.paper && st.paper.title) || bundle.manifest.title || 'Paper'),
     lanternSw,
     zenBtn);
@@ -1019,55 +1042,14 @@ function openCodexReader(bundle) {
 
   let activeTab = 'code'; // code | overview | relations | see | ideas
   let explainMode = true; // true = Explain ON, false = pure GitHub mode
-  let copySelectMode = false; // tap start line -> scroll -> tap end line to copy range!
-  let selRange = null; // { cellIndex, startIdx, endIdx, lineObjs, copied }
+  let wrapLines = true; // true = GitHub Mobile wrapped lines (silky vertical scroll), false = horizontal scroll
+  let selRange = null; // { cellIndex, startIdx, endIdx, lineObjs, rowEls }
   let currentFile = localState.last_file || (isRepo ? (files[0] && files[0].path) : null);
   let searchQ = '';
   let drawerOpen = false;
   let constellationInst = null;
   const openLines = new Set(); // "cellIdx:lineNo"
   const openBlocks = new Set();
-  const copyBar = h('div.pk-copy-bar', { hidden: true });
-
-  function updateCopyBar() {
-    if (!selRange) { copyBar.hidden = true; return; }
-    const lo = Math.min(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
-    const hi = Math.max(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
-    const count = hi - lo + 1;
-    const loLn = selRange.lineObjs[lo] ? (isRepo ? selRange.lineObjs[lo].localN : selRange.lineObjs[lo].n) : (lo + 1);
-    const hiLn = selRange.lineObjs[hi] ? (isRepo ? selRange.lineObjs[hi].localN : selRange.lineObjs[hi].n) : (hi + 1);
-    const sliceCode = () => selRange.lineObjs.slice(lo, hi + 1).map((l) => l.text).join('\n');
-    const lbl = selRange.endIdx == null
-      ? `Start L${loLn} · scroll & tap end line`
-      : `Copied L${loLn}–L${hiLn} (${count} lines) ✓`;
-    copyBar.replaceChildren(
-      h('span.pk-ellipsis', { style: { flex: 1, fontWeight: '600' } }, lbl),
-      h('button.pk-btn.brand.sm', {
-        onclick: () => copyToClipboard(sliceCode(), `Copied ${count} line${count === 1 ? '' : 's'} (L${loLn}${hi > lo ? `–L${hiLn}` : ''})`),
-      }, icon('copy', 12), selRange.endIdx == null ? `Copy L${loLn}` : 'Copy again'),
-      h('button.pk-btn.ghost.icon.sm', {
-        onclick: () => { selRange = null; copySelectMode = false; updateCopyBar(); renderBody(); },
-      }, icon('x', 13)));
-    copyBar.hidden = false;
-  }
-
-  function handleLineRangeTap(cellIndex, idx, lineObjs) {
-    if (!selRange || selRange.cellIndex !== cellIndex || selRange.endIdx != null) {
-      // First tap: set start line!
-      selRange = { cellIndex, startIdx: idx, endIdx: null, lineObjs };
-      updateCopyBar();
-      return;
-    }
-    // Second tap: set end line & IMMEDIATELY copy full range to Android clipboard!
-    selRange.endIdx = idx;
-    const lo = Math.min(selRange.startIdx, selRange.endIdx);
-    const hi = Math.max(selRange.startIdx, selRange.endIdx);
-    const loLn = isRepo ? lineObjs[lo].localN : lineObjs[lo].n;
-    const hiLn = isRepo ? lineObjs[hi].localN : lineObjs[hi].n;
-    const code = lineObjs.slice(lo, hi + 1).map((l) => l.text).join('\n');
-    copyToClipboard(code, `Copied ${hi - lo + 1} lines (L${loLn}–L${hiLn})`);
-    updateCopyBar();
-  }
 
   function syncArtState() {
     art.seen = { blocks: [...seenBlocks], cells: [...seenCells] };
@@ -1097,20 +1079,102 @@ function openCodexReader(bundle) {
   }
 
   const explainSw = h('button.pk-switch.brand', {
-    onclick: () => { explainMode = !explainMode; renderHeader(); renderBody(); },
+    onclick: () => { explainMode = !explainMode; clearLineSelection(); renderTopbar(); renderBody(); },
   }, h('span', null, 'Explain'), h('span.pk-sw-track', null, h('i.pk-sw-thumb')));
 
-  const topbar = h('header.pk-topbar', null,
-    h('button.pk-btn.ghost.icon.sm', { title: 'Library', onclick: async () => { await refreshLibrary(); renderHome(); } }, icon('chevron-left', 16)),
-    isRepo ? h('button.pk-btn.ghost.icon.sm', { title: 'Files', onclick: () => openFileDrawer() }, icon('folder', 15)) : null,
-    h('div.pk-topbar-title.pk-ellipsis', null, art.title || bundle.manifest.title || 'Code Codex'),
-    explainSw,
-    h('button.pk-btn.ghost.icon.sm', { title: 'Zen mode', onclick: () => setZenMode(true) }, icon('expand', 14)));
-
+  const topbar = h('header.pk-topbar');
   const tabsEl = h('nav.pk-tabs');
   const bodyHost = h('div.pk-codex-body');
   const drawerBg = h('div.pk-drawer-bg', { hidden: true, onclick: (e) => { if (e.target === drawerBg) closeFileDrawer(); } });
   const zenPill = h('div.pk-zen-pill', { hidden: true });
+
+  // Zero-rebuild GitHub Mobile line selection highlight & top bar updater (< 0.5ms!)
+  function applySelectionHighlight() {
+    if (!selRange) return;
+    const lo = Math.min(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+    const hi = Math.max(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+    const rows = selRange.rowEls;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r) continue;
+      const on = i >= lo && i <= hi;
+      if (r.classList.contains('sel') !== on) r.classList.toggle('sel', on);
+    }
+  }
+
+  function clearLineSelection() {
+    if (!selRange) return;
+    for (const r of selRange.rowEls) { if (r) r.classList.remove('sel'); }
+    selRange = null;
+    renderTopbar();
+  }
+
+  function selectedCodeText() {
+    if (!selRange) return { text: '', label: '' };
+    const lo = Math.min(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+    const hi = Math.max(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+    const loLn = selRange.lineObjs[lo] ? (isRepo ? selRange.lineObjs[lo].localN : selRange.lineObjs[lo].n) : (lo + 1);
+    const hiLn = selRange.lineObjs[hi] ? (isRepo ? selRange.lineObjs[hi].localN : selRange.lineObjs[hi].n) : (hi + 1);
+    const label = hi > lo ? `Lines ${loLn} to ${hiLn}` : `Line ${loLn}`;
+    const text = selRange.lineObjs.slice(lo, hi + 1).map((l) => l.text).join('\n');
+    return { text, label };
+  }
+
+  function handleGitHubLineTap(cellIndex, idx, lineObjs, rowEls) {
+    if (selRange && selRange.cellIndex !== cellIndex) {
+      clearLineSelection();
+    }
+    if (!selRange) {
+      // 1st tap: select single line (GitHub Mobile: "Line 19")
+      selRange = { cellIndex, startIdx: idx, endIdx: null, lineObjs, rowEls };
+      applySelectionHighlight();
+      renderTopbar();
+      return;
+    }
+    if (selRange.endIdx == null) {
+      if (idx === selRange.startIdx) {
+        clearLineSelection();
+        return;
+      }
+      // 2nd tap after scrolling: extend range ("Lines 44 to 58")!
+      selRange.endIdx = idx;
+      applySelectionHighlight();
+      renderTopbar();
+      return;
+    }
+    // 3rd tap: start a fresh selection at this new line
+    for (const r of selRange.rowEls) { if (r) r.classList.remove('sel'); }
+    selRange = { cellIndex, startIdx: idx, endIdx: null, lineObjs, rowEls };
+    applySelectionHighlight();
+    renderTopbar();
+  }
+
+  function renderTopbar() {
+    explainSw.classList.toggle('on', explainMode);
+    if (selRange) {
+      const { text, label } = selectedCodeText();
+      topbar.className = 'pk-topbar pk-sel-bar';
+      topbar.replaceChildren(
+        h('button.pk-btn.ghost.icon', { title: 'Clear selection', onclick: clearLineSelection }, icon('x', 19)),
+        h('div.pk-sel-title.pk-ellipsis', null, label),
+        h('button.pk-btn.ghost.icon', {
+          title: `Share ${label}`,
+          onclick: () => shareTextNative(text),
+        }, pkIcon('share', 19)),
+        h('button.pk-btn.ghost.icon', {
+          title: `Copy ${label}`,
+          onclick: () => { copyToClipboard(text, `Copied ${label}`); clearLineSelection(); },
+        }, icon('copy', 19)));
+      return;
+    }
+    topbar.className = 'pk-topbar';
+    topbar.replaceChildren(
+      h('button.pk-btn.ghost.icon.sm', { title: 'Library', onclick: async () => { await refreshLibrary(); renderHome(); } }, pkIcon('back', 18)),
+      isRepo ? h('button.pk-btn.ghost.icon.sm', { title: 'Files', onclick: () => openFileDrawer() }, pkIcon('folder', 17)) : null,
+      h('div.pk-topbar-title.pk-ellipsis', null, art.title || bundle.manifest.title || 'Code Codex'),
+      explainSw,
+      h('button.pk-btn.ghost.icon.sm', { title: 'Zen mode', onclick: () => setZenMode(true) }, icon('expand', 14)));
+  }
 
   function setZenMode(on) {
     setZen(on);
@@ -1130,7 +1194,7 @@ function openCodexReader(bundle) {
   }
 
   function renderHeader() {
-    explainSw.classList.toggle('on', explainMode);
+    renderTopbar();
     const tabs = [
       ['code', 'Code', isRepo ? files.length : cells.length],
       ['see', 'SeeEverything', blocks.length || null],
@@ -1140,7 +1204,7 @@ function openCodexReader(bundle) {
     ];
     tabsEl.replaceChildren(...tabs.map(([id, lbl, cnt]) => h('button', {
       class: 'pk-tab' + (activeTab === id ? ' on' : ''),
-      onclick: () => { activeTab = id; renderHeader(); renderBody(); },
+      onclick: () => { clearLineSelection(); activeTab = id; renderHeader(); renderBody(); },
     }, lbl, cnt ? h('span.pk-tab-cnt', null, String(cnt)) : null)));
   }
 
@@ -1251,23 +1315,22 @@ function openCodexReader(bundle) {
     blocks.forEach((b, idx) => blockColor.set(b.id, BLOCK_HUES[idx % BLOCK_HUES.length]));
 
     const sub = h('div.pk-subbar', null,
-      isRepo ? h('button.pk-btn.sm', { onclick: openFileDrawer }, icon('folder', 13), h('span.pk-ellipsis', { style: { maxWidth: '140px' } }, currentFile || 'Choose file')) : null,
+      isRepo ? h('button.pk-btn.sm', { onclick: openFileDrawer }, pkIcon('folder', 14), h('span.pk-ellipsis', { style: { maxWidth: '150px' } }, currentFile || 'Choose file')) : null,
       h('input.pk-input', {
-        style: { height: '28px', fontSize: '12px', flex: '1 1 95px' },
+        style: { height: '28px', fontSize: '12px', flex: '1 1 90px' },
         placeholder: 'Filter…',
         value: searchQ,
-        oninput: (e) => { searchQ = e.target.value; paintCells(); },
+        oninput: (e) => { searchQ = e.target.value; clearLineSelection(); paintCells(); },
       }),
       h('button', {
-        class: 'pk-btn sm ' + (copySelectMode || selRange ? 'brand' : 'ghost'),
-        title: 'GitHub-style range copy: tap start line, scroll, tap end line',
+        class: 'pk-btn sm ' + (wrapLines ? 'ghost' : 'brand'),
+        title: wrapLines ? 'Switch to horizontal single-line scroll' : 'Wrap long lines like GitHub Mobile',
         onclick: () => {
-          copySelectMode = !copySelectMode;
-          if (!copySelectMode) { selRange = null; updateCopyBar(); }
-          else toast('Tap start line, scroll, then tap end line to copy');
+          wrapLines = !wrapLines;
+          for (const sc of scroll.querySelectorAll('.pk-code-scroller')) sc.classList.toggle('nowrap', !wrapLines);
           renderBody();
         },
-      }, icon('copy', 12), copySelectMode ? 'Selecting' : 'Copy lines'),
+      }, pkIcon('wrap', 13), wrapLines ? 'Wrap' : 'Scroll'),
       explainMode ? h('button.pk-btn.ghost.sm', {
         onclick: () => {
           const keys = [];
@@ -1286,9 +1349,13 @@ function openCodexReader(bundle) {
 
     function paintCells() {
       clear(scroll);
+      selRange = null;
+      renderTopbar();
       const q = searchQ.trim().toLowerCase();
       if (!shownCells.length) {
-        scroll.appendChild(h('div.pk-empty', null, h('p', null, 'No code cells in this view.')));
+        scroll.appendChild(h('div.pk-empty', null,
+          h('p', null, 'No code lines stored for this file.'),
+          h('p', { style: { fontSize: '12px', opacity: '0.78' } }, 'Tip: Re-download this .sabha from Sabha (mega-repos now auto-hydrate all source files).')));
         return;
       }
 
@@ -1304,7 +1371,6 @@ function openCodexReader(bundle) {
         }
         const cellBlocks = blocksByCell.get(Number(cell.index)) || [];
 
-        // Map global line number `lnObj.n` -> owning block (works cleanly for both global & 1-based line numbers!)
         const blockAtLine = new Map();
         const blockStart = new Map();
         const minN = lineObjs.length ? lineObjs[0].n : 1;
@@ -1331,16 +1397,17 @@ function openCodexReader(bundle) {
               onclick: () => copyToClipboard(lineObjs.map((l) => l.text).join('\n'), `Copied ${headerLbl} (${lineObjs.length} lines)`),
             }, icon('copy', 12), 'Copy')));
 
-        // Build clean alternating segments: full-width block banners + horizontal-scrolling code tables + full-width line notes!
-        let curTable = null;
-        let curScroll = null;
-        const flushCode = () => {
-          if (curScroll) { cellCard.appendChild(curScroll); curScroll = null; curTable = null; }
-        };
-        const ensureTable = () => {
-          if (!curTable) {
-            curTable = h('div.pk-code-lines');
-            curScroll = h('div.pk-code-scroller', null, curTable);
+        const rowEls = new Array(lineObjs.length);
+        const scrollerEl = h('div', { class: 'pk-code-scroller' + (wrapLines ? '' : ' nowrap') });
+        const frag = document.createDocumentFragment();
+        let chunkEl = null;
+        let chunkCount = 0;
+
+        const ensureChunk = () => {
+          if (!chunkEl || chunkCount >= 60) {
+            chunkEl = h('div.pk-code-chunk.pk-code-lines');
+            frag.appendChild(chunkEl);
+            chunkCount = 0;
           }
         };
 
@@ -1357,11 +1424,8 @@ function openCodexReader(bundle) {
           const hue = (explainMode && blk) ? blockColor.get(blk.id) : 'transparent';
 
           if (explainMode && blockStart.has(ln)) {
-            flushCode();
+            chunkEl = null;
             const b = blockStart.get(ln);
-            const bOpen = openBlocks.has(b.id);
-            const isDone = seenBlocks.has(b.id);
-            const isMarked = pageMarks.some((m) => m.key === `blk:${b.id}`);
             const bSummary = [
               b.core_purpose || b.summary,
               b.how && `**How:** ${b.how}`,
@@ -1369,25 +1433,41 @@ function openCodexReader(bundle) {
               b.purpose && `**Purpose:** ${b.purpose}`,
               b.why && `**Why:** ${b.why}`,
             ].filter(Boolean).join('\n\n');
-            cellCard.appendChild(h('div.pk-blk-bar', {
+            const summaryEl = bSummary ? h('div.pk-blk-summary', {
+              hidden: !openBlocks.has(b.id),
+              style: { '--blk-hue': blockColor.get(b.id) },
+            }, md(bSummary)) : null;
+
+            const doneBtn = h('button.pk-btn.ghost.icon.sm', {
+              style: { color: seenBlocks.has(b.id) ? 'var(--pk-mint)' : '' },
+              onclick: () => {
+                toggleSeenBlock(b.id);
+                doneBtn.style.color = seenBlocks.has(b.id) ? 'var(--pk-mint)' : '';
+              },
+            }, icon('check', 13));
+            const markBtn = h('button.pk-btn.ghost.icon.sm', {
+              style: { color: pageMarks.some((m) => m.key === `blk:${b.id}`) ? 'var(--pk-sun)' : '' },
+              onclick: () => {
+                toggleMark({ key: `blk:${b.id}`, block_id: b.id, cell_index: b.cell_index, label: `${b.id} ${b.title}` });
+                markBtn.style.color = pageMarks.some((m) => m.key === `blk:${b.id}`) ? 'var(--pk-sun)' : '';
+              },
+            }, icon('bookmark', 12));
+
+            frag.appendChild(h('div.pk-blk-bar', {
               'data-blk': b.id,
               style: { '--blk-hue': blockColor.get(b.id) },
             },
-              h('button.pk-btn.ghost.icon.sm', {
-                style: { color: isDone ? 'var(--pk-mint)' : '' },
-                onclick: () => { toggleSeenBlock(b.id); paintCells(); },
-              }, icon('check', 13)),
-              h('button.pk-btn.ghost.icon.sm', {
-                style: { color: isMarked ? 'var(--pk-sun)' : '' },
-                onclick: () => {
-                  toggleMark({ key: `blk:${b.id}`, block_id: b.id, cell_index: b.cell_index, label: `${b.id} ${b.title}` });
-                  paintCells();
-                },
-              }, icon('bookmark', 12)),
+              doneBtn,
+              markBtn,
               h('span.pk-blk-id', null, b.id),
               h('span.pk-blk-title', {
                 style: { cursor: 'pointer' },
-                onclick: () => { if (bOpen) openBlocks.delete(b.id); else openBlocks.add(b.id); paintCells(); },
+                onclick: () => {
+                  if (!summaryEl) return;
+                  const nextOpen = summaryEl.hidden;
+                  summaryEl.hidden = !nextOpen;
+                  if (nextOpen) openBlocks.add(b.id); else openBlocks.delete(b.id);
+                },
               }, b.title || b.id),
               h('button.pk-btn.ghost.icon.sm', {
                 title: `Copy ${b.id} code`,
@@ -1398,62 +1478,63 @@ function openCodexReader(bundle) {
                 },
               }, icon('copy', 12)),
               h('span.pk-micro', null, `L${b.start_line}-L${b.end_line}`)));
-            if (bOpen && bSummary) {
-              cellCard.appendChild(h('div.pk-blk-summary', { style: { '--blk-hue': blockColor.get(b.id) } }, md(bSummary)));
-            }
+            if (summaryEl) frag.appendChild(summaryEl);
           }
 
-          ensureTable();
+          ensureChunk();
           const lineKey = `${cell.index}:${ln}`;
-          const isOpen = explainMode && !!expJoined && openLines.has(lineKey);
-          let isSel = false, isSelStart = false, isSelEnd = false;
-          if (selRange && selRange.cellIndex === cell.index) {
-            const lo = Math.min(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
-            const hi = Math.max(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
-            isSel = idx >= lo && idx <= hi;
-            isSelStart = idx === lo;
-            isSelEnd = idx === hi;
-          }
+          let expNode = null;
+          const chevEl = explainMode ? h('span.pk-loc-chev', null, expJoined ? (openLines.has(lineKey) ? '▾' : '▸') : '') : null;
+
+          const toggleLineExp = () => {
+            if (!expJoined) return;
+            if (expNode && expNode.isConnected) {
+              expNode.remove();
+              expNode = null;
+              openLines.delete(lineKey);
+              row.classList.remove('open');
+              if (chevEl) chevEl.textContent = '▸';
+            } else {
+              expNode = h('div.pk-loc-exp', { style: { '--blk-hue': hue } }, md(expJoined));
+              row.insertAdjacentElement('afterend', expNode);
+              openLines.add(lineKey);
+              row.classList.add('open');
+              if (chevEl) chevEl.textContent = '▾';
+            }
+          };
+
           const gutterEl = h('span.pk-loc-gutter', {
-            title: 'Tap line number to select start/end for copy',
             onclick: (e) => {
               e.stopPropagation();
-              handleLineRangeTap(cell.index, idx, lineObjs);
-              paintCells();
+              handleGitHubLineTap(cell.index, idx, lineObjs, rowEls);
             },
-          },
-            String(displayLn),
-            explainMode ? h('span.pk-loc-chev', null, expJoined ? (isOpen ? '▾' : '▸') : '') : null);
+          }, String(displayLn), chevEl);
+
           const row = h('div', {
-            class: 'pk-loc'
-              + (explainMode && expJoined ? ' has-exp' : '')
-              + (isOpen ? ' open' : '')
-              + (isSel ? ' sel' : '')
-              + (isSelStart ? ' sel-start' : '')
-              + (isSelEnd ? ' sel-end' : ''),
+            class: 'pk-loc' + (explainMode && expJoined ? ' has-exp' : '') + (openLines.has(lineKey) ? ' open' : ''),
             style: { '--blk-hue': hue },
             onclick: () => {
-              if (copySelectMode || (selRange && selRange.cellIndex === cell.index && selRange.endIdx == null)) {
-                handleLineRangeTap(cell.index, idx, lineObjs);
-                paintCells();
-              } else if (explainMode && expJoined) {
-                if (openLines.has(lineKey)) openLines.delete(lineKey); else openLines.add(lineKey);
-                paintCells();
+              if (selRange || !explainMode || !expJoined) {
+                handleGitHubLineTap(cell.index, idx, lineObjs, rowEls);
+              } else {
+                toggleLineExp();
               }
             },
           },
             gutterEl,
             h('span.pk-loc-code', null, ...highlightLine(lineText, lang)));
-          curTable.appendChild(row);
-
-          if (isOpen) {
-            flushCode();
-            cellCard.appendChild(h('div.pk-loc-exp', { style: { '--blk-hue': hue } }, md(expJoined)));
+          rowEls[idx] = row;
+          chunkEl.appendChild(row);
+          if (explainMode && expJoined && openLines.has(lineKey)) {
+            expNode = h('div.pk-loc-exp', { style: { '--blk-hue': hue } }, md(expJoined));
+            chunkEl.appendChild(expNode);
           }
+          chunkCount++;
         }
-        flushCode();
 
-        // Rich notebook outputs (images / text / tracebacks)
+        scrollerEl.appendChild(frag);
+        cellCard.appendChild(scrollerEl);
+
         if (cell.output || (cell.rich_outputs && cell.rich_outputs.length)) {
           const outBox = h('div.pk-out');
           if (cell.rich_outputs && cell.rich_outputs.length) {
@@ -1601,7 +1682,7 @@ function openCodexReader(bundle) {
   }
 
   backHandler = () => {
-    if (selRange || copySelectMode) { selRange = null; copySelectMode = false; updateCopyBar(); renderBody(); return true; }
+    if (selRange) { clearLineSelection(); return true; }
     if (drawerOpen) { closeFileDrawer(); return true; }
     if (zenOn) { setZenMode(false); return true; }
     if (activeTab !== 'code') { activeTab = 'code'; renderHeader(); renderBody(); return true; }
@@ -1614,7 +1695,7 @@ function openCodexReader(bundle) {
   };
 
   clear(app);
-  app.append(topbar, tabsEl, bodyHost, copyBar, drawerBg, zenPill);
+  app.append(topbar, tabsEl, bodyHost, drawerBg, zenPill);
   renderHeader();
   renderBody();
 }
