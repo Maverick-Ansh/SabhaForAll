@@ -132,9 +132,10 @@ def build_study_bundle(
 def build_codex_bundle(art: dict) -> bytes:
     """Pack a Sabha Code Codex (code/ipynb + Vyakhya line-by-line + Rachana blocks + SeeEverything) into `.sabha`."""
     buf = io.BytesIO()
-    doc = art.get("document") or {}
+    doc = art.get("doc") or art.get("document") or {}
+    repo = doc.get("repo") or art.get("repo") or {}
     cells = doc.get("cells") or []
-    files = doc.get("files") or []
+    files = repo.get("files") or doc.get("files") or []
     stats = doc.get("stats") or {}
     lex = art.get("line_explanations") or {}
     blocks = art.get("blocks") or []
@@ -142,15 +143,24 @@ def build_codex_bundle(art: dict) -> bytes:
     rels = art.get("relations") or []
     notes = art.get("notes") or []
 
-    # Count total explained lines across all cells
+    # `line_explanations` is keyed by global line number (`{"53": {"short": ..., "detail": ...}}`),
+    # or nested in legacy test payloads (`{"cell": {"1": "..."}}`).
     explained_lines = 0
-    for cell_map in lex.values():
-        if isinstance(cell_map, dict):
-            explained_lines += len(cell_map)
+    for val in lex.values():
+        if isinstance(val, dict) and ("short" in val or "detail" in val or "explanation" in val or "text" in val):
+            explained_lines += 1
+        elif isinstance(val, dict):
+            explained_lines += len(val)
+        elif isinstance(val, str) and val.strip():
+            explained_lines += 1
 
-    repo = art.get("repo") or {}
-    title = art.get("title") or repo.get("full_name") or doc.get("filename") or art.get("id") or "Code Codex"
-    subtitle = repo.get("full_name") or doc.get("filename") or doc.get("kind") or ""
+    repo_full = (
+        f"{repo.get('owner')}/{repo.get('repo')}"
+        if repo.get("owner") and repo.get("repo")
+        else (repo.get("full_name") or "")
+    )
+    title = art.get("title") or repo_full or doc.get("title") or doc.get("filename") or art.get("id") or "Code Codex"
+    subtitle = repo_full or doc.get("title") or doc.get("filename") or doc.get("source_type") or ""
 
     manifest = {
         "format": "sabha",
@@ -159,19 +169,19 @@ def build_codex_bundle(art: dict) -> bytes:
         "id": art.get("id") or "",
         "title": str(title)[:240],
         "subtitle": str(subtitle)[:240],
-        "created_ts": art.get("created_ts") or time.time(),
+        "created_ts": art.get("created") or art.get("created_ts") or time.time(),
         "exported_ts": time.time(),
         "has_pdf": False,
         "stats": {
             "files": len(files) or int(stats.get("files") or 0),
-            "cells": len(cells),
-            "lines": int(stats.get("lines") or 0),
+            "cells": len(cells) or int(stats.get("cells") or 0),
+            "lines": int(stats.get("total_lines") or stats.get("lines") or 0),
             "explained_lines": explained_lines,
             "blocks": len(blocks),
             "multiblocks": len(mbs),
             "relations": len(rels),
             "notes": len(notes),
-            "kind": doc.get("kind") or ("repo" if repo else "code"),
+            "kind": doc.get("source_type") or doc.get("kind") or ("repo" if repo else "code"),
         },
     }
 

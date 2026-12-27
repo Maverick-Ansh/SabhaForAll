@@ -871,14 +871,60 @@ function openCodexReader(bundle) {
   leaveReader();
   const uid = bundle.uid;
   const art = bundle.artifact || {};
-  const doc = art.document || { cells: [], files: [] };
+  const doc = art.doc || art.document || { cells: [] };
+  const repo = doc.repo || art.repo || null;
   const cells = doc.cells || [];
-  const files = doc.files || [];
+  const files = (repo && repo.files) || doc.files || [];
   const isRepo = files.length > 0;
   const lex = art.line_explanations || {};
   const blocks = art.blocks || [];
   const mbs = art.multiblocks || [];
   const rels = art.relations || [];
+
+  // Normalize lines of any cell: supports real Sabha `cell.lines = [{n, text}]` AND legacy `cell.source`
+  function cellLinesOf(cell) {
+    if (Array.isArray(cell.lines) && cell.lines.length) {
+      const base = Number(cell.start_line || cell.lines[0].n || 1);
+      return cell.lines.map((l, idx) => ({
+        n: Number(l.n ?? (base + idx)),
+        localN: Number(l.local_n ?? (idx + 1)),
+        text: typeof l.text === 'string' ? l.text : String(l.raw || ''),
+      }));
+    }
+    const raw = typeof cell.source === 'string' ? cell.source : (typeof cell.code === 'string' ? cell.code : '');
+    if (!raw) return [];
+    const base = Number(cell.start_line || 1);
+    return raw.split('\n').map((text, idx) => ({ n: base + idx, localN: idx + 1, text }));
+  }
+
+  function cellPathOf(cell) {
+    return cell.path || cell.file_path || cell.label || '';
+  }
+
+  function lineExpOf(cell, lnObj) {
+    // Primary real Sabha schema: flat `lex[String(lnObj.n)] = { short, detail, why }`
+    const flat = lex[String(lnObj.n)];
+    if (flat) {
+      if (typeof flat === 'string') return { short: '', detail: flat };
+      if (flat.short || flat.detail || flat.explanation || flat.text || flat.summary) {
+        return {
+          short: flat.short || '',
+          detail: flat.detail || flat.explanation || flat.text || flat.summary || '',
+          why: flat.why || '',
+        };
+      }
+    }
+    // Fallback nested schema `lex[String(cell.index)][String(lnObj.localN)]`
+    const nested = lex[String(cell.index)];
+    if (nested && typeof nested === 'object') {
+      const hit = nested[String(lnObj.localN)] || nested[String(lnObj.n)];
+      if (typeof hit === 'string') return { short: '', detail: hit };
+      if (hit && typeof hit === 'object') {
+        return { short: hit.short || '', detail: hit.detail || hit.explanation || hit.text || '', why: hit.why || '' };
+      }
+    }
+    return null;
+  }
 
   // Merge locally persisted reading state (seen, page_marks, extra offline notes, last_file)
   const localState = { ...(bundle.state || {}) };
@@ -1033,7 +1079,8 @@ function openCodexReader(bundle) {
   function jumpToBlock(bid) {
     const b = blocks.find((x) => x.id === bid);
     if (!b) return;
-    if (isRepo && b.file_path) currentFile = b.file_path;
+    const targetPath = b.file_path || b.cell_label || (cells[b.cell_index] ? cellPathOf(cells[b.cell_index]) : '');
+    if (isRepo && targetPath) currentFile = targetPath;
     activeTab = 'code';
     openBlocks.add(b.id);
     renderHeader();
@@ -1060,8 +1107,11 @@ function openCodexReader(bundle) {
   }
 
   function renderCodeTab() {
+    const fileEntry = isRepo ? files.find((f) => f.path === currentFile) : null;
     const shownCells = isRepo
-      ? cells.filter((c) => (c.file_path || '') === currentFile)
+      ? (fileEntry && Array.isArray(fileEntry.cells) && fileEntry.cells.length
+        ? fileEntry.cells.map((ci) => cells.find((c) => Number(c.index) === Number(ci))).filter(Boolean)
+        : cells.filter((c) => cellPathOf(c) === currentFile))
       : cells;
 
     const blocksByCell = new Map();
@@ -1083,11 +1133,11 @@ function openCodexReader(bundle) {
       }),
       explainMode ? h('button.pk-btn.ghost.sm', {
         onclick: () => {
-          // Toggle all explained lines in current view
           const keys = [];
           for (const c of shownCells) {
-            const cmap = lex[String(c.index)] || {};
-            for (const ln of Object.keys(cmap)) keys.push(`${c.index}:${ln}`);
+            for (const lnObj of cellLinesOf(c)) {
+              if (lineExpOf(c, lnObj)) keys.push(`${c.index}:${lnObj.n}`);
+            }
           }
           const anyOpen = keys.some((k) => openLines.has(k));
           for (const k of keys) { if (anyOpen) openLines.delete(k); else openLines.add(k); }
@@ -1106,33 +1156,37 @@ function openCodexReader(bundle) {
       }
 
       for (const cell of shownCells) {
-        if (cell.cell_type === 'markdown') {
-          if (q && !(cell.source || '').toLowerCase().includes(q)) continue;
-          scroll.appendChild(h('div.pk-cell', null, h('div.pk-md-cell', null, md(cell.source || ''))));
+        const lineObjs = cellLinesOf(cell);
+        const lang = (cell.language || doc.language || '').toLowerCase();
+        const isMd = cell.cell_type === 'markdown' || lang === 'markdown';
+        if (isMd) {
+          const mdText = lineObjs.map((l) => l.text).join('\n');
+          if (q && !mdText.toLowerCase().includes(q)) continue;
+          scroll.appendChild(h('div.pk-cell', null, h('div.pk-md-cell', null, md(mdText))));
           continue;
         }
         const cellBlocks = blocksByCell.get(Number(cell.index)) || [];
-        const lineExpMap = lex[String(cell.index)] || {};
-        const rawLines = (cell.source || '').split('\n');
-        const lang = (cell.language || doc.language || '').toLowerCase();
 
-        // Map line number -> owning block (1-indexed)
+        // Map global line number `lnObj.n` -> owning block (works cleanly for both global & 1-based line numbers!)
         const blockAtLine = new Map();
         const blockStart = new Map();
+        const minN = lineObjs.length ? lineObjs[0].n : 1;
+        const maxN = lineObjs.length ? lineObjs[lineObjs.length - 1].n : 1;
         for (const b of cellBlocks) {
-          const s = Number(b.start_line || 1), e = Number(b.end_line || rawLines.length);
-          blockStart.set(s, b);
+          const s = Math.max(minN, Number(b.start_line || minN));
+          const e = Math.min(maxN, Number(b.end_line || maxN));
+          if (!blockStart.has(s)) blockStart.set(s, b);
           for (let ln = s; ln <= e; ln++) blockAtLine.set(ln, b);
         }
 
         const headerLbl = cell.execution_count != null
           ? `In [${cell.execution_count}]:`
-          : (cell.file_path ? cell.file_path.split('/').pop() : `Cell ${cell.index + 1}`);
-        const nExp = Object.keys(lineExpMap).length;
+          : (cellPathOf(cell) ? cellPathOf(cell).split('/').pop() : `Cell ${cell.index + 1}`);
+        const nExp = lineObjs.reduce((acc, l) => acc + (lineExpOf(cell, l) ? 1 : 0), 0);
         const cellCard = h('div.pk-cell', null,
           h('div.pk-cell-head', null,
             h('strong', null, headerLbl),
-            h('span', null, `${rawLines.length} lines`),
+            h('span', null, `${lineObjs.length} lines`),
             explainMode && nExp ? h('span.pk-card-badge.codex', { style: { marginLeft: 'auto' } }, `${nExp} notes`) : null));
 
         // Build clean alternating segments: full-width block banners + horizontal-scrolling code tables + full-width line notes!
@@ -1148,12 +1202,14 @@ function openCodexReader(bundle) {
           }
         };
 
-        for (let idx = 0; idx < rawLines.length; idx++) {
-          const ln = idx + 1;
-          const lineText = rawLines[idx];
-          const expObj = lineExpMap[String(ln)];
-          const expText = typeof expObj === 'string' ? expObj : (expObj && (expObj.explanation || expObj.text || expObj.summary)) || '';
-          if (q && !lineText.toLowerCase().includes(q) && !expText.toLowerCase().includes(q)) continue;
+        for (let idx = 0; idx < lineObjs.length; idx++) {
+          const lnObj = lineObjs[idx];
+          const ln = lnObj.n;
+          const displayLn = isRepo ? lnObj.localN : lnObj.n;
+          const lineText = lnObj.text;
+          const exp = lineExpOf(cell, lnObj);
+          const expJoined = exp ? [exp.short ? `**${exp.short}**` : '', exp.detail, exp.why].filter(Boolean).join('\n\n') : '';
+          if (q && !lineText.toLowerCase().includes(q) && !expJoined.toLowerCase().includes(q)) continue;
 
           const blk = blockAtLine.get(ln);
           const hue = (explainMode && blk) ? blockColor.get(blk.id) : 'transparent';
@@ -1164,6 +1220,13 @@ function openCodexReader(bundle) {
             const bOpen = openBlocks.has(b.id);
             const isDone = seenBlocks.has(b.id);
             const isMarked = pageMarks.some((m) => m.key === `blk:${b.id}`);
+            const bSummary = [
+              b.core_purpose || b.summary,
+              b.how && `**How:** ${b.how}`,
+              b.codebase_role && `**Role:** ${b.codebase_role}`,
+              b.purpose && `**Purpose:** ${b.purpose}`,
+              b.why && `**Why:** ${b.why}`,
+            ].filter(Boolean).join('\n\n');
             cellCard.appendChild(h('div.pk-blk-bar', {
               'data-blk': b.id,
               style: { '--blk-hue': blockColor.get(b.id) },
@@ -1185,32 +1248,31 @@ function openCodexReader(bundle) {
                 onclick: () => { if (bOpen) openBlocks.delete(b.id); else openBlocks.add(b.id); paintCells(); },
               }, b.title || b.id),
               h('span.pk-micro', null, `L${b.start_line}-L${b.end_line}`)));
-            if (bOpen && (b.summary || b.purpose || b.why)) {
-              cellCard.appendChild(h('div.pk-blk-summary', { style: { '--blk-hue': blockColor.get(b.id) } },
-                md([b.summary, b.purpose && `**Purpose:** ${b.purpose}`, b.why && `**Why:** ${b.why}`].filter(Boolean).join('\n\n'))));
+            if (bOpen && bSummary) {
+              cellCard.appendChild(h('div.pk-blk-summary', { style: { '--blk-hue': blockColor.get(b.id) } }, md(bSummary)));
             }
           }
 
           ensureTable();
           const lineKey = `${cell.index}:${ln}`;
-          const isOpen = explainMode && !!expText && openLines.has(lineKey);
+          const isOpen = explainMode && !!expJoined && openLines.has(lineKey);
           const row = h('div', {
-            class: 'pk-loc' + (explainMode && expText ? ' has-exp' : '') + (isOpen ? ' open' : ''),
+            class: 'pk-loc' + (explainMode && expJoined ? ' has-exp' : '') + (isOpen ? ' open' : ''),
             style: { '--blk-hue': hue },
-            onclick: explainMode && expText ? () => {
+            onclick: explainMode && expJoined ? () => {
               if (openLines.has(lineKey)) openLines.delete(lineKey); else openLines.add(lineKey);
               paintCells();
             } : null,
           },
             h('span.pk-loc-gutter', null,
-              String(ln),
-              explainMode ? h('span.pk-loc-chev', null, expText ? (isOpen ? '▾' : '▸') : '') : null),
+              String(displayLn),
+              explainMode ? h('span.pk-loc-chev', null, expJoined ? (isOpen ? '▾' : '▸') : '') : null),
             h('span.pk-loc-code', null, ...highlightLine(lineText, lang)));
           curTable.appendChild(row);
 
           if (isOpen) {
             flushCode();
-            cellCard.appendChild(h('div.pk-loc-exp', { style: { '--blk-hue': hue } }, md(expText)));
+            cellCard.appendChild(h('div.pk-loc-exp', { style: { '--blk-hue': hue } }, md(expJoined)));
           }
         }
         flushCode();
@@ -1251,7 +1313,7 @@ function openCodexReader(bundle) {
       const terms = query.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
       const scored = [];
       for (const b of blocks) {
-        const hay = `${b.id} ${b.title || ''} ${b.summary || ''} ${b.purpose || ''} ${b.file_path || ''}`.toLowerCase();
+        const hay = `${b.id} ${b.title || ''} ${b.core_purpose || b.summary || ''} ${b.codebase_role || ''} ${b.cell_label || b.file_path || ''}`.toLowerCase();
         let sc = 0;
         for (const t of terms) if (hay.includes(t)) sc += 2;
         if (sc > 0) scored.push({ sc, b });
@@ -1259,8 +1321,8 @@ function openCodexReader(bundle) {
       scored.sort((a, b) => b.sc - a.sc);
       const hits = scored.slice(0, 10).map(({ b }) => ({
         id: b.id, title: b.title || b.id,
-        why: (b.summary || b.purpose || '').slice(0, 120),
-        where: `${b.file_path || `cell ${b.cell_index}`} L${b.start_line || 1}`,
+        why: (b.core_purpose || b.summary || b.codebase_role || '').slice(0, 140),
+        where: `${b.cell_label || b.file_path || `cell ${b.cell_index}`} L${b.start_line || 1}`,
       }));
       return {
         q: query, via: 'local',
@@ -1290,10 +1352,12 @@ function openCodexReader(bundle) {
     } else {
       for (const mb of mbs) {
         const kids = (mb.block_ids || []).map((bid) => blocks.find((b) => b.id === bid)).filter(Boolean);
+        const mbDesc = mb.core_purpose || mb.summary || mb.architecture_role || '';
         scroll.appendChild(h('div.pk-sec-card', null,
           h('div.pk-micro', null, mb.id || 'System'),
           h('h3', null, mb.title || mb.name || mb.id),
-          mb.summary ? h('p', null, mb.summary) : null,
+          mbDesc ? h('p', null, mbDesc) : null,
+          mb.key_outcomes ? h('p', { style: { fontSize: '12px', color: 'var(--pk-mint)' } }, mb.key_outcomes) : null,
           h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } },
             kids.map((b) => h('button.pk-btn.sm', { onclick: () => jumpToBlock(b.id) }, `${b.id} · ${(b.title || '').slice(0, 26)}`)))));
       }

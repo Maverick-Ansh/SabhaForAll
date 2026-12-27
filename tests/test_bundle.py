@@ -132,30 +132,34 @@ def test_codex_bundle_roundtrip():
     art = {
         "id": "cx_abc123",
         "title": "Maverick-Ansh/agy-research-archive",
-        "created_ts": 1700000000.0,
-        "repo": {"full_name": "Maverick-Ansh/agy-research-archive"},
-        "document": {
-            "kind": "repo",
-            "language": "python",
-            "stats": {"files": 2, "cells": 3, "lines": 25},
-            "files": [
-                {"path": "nb.ipynb", "lines": 15},
-                {"path": "core.py", "lines": 10},
-            ],
+        "created": 1700000000.0,
+        "doc": {
+            "title": "Maverick-Ansh/agy-research-archive",
+            "source_type": "repo",
+            "stats": {"files": 2, "cells": 3, "total_lines": 25},
+            "repo": {
+                "owner": "Maverick-Ansh",
+                "repo": "agy-research-archive",
+                "files": [
+                    {"path": "nb.ipynb", "cells": [0, 1], "lines": 15},
+                    {"path": "core.py", "cells": [2], "lines": 10},
+                ],
+            },
             "cells": [
-                {"index": 0, "file_path": "nb.ipynb", "cell_type": "markdown", "source": "# SIVA Overview"},
-                {"index": 1, "file_path": "nb.ipynb", "cell_type": "code", "execution_count": 1, "source": "x = 42\nprint(x)", "output": "42\n"},
-                {"index": 2, "file_path": "core.py", "cell_type": "code", "source": "def run(x):\n    return x * 2"},
+                {"index": 0, "path": "nb.ipynb", "cell_type": "markdown", "lines": [{"n": 1, "text": "# SIVA Overview"}]},
+                {"index": 1, "path": "nb.ipynb", "execution_count": 1, "lines": [{"n": 2, "text": "x = 42"}, {"n": 3, "text": "print(x)"}], "output": "42\n"},
+                {"index": 2, "path": "core.py", "start_line": 4, "end_line": 5, "lines": [{"n": 4, "text": "def run(x):"}, {"n": 5, "text": "    return x * 2"}]},
             ],
         },
         "line_explanations": {
-            "1": {"1": "Assigns 42 to x.", "2": "Prints x."},
-            "2": {"1": "Defines run helper."},
+            "2": {"short": "Set x", "detail": "Assigns 42 to x."},
+            "3": {"short": "Print x", "detail": "Prints x."},
+            "4": {"short": "Define run", "detail": "Defines run helper."},
         },
         "blocks": [
-            {"id": "B1", "title": "Runner", "cell_index": 2, "file_path": "core.py", "start_line": 1, "end_line": 2, "summary": "Doubles input."},
+            {"id": "B1", "title": "Runner", "cell_index": 2, "cell_label": "core.py", "start_line": 4, "end_line": 5, "core_purpose": "Doubles input."},
         ],
-        "multiblocks": [{"id": "M1", "title": "Core Pipeline", "block_ids": ["B1"]}],
+        "multiblocks": [{"id": "MB01", "title": "Core Pipeline", "core_purpose": "Core loop.", "block_ids": ["B1"]}],
         "relations": [{"from": "B1", "to": "B1", "kind": "invokes", "why": "self test"}],
         "notes": [{"id": "n1", "kind": "idea", "text": "Try fp8"}],
     }
@@ -166,14 +170,15 @@ def test_codex_bundle_roundtrip():
     assert m["kind"] == "codex"
     assert m["stats"]["files"] == 2
     assert m["stats"]["cells"] == 3
+    assert m["stats"]["lines"] == 25
     assert m["stats"]["explained_lines"] == 3
     assert m["stats"]["blocks"] == 1
     assert m["stats"]["relations"] == 1
     assert MIME_SABHA == "application/vnd.sabha+zip"
     with zipfile.ZipFile(BytesIO(raw), "r") as zf:
         parsed = json.loads(zf.read("artifact.json"))
-        assert parsed["document"]["cells"][0]["cell_type"] == "markdown"
-        assert parsed["line_explanations"]["1"]["1"] == "Assigns 42 to x."
+        assert parsed["doc"]["cells"][0]["cell_type"] == "markdown"
+        assert parsed["line_explanations"]["2"]["detail"] == "Assigns 42 to x."
 
 
 def test_link_paths_allow_sabha_downloads():
