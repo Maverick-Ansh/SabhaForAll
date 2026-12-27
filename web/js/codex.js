@@ -702,14 +702,57 @@ export function createCodex() {
     } catch { /* offline or not signed in */ }
   }
 
+  const loadingFilePaths = new Set();
+  const jobCache = new Map();
+
+  async function ensureFileCells(path) {
+    if (!art || !path) return;
+    const allCells = (art.doc && art.doc.cells) || [];
+    const need = allCells.some((c) => fileOfCell(c) === path && c._lazy);
+    if (!need || loadingFilePaths.has(path)) return;
+    loadingFilePaths.add(path);
+    const jobId = art.id;
+    try {
+      const res = await get(`/api/codex/${enc(jobId)}/cells?path=${enc(path)}`);
+      if (!art || art.id !== jobId) return;
+      const byIdx = new Map((res.cells || []).map((c) => [Number(c.index), c]));
+      art.doc.cells = (art.doc.cells || []).map((c) => byIdx.get(Number(c.index)) || c);
+      if (res.line_explanations && typeof res.line_explanations === 'object') {
+        art.line_explanations = { ...(art.line_explanations || {}), ...res.line_explanations };
+      }
+      jobCache.set(jobId, art);
+      renderWorkspace();
+    } catch { /* ignore */ } finally {
+      loadingFilePaths.delete(path);
+    }
+  }
+
   async function loadJob(id, { force = false } = {}) {
     if (!id) return;
+    const switching = !art || art.id !== id;
     selectedId = id;
     store('sabha.codex.job', id);
     renderJobsBar();
+    if (switching) {
+      intakeOpen = false;
+      renderIntakeVisibility();
+      if (jobCache.has(id)) {
+        // 0ms instant switch from memory cache while fresh state syncs silently!
+        art = jobCache.get(id);
+        openFile = null;
+        renderWorkspace();
+      } else {
+        clear(workspace);
+        workspace.appendChild(h('div.cx-empty', null,
+          h('div.cx-empty-t', null, 'Opening codebase…'),
+          h('div.dim', null, 'Loading file tree & map…')));
+      }
+    }
     try {
-      const next = await get(`/api/codex/${enc(id)}`);
-      const firstLoad = !art || art.id !== next.id;
+      const qFile = (!switching && openFile) ? `&file=${enc(openFile)}` : '';
+      const next = await get(`/api/codex/${enc(id)}?slim=1${qFile}`);
+      if (selectedId !== id) return;
+      const firstLoad = !art || art.id !== next.id || switching;
       if (!firstLoad && !force && hasOpenComposer()) {
         // Never tear down the workspace DOM while the user is writing an idea/note!
         deferredRefresh = true;
@@ -718,7 +761,15 @@ export function createCodex() {
         paintAgents();
         return;
       }
+      // Preserve any already-hydrated lazy cells across refreshes/re-visits
+      const prevArt = jobCache.get(id) || (art && art.id === id ? art : null);
+      if (prevArt && prevArt.doc && Array.isArray(prevArt.doc.cells) && next.doc && Array.isArray(next.doc.cells)) {
+        const prevLoaded = new Map(prevArt.doc.cells.filter((c) => c && !c._lazy).map((c) => [Number(c.index), c]));
+        next.doc.cells = next.doc.cells.map((c) => (c && c._lazy && prevLoaded.has(Number(c.index))) ? prevLoaded.get(Number(c.index)) : c);
+        if (prevArt.line_explanations) next.line_explanations = { ...prevArt.line_explanations, ...(next.line_explanations || {}) };
+      }
       art = next;
+      jobCache.set(id, art);
       if (firstLoad) {
         openLoc.clear(); openBlk.clear(); openMb.clear(); openOut.clear();
         repoTreeOpen.clear();
@@ -2151,6 +2202,9 @@ export function createCodex() {
 
       const main = h('div.cx-code-col');
       const cells = cellsByPath.get(openFile) || [];
+      if (cells.some((c) => c && c._lazy)) {
+        ensureFileCells(openFile);
+      }
       const codeCells = cells.filter((c) => c.cell_type !== 'markdown');
       const mdCells = cells.filter((c) => c.cell_type === 'markdown');
       const fmeta = files.find((f) => f.path === openFile) || {};

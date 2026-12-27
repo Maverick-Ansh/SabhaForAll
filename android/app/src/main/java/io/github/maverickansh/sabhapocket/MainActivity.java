@@ -246,6 +246,10 @@ public class MainActivity extends AppCompatActivity {
                         if ("data".equals(sub)) {
                             return jsonResponse(200, store.readBundlePayloadJson(uid));
                         }
+                        if ("cell".equals(sub) && segs.size() >= 5) {
+                            int ci = Integer.parseInt(segs.get(4));
+                            return jsonResponse(200, store.readCellJson(uid, ci));
+                        }
                         if ("page".equals(sub) && segs.size() >= 5) {
                             String pgToken = segs.get(4).replace(".jpg", "").replace(".png", "");
                             int pg = Integer.parseInt(pgToken);
@@ -388,7 +392,7 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public String getAppVersion() {
-            return "1.0.4";
+            return "1.0.5";
         }
     }
 }

@@ -1347,6 +1347,24 @@ function openCodexReader(bundle) {
 
     const scroll = h('div.pk-code-scroll.pk-scroll');
 
+    async function hydrateLazyCells(targetCells) {
+      const lazyOnes = targetCells.filter((c) => c && c._lazy && !c._loading);
+      if (!lazyOnes.length) return false;
+      for (const c of lazyOnes) c._loading = true;
+      await Promise.all(lazyOnes.map(async (c) => {
+        try {
+          const full = await fetchJson(`/api/bundles/${enc(uid)}/cell/${enc(c.index)}`);
+          if (full && !full.error) {
+            Object.assign(c, full);
+            c._lazy = false;
+          }
+        } catch { /* ignore */ } finally {
+          c._loading = false;
+        }
+      }));
+      return true;
+    }
+
     function paintCells() {
       clear(scroll);
       selRange = null;
@@ -1356,6 +1374,11 @@ function openCodexReader(bundle) {
         scroll.appendChild(h('div.pk-empty', null,
           h('p', null, 'No code lines stored for this file.'),
           h('p', { style: { fontSize: '12px', opacity: '0.78' } }, 'Tip: Re-download this .sabha from Sabha (mega-repos now auto-hydrate all source files).')));
+        return;
+      }
+      if (shownCells.some((c) => c && c._lazy)) {
+        scroll.appendChild(h('div.pk-empty', null, h('p', null, 'Loading file…')));
+        hydrateLazyCells(shownCells).then(() => paintCells());
         return;
       }
 

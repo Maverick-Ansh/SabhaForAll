@@ -935,6 +935,78 @@ class CodexManager:
         self.hub.bus.emit("codex.updated", {"job": self._summary(art)}, ephemeral=True)
         return {**art, "has_html": self._html_path(cid).is_file(), "on_box": True, "in_cloud": True}
 
+    def slim_view(self, art: dict, file_path: str = "") -> dict:
+        """Return a fast lightweight payload for mega-repos (>2500 LOC): full metadata/blocks/relations + ONLY active file's code lines."""
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        total_lines = (doc.get("stats") or {}).get("total_lines") or 0
+        if len(cells) <= 16 and total_lines <= 2500:
+            return art
+        repo = doc.get("repo") or {}
+        files = repo.get("files") or []
+        target_path = file_path or (files[0].get("path") if files else "")
+        keep_indices: set[int] = set()
+        if target_path and files:
+            for f in files:
+                if f.get("path") == target_path:
+                    for ci in (f.get("cells") or []):
+                        keep_indices.add(int(ci))
+                    break
+        if not keep_indices and cells:
+            first_p = cells[0].get("path") or cells[0].get("label") or ""
+            for c in cells:
+                if (c.get("path") or c.get("label") or "") == first_p:
+                    keep_indices.add(int(c.get("index", 0)))
+                elif keep_indices:
+                    break
+        slim_cells = []
+        keep_line_nos: set[str] = set()
+        for c in cells:
+            ci = int(c.get("index", 0))
+            if ci in keep_indices:
+                slim_cells.append(c)
+                for ln in (c.get("lines") or []):
+                    keep_line_nos.add(str(ln.get("n")))
+            else:
+                slim_cells.append({
+                    k: v for k, v in c.items()
+                    if k not in ("lines", "output", "rich_outputs", "markdown", "source", "code")
+                } | {"lines": [], "_lazy": True})
+        lex = art.get("line_explanations") or {}
+        slim_lex = {k: v for k, v in lex.items() if k in keep_line_nos} if len(lex) > 400 else lex
+        return {
+            **art,
+            "_slim": True,
+            "doc": {**doc, "cells": slim_cells},
+            "line_explanations": slim_lex,
+        }
+
+    def get_cells_slice(self, art: dict, *, file_path: str = "", indices: list[int] | None = None) -> dict:
+        """Return full `cells` + matching `line_explanations` for a single file or list of cell indices."""
+        doc = art.get("doc") or {}
+        cells = doc.get("cells") or []
+        want: set[int] = set(indices or [])
+        if file_path:
+            repo = doc.get("repo") or {}
+            for f in (repo.get("files") or []):
+                if f.get("path") == file_path:
+                    for ci in (f.get("cells") or []):
+                        want.add(int(ci))
+                    break
+            if not want:
+                for c in cells:
+                    if (c.get("path") or c.get("file_path") or c.get("label") or "") == file_path:
+                        want.add(int(c.get("index", 0)))
+        picked = [c for c in cells if int(c.get("index", -1)) in want]
+        lex = art.get("line_explanations") or {}
+        sub_lex: dict[str, object] = {}
+        for c in picked:
+            for ln in (c.get("lines") or []):
+                k = str(ln.get("n"))
+                if k in lex:
+                    sub_lex[k] = lex[k]
+        return {"cells": picked, "line_explanations": sub_lex}
+
     async def ensure_hydrated(self, cid: str) -> dict:
         """Ensure mega-scale cloud jobs (>25k LOC) have full `doc.cells` hydrated before serving or exporting `.sabha`."""
         art = await asyncio.to_thread(self.get_or_pull, cid)
@@ -3858,7 +3930,22 @@ def add_routes(router, hub_of, body_of) -> None:
         return web.json_response(cx(request).explain_cells(request.match_info["id"], b.get("cells") or []))
 
     async def codex_get(request):
-        return web.json_response(await cx(request).ensure_hydrated(request.match_info["id"]))
+        mgr = cx(request)
+        art = await mgr.ensure_hydrated(request.match_info["id"])
+        if request.query.get("slim") == "1":
+            fp = request.query.get("file") or ""
+            payload = await asyncio.to_thread(mgr.slim_view, art, fp)
+            return web.json_response(payload)
+        return web.json_response(art)
+
+    async def codex_cells(request):
+        mgr = cx(request)
+        art = await mgr.ensure_hydrated(request.match_info["id"])
+        fp = request.query.get("path") or ""
+        raw_idx = request.query.get("indices") or ""
+        idxs = [int(x) for x in raw_idx.split(",") if x.strip().isdigit()] if raw_idx else None
+        payload = await asyncio.to_thread(mgr.get_cells_slice, art, file_path=fp, indices=idxs)
+        return web.json_response(payload)
 
     async def codex_pull(request):
         return web.json_response(await asyncio.to_thread(cx(request).pull_from_cloud, request.match_info["id"]))
@@ -3993,6 +4080,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_post("/api/codex/repo/scan", repo_scan)
     router.add_post("/api/codex", codex_create)
     router.add_get("/api/codex/{id}", codex_get)
+    router.add_get("/api/codex/{id}/cells", codex_cells)
     router.add_post("/api/codex/{id}/pull", codex_pull)
     router.add_post("/api/codex/{id}/stop", codex_stop)
     router.add_post("/api/codex/{id}/resume", codex_resume)
