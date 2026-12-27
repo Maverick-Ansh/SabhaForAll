@@ -1687,9 +1687,9 @@ def add_routes(router, hub_of, body_of) -> None:
             "Cache-Control": "public, max-age=3600",
         })
 
-    page_sem = asyncio.Semaphore(2)
+    page_sem = asyncio.Semaphore(4)
 
-    async def page_png(request):
+    async def _serve_page(request, ext: str):
         m = mgr(request)
         sid = request.match_info["id"]
         try:
@@ -1700,7 +1700,7 @@ def add_routes(router, hub_of, body_of) -> None:
         pdf = m._dir(sid) / "source.pdf"
         if not pdf.is_file():
             raise ApiError(404, "original PDF is not available for this study")
-        out_path = m._dir(sid) / "pages" / f"page_{n}.png"
+        out_path = m._dir(sid) / "pages" / f"page_{n}.{ext}"
         if not out_path.is_file():
             async with page_sem:
                 try:
@@ -1709,10 +1709,17 @@ def add_routes(router, hub_of, body_of) -> None:
                     raise ApiError(404 if "out of range" in str(e) else 501, str(e)) from None
         else:
             rendered = out_path
+        ctype = "image/jpeg" if ext == "jpg" else "image/png"
         return web.FileResponse(rendered, headers={
-            "Content-Type": "image/png",
-            "Cache-Control": "public, max-age=3600",
+            "Content-Type": ctype,
+            "Cache-Control": "public, max-age=86400",
         })
+
+    async def page_png(request):
+        return await _serve_page(request, "png")
+
+    async def page_jpg(request):
+        return await _serve_page(request, "jpg")
 
     async def save_(request):
         return web.json_response(await asyncio.to_thread(mgr(request).save_now, request.match_info["id"]))
@@ -1786,6 +1793,7 @@ def add_routes(router, hub_of, body_of) -> None:
     router.add_get("/api/studies/{id}/asset/{name}", asset)
     router.add_get("/api/studies/{id}/original", original)
     router.add_get("/api/studies/{id}/page/{n}.png", page_png)
+    router.add_get("/api/studies/{id}/page/{n}.jpg", page_jpg)
     router.add_post("/api/studies/{id}/save", save_)
     router.add_get("/api/studies/{id}/export.md", export_md)
     router.add_get("/api/studies/{id}/export.html", export_html)

@@ -705,9 +705,21 @@ export function createStudy() {
     origCanvas.scrollTo({ top: Math.max(0, targetTop), behavior: smooth ? 'smooth' : 'auto' });
   }
 
+  const pdfDocCache = new Map(); // studyId -> PDFDocumentProxy (LRU 3 for 0ms paper switches!)
+  const studyCache = new Map(); // studyId -> { study, paper, explains }
+
   async function initClientPdf(studyId) {
     if (!studyId || pdfDocId === studyId || pdfDocFailed) return;
     pdfDocId = studyId;
+    if (pdfDocCache.has(studyId)) {
+      pdfDoc = pdfDocCache.get(studyId);
+      const cr = origCanvas.getBoundingClientRect();
+      for (const rec of origPageEls) {
+        const r = rec.wrap.getBoundingClientRect();
+        if (r.bottom >= cr.top - 700 && r.top <= cr.bottom + 700) renderOrigPage(rec, true);
+      }
+      return;
+    }
     const mod = await ensurePdfJs();
     if (!mod || studyId !== currentId) {
       if (!mod) pdfDocFailed = true;
@@ -715,11 +727,23 @@ export function createStudy() {
     }
     try {
       const url = authedUrl(`/api/studies/${enc(studyId)}/original`);
-      const loadingTask = mod.getDocument({ url, disableAutoFetch: false, disableStream: false });
+      // Use HTTP Range streaming (disableAutoFetch: true) so 20MB PDFs never stall page 1!
+      const loadingTask = mod.getDocument({ url, disableAutoFetch: true, disableStream: false, disableRange: false });
       const loaded = await loadingTask.promise;
-      if (studyId !== currentId) { try { loaded.destroy(); } catch { /* ignore */ } return; }
+      if (studyId !== currentId) {
+        pdfDocCache.set(studyId, loaded);
+        return;
+      }
       pdfDoc = loaded;
-      // Immediately render all currently visible pages locally at 60fps!
+      pdfDocCache.set(studyId, loaded);
+      if (pdfDocCache.size > 3) {
+        const oldestKey = pdfDocCache.keys().next().value;
+        if (oldestKey && oldestKey !== studyId) {
+          try { pdfDocCache.get(oldestKey).destroy(); } catch { /* ignore */ }
+          pdfDocCache.delete(oldestKey);
+        }
+      }
+      // Upgrade currently visible pages to crisp vector PDF.js canvas seamlessly
       const cr = origCanvas.getBoundingClientRect();
       for (const rec of origPageEls) {
         const r = rec.wrap.getBoundingClientRect();
@@ -728,7 +752,6 @@ export function createStudy() {
     } catch {
       if (studyId === currentId) {
         pdfDocFailed = true;
-        // Fall back seamlessly to server PNGs for visible pages
         const cr = origCanvas.getBoundingClientRect();
         for (const rec of origPageEls) {
           const r = rec.wrap.getBoundingClientRect();
@@ -740,7 +763,7 @@ export function createStudy() {
 
   async function renderOrigPage(rec, forceCanvas = false) {
     if (!rec || origFallback || !currentId) return;
-    // Fast path: client-side PDF.js local canvas render (~15ms, zero per-page tunnel latency!)
+    // Fast path: client-side PDF.js local canvas render (~15ms, crisp at any zoom!)
     if (pdfDoc && !pdfDocFailed) {
       const targetScale = Math.min(2.3, Math.max(1.35, (window.devicePixelRatio || 1.25) * origZoom * 1.15));
       if (!forceCanvas && rec.renderedZoom && Math.abs(rec.renderedZoom - targetScale) < 0.15) return;
@@ -778,16 +801,16 @@ export function createStudy() {
       }
       return;
     }
-    // While PDF.js is still downloading the initial PDF bytes, render first 2 pages via server PNG for instant paint;
-    // if PDF.js is unavailable, use server PNG for all pages.
-    if (pdfDocFailed || rec.page <= 2) loadOrigPageImg(rec);
+    // Instant path: paint ANY visible page immediately via ultra-fast ~95 KB server JPEG (zero blank wait!)
+    loadOrigPageImg(rec);
   }
 
   function loadOrigPageImg(rec, retry = 0) {
     if (!rec || (rec.loaded && retry === 0) || origFallback || !currentId) return;
     rec.loaded = true;
     rec.img.hidden = false;
-    const base = authedUrl(`/api/studies/${enc(currentId)}/page/${rec.page}.png`);
+    rec.img.setAttribute('fetchpriority', rec.page <= 2 || Math.abs(rec.page - origPage) <= 1 ? 'high' : 'auto');
+    const base = authedUrl(`/api/studies/${enc(currentId)}/page/${rec.page}.jpg`);
     const url = retry > 0 ? `${base}${base.includes('?') ? '&' : '?'}r=${retry}&t=${Date.now()}` : base;
     rec.wrap.classList.remove('err');
     const oldErr = rec.wrap.querySelector('.st-orig-retry');
@@ -818,7 +841,8 @@ export function createStudy() {
 
   function clearOriginalPages() {
     if (origIo) { origIo.disconnect(); origIo = null; }
-    if (pdfDoc) { try { pdfDoc.destroy(); } catch { /* ignore */ } pdfDoc = null; }
+    // Keep pdfDoc cached in pdfDocCache for 0ms switching back to this paper!
+    pdfDoc = null;
     pdfDocId = null;
     pdfDocFailed = false;
     origPageEls = [];
@@ -1613,15 +1637,50 @@ export function createStudy() {
       || !!(s.guides && s.guides.lantern && s.guides.lantern.extra && s.guides.lantern.extra.packing);
     if (busy) pollT = setTimeout(refresh, 2500);
   }
+  function applyLoadedPaper(id, p) {
+    if (id !== currentId || !p) return;
+    paper = p;
+    if (p.explains && typeof p.explains === 'object') {
+      for (const [k, v] of Object.entries(p.explains)) {
+        const idx = Number(k);
+        if (Number.isFinite(idx) && typeof v === 'string') explains.set(idx, v);
+      }
+    }
+    if (study) studyCache.set(id, { study, paper, explains: new Map(explains) });
+    renderPaper();
+    const savedPos = loadReadingPos(id);
+    if (!viewModePinned) {
+      setViewMode(p.has_pdf ? 'original' : 'reader', false);
+    } else {
+      if (viewMode !== 'reader' && p.has_pdf) ensureOriginalPages();
+      renderHead();
+    }
+    if (savedPos && savedPos.page > 1 && p.has_pdf && p.page_count >= savedPos.page) {
+      requestAnimationFrame(() => scrollToOrigPage(savedPos.page, null, false));
+    }
+  }
+
   async function refresh() {
     const id = currentId;
     if (!id) return;
     try {
-      const s = await get(`/api/studies/${enc(id)}`);
+      const needPaper = !paper;
+      // Fire study + paper IN PARALLEL (eliminates sequential 2-RTT waterfall!)
+      const [s, p] = needPaper
+        ? await Promise.all([
+          get(`/api/studies/${enc(id)}`),
+          get(`/api/studies/${enc(id)}/paper`).catch(() => null),
+        ])
+        : [await get(`/api/studies/${enc(id)}`), null];
       if (id !== currentId) return;
       const wasReady = study && study.status === 'ready';
       study = s;
-      if (s.status === 'ready' && (!paper || !wasReady)) await loadPaper(id);
+      if (s.status === 'ready' && (!paper || !wasReady)) {
+        if (p) applyLoadedPaper(id, p);
+        else await loadPaper(id);
+      } else if (study && paper) {
+        studyCache.set(id, { study, paper, explains: new Map(explains) });
+      }
       renderHead();
       const li = list.find((x) => x.id === id);
       if (li) { li.status = s.status; li.title = s.title; li.guides = Object.fromEntries(Object.entries(s.guides).map(([k, v]) => [k, v.state])); renderRail(); }
@@ -1631,27 +1690,7 @@ export function createStudy() {
   async function loadPaper(id) {
     try {
       const p = await get(`/api/studies/${enc(id)}/paper`);
-      if (id === currentId) {
-        paper = p;
-        if (p.explains && typeof p.explains === 'object') {
-          for (const [k, v] of Object.entries(p.explains)) {
-            const idx = Number(k);
-            if (Number.isFinite(idx) && typeof v === 'string') explains.set(idx, v);
-          }
-        }
-        renderPaper();
-        // Default PDFs straight to untouched Original Paper mode (as-is arXiv joy, no re-render!)
-        const savedPos = loadReadingPos(id);
-        if (!viewModePinned) {
-          setViewMode(p.has_pdf ? 'original' : 'reader', false);
-        } else {
-          if (viewMode !== 'reader' && p.has_pdf) ensureOriginalPages();
-          renderHead();
-        }
-        if (savedPos && savedPos.page > 1 && p.has_pdf && p.page_count >= savedPos.page) {
-          requestAnimationFrame(() => scrollToOrigPage(savedPos.page, null, false));
-        }
-      }
+      applyLoadedPaper(id, p);
     } catch { /* not ready yet */ }
   }
   async function runGuide(gid) {
@@ -1688,6 +1727,14 @@ export function createStudy() {
     if (!id) { loadDriveDocs(); return; }
     scroller.scrollTop = 0;
     origCanvas.scrollTop = 0;
+    // 0ms instant switch from memory cache while latest guide/pack state refreshes silently!
+    const cached = studyCache.get(id);
+    if (cached && cached.study && cached.paper) {
+      study = cached.study;
+      for (const [k, v] of cached.explains.entries()) explains.set(k, v);
+      applyLoadedPaper(id, cached.paper);
+      renderHead();
+    }
     await refresh();
     if (!paper && study && study.status === 'fetching') renderPaper();
   }
