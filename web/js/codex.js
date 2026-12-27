@@ -2235,6 +2235,10 @@ export function createCodex() {
       const cells = cellsByPath.get(openFile) || [];
       if (cells.some((c) => c && c._lazy)) {
         ensureFileCells(openFile);
+        main.appendChild(h('div.cx-loading-card', null,
+          h('div.cx-loading-track', null, h('div.cx-loading-bar')),
+          h('div.cx-empty-t', null, `Loading ${(openFile || '').split('/').pop()}…`)));
+        return h('div.cx-split', null, side, main);
       }
       const codeCells = cells.filter((c) => c.cell_type !== 'markdown');
       const mdCells = cells.filter((c) => c.cell_type === 'markdown');

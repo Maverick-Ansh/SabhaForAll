@@ -936,14 +936,17 @@ class CodexManager:
         return {**art, "has_html": self._html_path(cid).is_file(), "on_box": True, "in_cloud": True}
 
     def slim_view(self, art: dict, file_path: str = "") -> dict:
-        """Return a fast lightweight payload for mega-repos (>2500 LOC): full metadata/blocks/relations + ONLY active file's code lines."""
+        """Return a fast lightweight payload for multi-file repos (>2500 LOC or >16 files): full metadata/blocks/relations + ONLY active file's code lines."""
         doc = art.get("doc") or {}
         cells = doc.get("cells") or []
+        repo = doc.get("repo") or {}
+        files = repo.get("files") or []
+        # Only lazy-split multi-file GitHub repos (standalone PDFs/notebooks render all cells together in one scroll view!)
+        if not files or len(files) <= 1:
+            return art
         total_lines = (doc.get("stats") or {}).get("total_lines") or 0
         if len(cells) <= 16 and total_lines <= 2500:
             return art
-        repo = doc.get("repo") or {}
-        files = repo.get("files") or []
         target_path = file_path or (files[0].get("path") if files else "")
         keep_indices: set[int] = set()
         if target_path and files:
