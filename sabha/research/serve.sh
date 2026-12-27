@@ -27,9 +27,18 @@ fi
 # FlashInfer's top-k/top-p sampler JIT-compiles on the first request and needs ninja + nvcc, which the Colab and
 # Kaggle images lack (A100 crash "No such file or directory: 'ninja'"). vLLM's own sampler needs no compile.
 export VLLM_USE_FLASHINFER_SAMPLER=${VLLM_USE_FLASHINFER_SAMPLER:-0}
-DTYPE=${SABHA_DTYPE:-float16}                                                    # T4 has no bf16; A100 and newer: auto
-ATTN=${SABHA_ATTN-}; [ -z "$ATTN" ] && [ "$DTYPE" = float16 ] && ATTN=TRITON_ATTN  # sm75: FlexAttention is ~5x slower
 VLLM=${VLLM:-/opt/vllm/bin/vllm}
+VLLM_BIN_DIR=$(dirname "$VLLM")
+[ -d "$VLLM_BIN_DIR" ] && export PATH="$VLLM_BIN_DIR:$PATH"
+DTYPE=${SABHA_DTYPE:-float16}                                                    # T4 has no bf16; A100 and newer: auto
+ATTN=${SABHA_ATTN-}
+if [ -z "$ATTN" ]; then
+  if [ "$DTYPE" = float16 ]; then
+    ATTN=TRITON_ATTN                                                             # sm75: FlexAttention is ~5x slower
+  elif ! command -v ninja >/dev/null 2>&1; then
+    ATTN=FLASH_ATTN                                                              # L4/A100/H100 without ninja: avoid FlashInfer JIT crash
+  fi
+fi
 say() { echo "[serve $NAME $(date +%H:%M:%S)] $*"; }
 while true; do
   OLD=$(cat "$RUNDIR/serve_$NAME.pid" 2>/dev/null || cat "/tmp/serve_$NAME.pid" 2>/dev/null); [ -n "$OLD" ] && kill -9 -- -"$OLD" 2>/dev/null && sleep 5

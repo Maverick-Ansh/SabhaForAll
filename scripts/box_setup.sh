@@ -86,7 +86,7 @@ if [ "$WANT_VLLM" = 1 ]; then
       uv venv "$VLLM_DIR" --python 3.12 >/dev/null 2>&1 || fail "uv venv"
       FIND_LINKS=()
       [ -n "$CACHE" ] && [ -d "$CACHE/wheels" ] && FIND_LINKS=(--find-links "$CACHE/wheels")
-      uv pip install --python "$VLLM_DIR/bin/python" "${FIND_LINKS[@]}" "$VLLM_SPEC" >"$TMPD/vllm_install.log" 2>&1 \
+      uv pip install --python "$VLLM_DIR/bin/python" "${FIND_LINKS[@]}" "$VLLM_SPEC" ninja >"$TMPD/vllm_install.log" 2>&1 \
         || { tail -20 "$TMPD/vllm_install.log"; fail "vllm install"; }
     fi
   fi
