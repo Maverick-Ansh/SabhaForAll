@@ -123,6 +123,54 @@
 /* views */
 .views { position: relative; flex: 1; min-height: 0; }
 .view { position: absolute; inset: 0; }
+
+/* ================================================================ Zen Mode (zero-distraction reading for Study & Codex) */
+body.zen .topbar,
+body.zen .tabbar,
+body.zen .backdrop {
+  display: none !important;
+}
+body.zen #app {
+  height: 100vh;
+  height: 100dvh;
+}
+.zen-fab {
+  position: fixed;
+  top: 12px;
+  right: 14px;
+  z-index: 220;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgba(var(--glass-rgb), .78);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 28px -10px rgba(0, 0, 0, .55);
+  opacity: .24;
+  transition: opacity .22s ease, transform .22s ease;
+}
+.zen-fab:hover,
+.zen-fab:focus-within {
+  opacity: 1;
+}
+.zen-fab[hidden] {
+  display: none !important;
+}
+.zen-fab-name {
+  max-width: 200px;
+  font: 500 11.5px var(--f-mono);
+  color: var(--ink-2);
+  padding: 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (hover: none) {
+  .zen-fab { opacity: .68; }
+}
 .view.entering { animation: view-in var(--t-slow) var(--ease) both; }
 .view.leaving { animation: view-out 200ms var(--ease) both; pointer-events: none; }
 @keyframes view-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }

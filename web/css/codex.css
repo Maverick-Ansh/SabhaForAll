@@ -2598,3 +2598,310 @@ a.btn.sm { text-decoration: none; display: inline-flex; align-items: center; }
 .cx-ask-new-btn:hover {
   color: var(--lilac);
 }
+
+/* ================================================================ GitHub-style sleek Codex UI & Notebook viewer */
+.cx-view {
+  --gh-bg: #0d1117;
+  --gh-surface: #161b22;
+  --gh-border: #30363d;
+  --gh-border-muted: #21262d;
+  --gh-ink: #e6edf3;
+  --gh-muted: #8b949e;
+  --gh-accent: #58a6ff;
+  --gh-kw: #ff7b72;
+  --gh-fn: #d2a8ff;
+  --gh-str: #a5d6ff;
+  --gh-num: #79c0ff;
+  --gh-bi: #79c0ff;
+  --gh-dec: #d2a8ff;
+  --gh-cm: #8b949e;
+}
+:root[data-scheme="light"] .cx-view {
+  --gh-bg: #ffffff;
+  --gh-surface: #f6f8fa;
+  --gh-border: #d0d7de;
+  --gh-border-muted: #e5e9ee;
+  --gh-ink: #1f2328;
+  --gh-muted: #656d76;
+  --gh-accent: #0969da;
+  --gh-kw: #cf222e;
+  --gh-fn: #8250df;
+  --gh-str: #0a3069;
+  --gh-num: #0550ae;
+  --gh-bi: #0550ae;
+  --gh-dec: #8250df;
+  --gh-cm: #6e7781;
+}
+
+.cx-top-r { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cx-mode-b.on.view { background: color-mix(in srgb, var(--mint) 18%, transparent); color: var(--mint); }
+.cx-pick-legend b.view, .cx-pick-sum b.view { color: var(--mint); }
+
+/* GitHub-style sleek top repo header */
+.cx-gh-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 2px 0 12px;
+}
+.cx-gh-head-l, .cx-gh-head-r {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.cx-gh-repo-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 16px;
+  line-height: 1.3;
+  color: var(--gh-muted);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.cx-gh-owner { color: var(--gh-accent); text-decoration: none; font-weight: 400; }
+.cx-gh-owner:hover, .cx-gh-repo:hover { text-decoration: underline; }
+.cx-gh-slash { opacity: .6; }
+.cx-gh-repo { color: var(--ink); font-weight: 600; text-decoration: none; letter-spacing: -.015em; }
+.cx-gh-branch {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px; font: 500 11.5px var(--f-mono);
+  color: var(--gh-muted); background: var(--gh-surface); border: 1px solid var(--gh-border);
+  margin-left: 4px;
+}
+.cx-gh-sha { font-size: 11px; color: var(--gh-muted); }
+
+/* Explanations ON/OFF sleek switch */
+.cx-exp-toggle {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 4px 8px 4px 11px; border-radius: 999px;
+  border: 1px solid var(--gh-border); background: var(--gh-surface);
+  color: var(--gh-muted); font: 600 12px/1 var(--f-ui); cursor: pointer;
+  transition: border-color .18s, background .18s, color .18s;
+}
+.cx-exp-toggle:hover { border-color: var(--gh-accent); color: var(--ink); }
+.cx-exp-toggle.on {
+  border-color: color-mix(in srgb, var(--sky) 60%, var(--gh-border));
+  background: color-mix(in srgb, var(--sky) 14%, var(--gh-surface));
+  color: var(--sky);
+}
+.cx-sw-track {
+  position: relative; width: 28px; height: 16px; border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 18%, transparent); flex: none;
+  transition: background .18s;
+}
+.cx-sw-thumb {
+  position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--gh-muted); transition: transform .18s, background .18s;
+}
+.cx-exp-toggle.on .cx-sw-track { background: var(--sky); }
+.cx-exp-toggle.on .cx-sw-thumb { transform: translateX(12px); background: #0b0d10; }
+
+.cx-gh-status-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 999px; border: 1px solid var(--gh-border);
+  background: var(--gh-surface); color: var(--gh-muted); font: 500 12px/1 var(--f-ui); cursor: pointer;
+}
+.cx-gh-status-pill:hover, .cx-gh-status-pill.on { color: var(--ink); border-color: var(--gh-accent); }
+.cx-gh-status-pill.running { border-color: color-mix(in srgb, var(--mint) 50%, var(--gh-border)); color: var(--ink); }
+
+/* GitHub-style underline tab navigation bar */
+.cx-gh-nav {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px; border-bottom: 1px solid var(--gh-border); margin-bottom: 14px; padding-bottom: 0;
+}
+.cx-gh-tabs { display: flex; align-items: center; gap: 2px; overflow-x: auto; }
+.cx-gh-tab {
+  position: relative; display: inline-flex; align-items: center; gap: 6px;
+  padding: 9px 12px; border: 0; background: transparent; color: var(--gh-muted);
+  font: 500 13px/1.2 var(--f-ui); cursor: pointer; border-radius: 6px 6px 0 0;
+  transition: color .14s, background .14s; white-space: nowrap;
+}
+.cx-gh-tab:hover { color: var(--ink); background: var(--wash); }
+.cx-gh-tab.on { color: var(--ink); font-weight: 600; }
+.cx-gh-tab.on::after {
+  content: ''; position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px;
+  border-radius: 2px; background: #f78166;
+}
+.cx-gh-cnt {
+  padding: 1px 6px; border-radius: 999px; font: 500 11px/1.3 var(--f-mono);
+  background: color-mix(in srgb, var(--gh-muted) 18%, transparent); color: var(--gh-muted);
+}
+.cx-gh-nav .cx-toolbar-g { padding-bottom: 6px; }
+
+/* GitHub collapsible file tree sidebar */
+.cx-gh-tree {
+  background: var(--gh-bg); border: 1px solid var(--gh-border); border-radius: 8px;
+  padding: 10px;
+}
+.cx-gh-tree-top { display: flex; flex-direction: column; gap: 7px; margin-bottom: 8px; }
+.cx-tree-filter {
+  width: 100%; padding: 5px 10px; border-radius: 6px;
+  border: 1px solid var(--gh-border); background: var(--gh-surface); color: var(--gh-ink);
+  font: 12.5px var(--f-ui); outline: none;
+}
+.cx-tree-filter:focus { border-color: var(--gh-accent); }
+.cx-gh-tree-list { display: flex; flex-direction: column; gap: 1px; }
+.cx-gh-dir, .cx-gh-f {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 5px 8px 5px calc(8px + var(--d, 0) * 14px);
+  border: 0; border-radius: 6px; background: transparent; color: var(--gh-ink);
+  font-size: 12.5px; cursor: pointer; text-align: left;
+  transition: background .1s;
+}
+.cx-gh-dir:hover, .cx-gh-f:hover { background: var(--wash); }
+.cx-gh-f.on { background: color-mix(in srgb, var(--gh-accent) 14%, transparent); color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 0 var(--gh-accent); }
+.cx-gh-chev { width: 11px; flex: none; font-size: 10px; color: var(--gh-muted); text-align: center; }
+.cx-gh-dico { flex: none; display: inline-flex; color: #54aeff; }
+.cx-gh-fico { flex: none; display: inline-flex; color: var(--gh-muted); }
+.cx-gh-fico.nb { color: #f0883e; }
+
+/* GitHub blob frame */
+.cx-gh-blob {
+  border: 1px solid var(--gh-border); border-radius: 8px;
+  background: var(--gh-bg); overflow: hidden;
+}
+.cx-gh-blob-hd {
+  margin: 0 !important; padding: 8px 12px !important;
+  background: var(--gh-surface) !important;
+  border-bottom: 1px solid var(--gh-border);
+  border-radius: 0 !important;
+}
+.cx-gh-blob > .cx-cell {
+  border: 0; border-radius: 0; margin: 0; background: transparent;
+}
+.cx-gh-seg {
+  display: inline-flex; border: 1px solid var(--gh-border); border-radius: 6px; overflow: hidden;
+  background: var(--gh-bg);
+}
+.cx-gh-seg-b {
+  border: 0; background: transparent; color: var(--gh-muted);
+  padding: 4px 10px; font: 500 12px var(--f-ui); cursor: pointer;
+}
+.cx-gh-seg-b.on { background: var(--gh-surface); color: var(--gh-ink); font-weight: 600; }
+
+/* Syntax highlighting tokens (GitHub Dark / Light) */
+.cx-loc-code { color: var(--gh-ink); }
+.tok-kw { color: var(--gh-kw); }
+.tok-fn { color: var(--gh-fn); }
+.tok-str { color: var(--gh-str); }
+.tok-num { color: var(--gh-num); }
+.tok-bi { color: var(--gh-bi); }
+.tok-dec { color: var(--gh-dec); }
+.tok-cm { color: var(--gh-cm); font-style: italic; }
+
+/* Pure GitHub Clean Mode refinements */
+.cx-clean .cx-loc {
+  grid-template-columns: 0 48px minmax(0, 1fr);
+  border-bottom: 0;
+}
+.cx-clean .cx-loc-rail { display: none; }
+.cx-clean .cx-loc-num {
+  color: var(--gh-muted); opacity: .7; padding: 1px 12px 1px 6px; font-size: 12px; line-height: 20px;
+}
+.cx-clean .cx-loc-code {
+  padding: 1px 14px 1px 4px; font-size: 12.5px; line-height: 20px;
+}
+.cx-clean .cx-code-area { padding: 8px 0; background: var(--gh-bg); }
+
+/* GitHub-style Markdown (.md files & .ipynb markdown cells) */
+.cx-gh-md, .cx-nb-md {
+  padding: 20px 28px; color: var(--gh-ink); font-size: 14.5px; line-height: 1.65;
+  max-width: 920px;
+}
+.cx-nb-md { padding: 12px 24px 8px 76px; max-width: none; }
+@media (max-width: 720px) { .cx-nb-md { padding: 10px 14px; } }
+.cx-gh-md h1, .cx-nb-md h1 { font-size: 1.65em; font-weight: 600; margin: .4em 0 .6em; padding-bottom: .3em; border-bottom: 1px solid var(--gh-border-muted); }
+.cx-gh-md h2, .cx-nb-md h2 { font-size: 1.32em; font-weight: 600; margin: 1em 0 .5em; padding-bottom: .25em; border-bottom: 1px solid var(--gh-border-muted); }
+.cx-gh-md h3, .cx-nb-md h3 { font-size: 1.12em; font-weight: 600; margin: .85em 0 .4em; }
+.cx-gh-md p, .cx-nb-md p { margin: 0 0 .75em; }
+.cx-gh-md code, .cx-nb-md code {
+  padding: .15em .4em; border-radius: 5px; font: 88% var(--f-mono);
+  background: color-mix(in srgb, var(--gh-muted) 18%, transparent);
+}
+.cx-gh-md pre, .cx-nb-md pre {
+  padding: 12px 14px; border-radius: 6px; overflow-x: auto;
+  background: var(--gh-surface); border: 1px solid var(--gh-border-muted);
+}
+.cx-gh-md pre code, .cx-nb-md pre code { padding: 0; background: transparent; }
+.cx-gh-md table, .cx-nb-md table { border-collapse: collapse; margin: .8em 0; width: auto; max-width: 100%; display: block; overflow-x: auto; }
+.cx-gh-md th, .cx-gh-md td, .cx-nb-md th, .cx-nb-md td { border: 1px solid var(--gh-border); padding: 6px 11px; font-size: 13px; }
+.cx-gh-md th, .cx-nb-md th { background: var(--gh-surface); font-weight: 600; }
+.cx-gh-md blockquote, .cx-nb-md blockquote { margin: .6em 0; padding: 0 14px; border-left: 3px solid var(--gh-border); color: var(--gh-muted); }
+
+/* GitHub-faithful Jupyter Notebook (.ipynb) layout */
+.cx-nb-body { padding: 10px 0 22px; background: var(--gh-bg); }
+.cx-nb-cell { padding: 6px 18px 8px 12px; content-visibility: auto; contain-intrinsic-size: auto 180px; }
+.cx-nb-in-row, .cx-nb-out-row {
+  display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 8px; align-items: start;
+}
+.cx-nb-out-row { margin-top: 6px; }
+.cx-nb-out-row[hidden] { display: none; }
+.cx-nb-prompt {
+  text-align: right; padding-top: 9px; font: 11px/1.3 var(--f-mono);
+  color: var(--gh-muted); user-select: none; white-space: nowrap;
+}
+.cx-nb-prompt.out { color: #f0883e; padding-top: 6px; }
+.cx-nb-codebox {
+  position: relative; border: 1px solid var(--gh-border); border-radius: 6px;
+  background: var(--gh-surface); overflow-x: auto;
+}
+.cx-nb-codebox .cx-code-area { background: var(--gh-surface); padding: 6px 0; }
+.cx-nb-float-acts {
+  position: absolute; top: 5px; right: 6px; z-index: 4;
+  display: flex; gap: 4px; opacity: 0; transition: opacity .14s;
+}
+.cx-nb-codebox:hover .cx-nb-float-acts, .cx-nb-codebox:focus-within .cx-nb-float-acts { opacity: 1; }
+.cx-nb-mini {
+  width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--gh-border);
+  background: var(--gh-bg); color: var(--gh-muted); display: grid; place-items: center; cursor: pointer;
+}
+.cx-nb-mini:hover { color: var(--gh-ink); border-color: var(--gh-accent); }
+.cx-nb-out-box {
+  min-width: 0; border-left: 2px solid var(--gh-border-muted); padding: 2px 0 2px 10px; overflow-x: auto;
+}
+.cx-rich-outs { display: flex; flex-direction: column; gap: 8px; }
+.cx-nb-out-box .cx-out-pre {
+  margin: 0; padding: 6px 8px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--gh-ink); font-size: 12px; line-height: 1.48;
+  max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+}
+.cx-out-pre.cx-out-stderr { background: color-mix(in srgb, var(--coral) 10%, transparent); }
+.cx-out-pre.cx-out-err { background: color-mix(in srgb, var(--coral) 13%, transparent); color: var(--coral); border-left: 3px solid var(--coral); }
+.cx-out-imgwrap { background: #fff; padding: 8px; border-radius: 6px; display: inline-block; max-width: 100%; border: 1px solid var(--gh-border-muted); }
+.cx-out-img { display: block; max-width: 100%; height: auto; }
+.cx-out-body[hidden] { display: none; }
+.cx-out-md { padding: 6px 10px; font-size: 13px; }
+@media (max-width: 720px) {
+  .cx-nb-in-row, .cx-nb-out-row { grid-template-columns: 1fr; gap: 3px; }
+  .cx-nb-prompt { text-align: left; padding-top: 2px; }
+  .cx-nb-cell { padding: 5px 10px; }
+}
+
+/* Zen Mode in Codex: zero distraction, pure full-width centered code/notebook reading */
+.cx-view.cx-zen {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+.cx-view.cx-zen .cx-rail,
+.cx-view.cx-zen .cx-top,
+.cx-view.cx-zen .cx-intake,
+.cx-view.cx-zen .cx-pick,
+.cx-view.cx-zen .cx-gh-head,
+.cx-view.cx-zen .cx-gh-nav,
+.cx-view.cx-zen .cx-agents,
+.cx-view.cx-zen .cx-side {
+  display: none !important;
+}
+.cx-view.cx-zen .cx-split {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+.cx-view.cx-zen > .cx-main {
+  padding: 20px max(24px, calc((100% - 1020px) / 2)) 100px;
+}
+.cx-view.cx-zen .cx-gh-blob {
+  border-color: var(--gh-border-muted);
+}

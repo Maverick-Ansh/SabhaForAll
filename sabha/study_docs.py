@@ -2150,7 +2150,24 @@ def ingest_study_document(
         except webtools.WebError:
             pass
 
-        # Try arXiv HTML first (cleanest KaTeX math + HTML figures)
+        # Prefer direct PDF extraction when PDF + PyMuPDF are available so every paragraph, equation,
+        # and figure has exact page numbers & normalized bounding boxes on the real arXiv PDF!
+        if pdf_ok:
+            try:
+                _pymupdf()
+                out = extract_pdf(pdf_dest, assets_dir, title_hint=meta["title"] or aid, authors_hint=meta["authors"], url=abs_url)
+                if meta["title"]:
+                    out["title"] = meta["title"]
+                if meta["authors"]:
+                    out["authors"] = meta["authors"][:16]
+                if meta["abstract"]:
+                    out["abstract"] = meta["abstract"][:3000]
+                out.update(source_kind="arxiv", filename=f"{aid}.pdf")
+                return out
+            except Exception:
+                pass
+
+        # Fallback: arXiv HTML (clean KaTeX math + HTML figures, with auxiliary PDF if present)
         try:
             html_url = f"https://arxiv.org/html/{aid}"
             raw_h, _, final_h = webtools.fetch(html_url, timeout=30, max_bytes=16_000_000)
@@ -2173,7 +2190,7 @@ def ingest_study_document(
         except webtools.WebError:
             pass
 
-        # Fallback: extract directly from the downloaded arXiv PDF (layout-aware + figures + pages!)
+        # Last-resort pypdf fallback from the downloaded arXiv PDF
         if pdf_ok:
             out = extract_pdf(pdf_dest, assets_dir, title_hint=meta["title"] or aid, authors_hint=meta["authors"], url=abs_url)
             if meta["title"]:

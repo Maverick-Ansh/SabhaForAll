@@ -37,7 +37,8 @@ from .util import ApiError
 
 log = logging.getLogger("sabha.codex.repo")
 
-MAX_FILE_BYTES = 500_000        # bigger single files are listed but skipped (minified/generated bundles)
+MAX_FILE_BYTES = 500_000        # bigger single source files are listed but skipped (minified/generated bundles)
+MAX_NOTEBOOK_BYTES = 12_000_000 # Jupyter notebooks (.ipynb) routinely exceed 500 KB due to markdown/outputs/plots
 MAX_LIST = 150_000              # files listed at most (massive monorepos supported)
 MAX_PICK_FILES = 5_000
 MAX_TOTAL_LINES = 1_500_000     # up to 1.5M lines in one analysis (auto-tiered above 25k LOC)
@@ -139,14 +140,16 @@ def classify(path: str, size: int) -> dict:
     else:
         kind = "other"
     why = ""
+    size_limit = MAX_NOTEBOOK_BYTES if kind == "notebook" else MAX_FILE_BYTES
     if kind == "binary":
         why = "not text"
-    elif size > MAX_FILE_BYTES:
+    elif size > size_limit:
         why = f"too big ({size // 1000} KB)"
     elif size == 0:
         why = "empty"
     return {"path": path, "size": size, "lang": lang, "kind": kind,
-            "est_lines": max(1, round(size / 34)) if size else 0, "ok": not why, "why": why}
+            "est_lines": max(1, round(size / (48 if kind == "notebook" else 34))) if size else 0,
+            "ok": not why, "why": why}
 
 
 def suggest(files: list[dict], budget: int = SUGGEST_LINES, cap: int = SUGGEST_FILES) -> list[str]:
@@ -163,8 +166,12 @@ def suggest(files: list[dict], budget: int = SUGGEST_LINES, cap: int = SUGGEST_F
             s -= 2
         return s + min(3.0, f["size"] / 7000)
 
-    cands = [f for f in files if f["ok"] and f["kind"] in ("source", "notebook") and 120 <= f["size"] <= 120_000
-             and f["lang"] not in ("css", "scss", "html")]
+    cands = [
+        f for f in files
+        if f["ok"] and f["kind"] in ("source", "notebook")
+        and 120 <= f["size"] <= (1_500_000 if f["kind"] == "notebook" else 120_000)
+        and f["lang"] not in ("css", "scss", "html")
+    ]
     picked, total = [], 0
     for f in sorted(cands, key=score, reverse=True):
         if len(picked) >= cap:
@@ -174,6 +181,18 @@ def suggest(files: list[dict], budget: int = SUGGEST_LINES, cap: int = SUGGEST_F
         picked.append(f["path"])
         total += f["est_lines"]
     return sorted(picked)
+
+
+def _rmtree(path: Path) -> None:
+    if not path.exists():
+        return
+    def _onerr(fn, p, _exc):
+        try:
+            os.chmod(p, 0o700)
+            fn(p)
+        except Exception:
+            pass
+    shutil.rmtree(path, onerror=_onerr)
 
 
 def _git_env(token: str = "") -> dict:
@@ -317,17 +336,17 @@ class RepoCache:
         is_sha = bool(SHA_RE.match(ref))
         token = ""
         if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
+            _rmtree(dest)
         args = ["clone", "--depth", "1", f"--filter=blob:limit={MAX_FILE_BYTES}", "--no-checkout", "--single-branch"]
         if ref and not is_sha:
             args += ["--branch", ref]
         rc, _, err = _git([*args, url, str(dest)], _git_env())
         if rc != 0 and self.token_of():
             token = self.token_of()
-            shutil.rmtree(dest, ignore_errors=True)
+            _rmtree(dest)
             rc, _, err = _git([*args, url, str(dest)], _git_env(token))
         if rc != 0:
-            shutil.rmtree(dest, ignore_errors=True)
+            _rmtree(dest)
             raise RepoError(_plain_git_error(err))
         env = _git_env(token)
         treeish = "HEAD"
@@ -354,7 +373,11 @@ class RepoCache:
             parts = meta.split()
             if len(parts) < 3 or parts[1] != "blob" or parts[0] == "120000":
                 continue
-            entries.append((path, size_of.get(parts[2], MAX_FILE_BYTES + 1)))
+            oid = parts[2]
+            # Blobs omitted by --filter=blob:limit=MAX_FILE_BYTES: for .ipynb notebooks, keep them selectable
+            # (git checkout lazily fetches the blob on demand when picked, up to MAX_NOTEBOOK_BYTES).
+            default_sz = (MAX_FILE_BYTES + 1) if path.lower().endswith(".ipynb") else (MAX_FILE_BYTES + 1)
+            entries.append((path, size_of.get(oid, default_sz)))
         sha = _git(["rev-parse", treeish], env, cwd=str(dest))[1].strip()
         branch = ref or _git(["rev-parse", "--abbrev-ref", "HEAD"], env, cwd=str(dest))[1].strip()
         return self._finish(spec, sid, entries, ref=branch, sha=sha, method="git", dir=str(dest),
@@ -409,21 +432,51 @@ class RepoCache:
     def _fetch_git(self, rec: dict, paths: list[str]) -> dict[str, str]:
         dest = Path(rec["dir"])
         env = _git_env(self.token_of() if rec.get("private") else "")
-        missing = [p for p in paths if not (dest / p).is_file()]
-        for i in range(0, len(missing), 150):
-            rc, _, err = _git(["-c", "core.quotepath=off", "checkout", rec.get("treeish") or "HEAD", "--",
-                               *missing[i:i + 150]], env, timeout=300, cwd=str(dest))
-            if rc != 0:
-                raise RepoError(_plain_git_error(err))
-        root = dest.resolve()
-        out = {}
-        for p in paths:
-            fp = (dest / p).resolve()
-            if root not in fp.parents or not fp.is_file():
-                continue
-            text = _decode(fp.read_bytes())
-            if text is not None:
-                out[p] = text
+        treeish = rec.get("treeish") or "HEAD"
+        out: dict[str, str] = {}
+        # Read blobs straight from git's object store via `cat-file --batch`:
+        # never materializes working-tree directories (avoids Windows/case/dir collisions) and transparently
+        # lazy-fetches promisor blobs (e.g. >500 KB .ipynb notebooks) on demand.
+        for i in range(0, len(paths), 150):
+            batch = paths[i:i + 150]
+            spec_bytes = "".join(f"{treeish}:{p}\n" for p in batch).encode("utf-8")
+            try:
+                proc = subprocess.run(
+                    ["git", "-c", "core.quotepath=off", "cat-file", "--batch"],
+                    cwd=str(dest), env=env, input=spec_bytes,
+                    capture_output=True, timeout=300,
+                )
+            except FileNotFoundError:
+                raise RepoError("git is not installed") from None
+            except subprocess.TimeoutExpired:
+                raise RepoError("git cat-file timed out") from None
+            if proc.returncode != 0:
+                raise RepoError(_plain_git_error(proc.stderr.decode("utf-8", "replace")))
+            buf = proc.stdout
+            pos = 0
+            n = len(buf)
+            for p in batch:
+                nl = buf.find(b"\n", pos)
+                if nl < 0:
+                    break
+                hdr = buf[pos:nl].decode("utf-8", "replace").strip()
+                pos = nl + 1
+                if hdr.endswith(" missing") or hdr.endswith(" ambiguous"):
+                    continue
+                parts = hdr.split()
+                if len(parts) < 3 or parts[1] != "blob":
+                    continue
+                sz = int(parts[2])
+                data = buf[pos:pos + sz]
+                pos += sz
+                if pos < n and buf[pos:pos + 1] == b"\n":
+                    pos += 1
+                is_nb = p.lower().endswith(".ipynb")
+                if sz > (MAX_NOTEBOOK_BYTES if is_nb else MAX_FILE_BYTES * 2):
+                    continue
+                text = _decode(data, is_notebook=is_nb)
+                if text is not None:
+                    out[p] = text
         return out
 
     def _fetch_raw(self, rec: dict, paths: list[str]) -> dict[str, str]:
@@ -435,9 +488,11 @@ class RepoCache:
             hdrs = {"User-Agent": "sabha-codex"}
             if token:
                 hdrs["Authorization"] = f"token {token}"
+            is_nb = p.lower().endswith(".ipynb")
+            limit = MAX_NOTEBOOK_BYTES if is_nb else MAX_FILE_BYTES
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=40) as r:
-                    return p, _decode(r.read(MAX_FILE_BYTES + 1))
+                with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=60 if is_nb else 40) as r:
+                    return p, _decode(r.read(limit + 1), is_notebook=is_nb)
             except Exception as e:  # one unreachable file should not sink the rest
                 log.info("raw fetch failed for %s: %s", p, e)
                 return p, None
@@ -453,7 +508,7 @@ class RepoCache:
         for p in picks:
             path, mode = str(p.get("path") or ""), str(p.get("mode") or "")
             f = by_path.get(path)
-            if mode not in ("lines", "map") or not f:
+            if mode not in ("lines", "map", "view") or not f:
                 continue
             if not f["ok"]:
                 raise ApiError(400, f"{path} cannot be read here: {f['why']}")
@@ -466,7 +521,7 @@ class RepoCache:
         readme = rec.get("readme") or ""
         texts = await self.fetch(rec, want + ([readme] if readme and readme not in want else []))
         raw_cells: list[dict] = []
-        meta: list[tuple[str, bool]] = []
+        meta: list[tuple[str, bool, bool]] = []
         files_meta = []
         skipped_files = []
         for path, mode in chosen:
@@ -475,35 +530,42 @@ class RepoCache:
                 skipped_files.append(path)
                 continue
             explain = mode == "lines"
+            want_map = mode != "view"
             if path.lower().endswith(".ipynb"):
                 cells = _notebook_cells(rec, path, text)
             else:
-                cells = [{"label": path, "cell_id": path, "hint_title": PurePosixPath(path).name,
+                cells = [{"cell_type": "code", "label": path, "cell_id": path, "hint_title": PurePosixPath(path).name,
                           "language": by_path[path]["lang"] or "text", "page_start": 1, "page_end": 1,
                           "code": text.splitlines() or [""], "output": []}]
             files_meta.append({"path": path, "mode": mode, "lang": by_path[path]["lang"], "cells": []})
             for c in cells:
                 raw_cells.append(c)
-                meta.append((path, explain))
+                is_md = c.get("cell_type") == "markdown"
+                meta.append((path, explain and not is_md, want_map and not is_md))
         if not raw_cells:
             raise ApiError(400, "none of the picked files could be read as text")
         cells, stats = _finalize_cells(raw_cells)
         explain_lines = 0
+        map_cells = 0
         fm = {f["path"]: f for f in files_meta}
-        for c, (path, explain) in zip(cells, meta):
+        for c, (path, explain, want_map) in zip(cells, meta):
             c["path"] = path
             c["explain"] = explain
+            c["map"] = want_map
             fm[path]["cells"].append(c["index"])
             n = sum(1 for ln in c["lines"] if ln["text"].strip())
             fm[path]["lines"] = fm[path].get("lines", 0) + len(c["lines"])
             if explain:
                 explain_lines += n
+            if want_map:
+                map_cells += 1
         if stats["total_lines"] > MAX_TOTAL_LINES:
             raise ApiError(400, f"that is {stats['total_lines']:,} lines; pick at most {MAX_TOTAL_LINES:,} at once")
         if explain_lines > MAX_EXPLAIN_LINES:
             raise ApiError(400, f"{explain_lines:,} lines are set to line by line; keep it under "
                                 f"{MAX_EXPLAIN_LINES:,} and set the rest to Overview")
         stats["explain_lines"] = explain_lines
+        stats["map_cells"] = map_cells
         stats["files"] = len(files_meta)
         stats["skipped_files"] = len(skipped_files)
         name = f"{rec['owner']}/{rec['repo']}"
@@ -523,10 +585,12 @@ class RepoCache:
         }
 
 
-def _decode(data: bytes) -> str | None:
+def _decode(data: bytes, *, is_notebook: bool = False) -> str | None:
     if b"\x00" in data[:8192]:
         return None
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    if is_notebook:
+        return text
     lines = text.split("\n")
     if lines and max((len(x) for x in lines[:400]), default=0) > 6000 and len(lines) < 20:
         return None  # minified or generated: one huge line explains nothing
@@ -543,7 +607,34 @@ def _notebook_cells(rec: dict, path: str, text: str) -> list[dict]:
         raise ApiError(400, f"{path} is not a readable notebook ({e})") from None
     finally:
         tmp.unlink(missing_ok=True)
-    return [{"label": f"{path} · {c['label']}", "cell_id": f"{path}#{c['index']}", "hint_title": c["title"],
-             "language": c.get("language") or "python", "page_start": 1, "page_end": 1,
-             "code": [ln["text"] for ln in c["lines"]], "output": (c.get("output") or "").splitlines()}
-            for c in doc.get("cells") or []]
+    out = []
+    for c in doc.get("cells") or []:
+        if c.get("cell_type") == "markdown":
+            out.append({
+                "cell_type": "markdown",
+                "label": f"{path} · {c['label']}",
+                "cell_id": f"{path}#md_{c['index']}",
+                "hint_title": c.get("title") or c["label"],
+                "language": "markdown",
+                "page_start": 1,
+                "page_end": 1,
+                "code": [],
+                "markdown": c.get("markdown") or "",
+                "output": [],
+                "rich_outputs": [],
+            })
+        else:
+            out.append({
+                "cell_type": "code",
+                "execution_count": c.get("execution_count"),
+                "label": f"{path} · {c['label']}",
+                "cell_id": f"{path}#{c['index']}",
+                "hint_title": c["title"],
+                "language": c.get("language") or "python",
+                "page_start": 1,
+                "page_end": 1,
+                "code": [ln["text"] for ln in c["lines"]],
+                "output": (c.get("output") or "").splitlines(),
+                "rich_outputs": c.get("rich_outputs") or [],
+            })
+    return out

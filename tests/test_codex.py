@@ -38,9 +38,10 @@ def test_presets_2x_t4() -> None:
 
 def test_extract_notebook_and_text() -> None:
     nb_doc = extract_file(ROOT / "kaggle" / "sabha_kaggle.ipynb")
-    assert nb_doc["stats"]["cells"] == 2, nb_doc["stats"]
+    assert nb_doc["stats"]["code_cells"] == 2, nb_doc["stats"]
+    assert nb_doc["stats"]["markdown_cells"] >= 1, nb_doc["stats"]
     assert nb_doc["stats"]["code_lines"] > 20
-    print("PASS  2-cell Kaggle notebook extraction")
+    print("PASS  Kaggle notebook extraction (markdown + 2 code cells)")
 
     sample = """Cell [00] | id: abc123 | type: code
 import torch

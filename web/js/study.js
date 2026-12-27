@@ -65,10 +65,16 @@ export function createStudy() {
   let currentId = null, study = null, paper = null, pollT = 0, active = false, list = [];
   let tour = null;                      // { gid, idx } for a tour, { gid: 'lantern', i } for Lantern
   let docked = false;                   // true when Lantern/guide is smoothly lowered to the bottom pill
-  let viewMode = 'reader';              // 'reader' | 'original' | 'split'
-  let origPage = 1;                     // active page in Original PDF viewer
-  let origZoom = 1.0;                   // zoom scale for Original PDF page image
-  let origHighlight = null;             // { page, bbox, hue }
+  let viewMode = 'original';            // 'original' (default for PDFs: as-is arXiv view) | 'reader' | 'split'
+  let viewModePinned = false;           // true once user explicitly picks a view mode for this document
+  let origPage = 1;                     // active visible page in Original PDF viewer
+  let origZoom = 1.0;                   // zoom scale for Original PDF page stack
+  let origHighlight = null;             // { page, bbox, hue, i }
+  let origPageEls = [];                 // [{ page, wrap, img, hitsEl, hlEl, loaded }]
+  let origIo = null;                    // IntersectionObserver for lazy-loading crisp PDF pages
+  let origFallback = false;             // true if PyMuPDF page PNG renderer unavailable
+  let showGuidesPop = false;            // compact Guides dropdown in top bar
+  let zenMode = false;                  // zero-distraction full-screen reading mode
   let pendingFile = null;               // File chosen via upload picker or dropzone
   let driveDocs = [];                   // doc files available in Sabha Drive
   let showFiguresStrip = false;
@@ -249,11 +255,18 @@ export function createStudy() {
     } catch (e) { formErr.textContent = e.message; } finally { goBtn.disabled = false; }
   }
 
-  // ---------- open paper stage (Reader + Original PDF + Split + Outline + Figures + Lightbox) ----------
+  // ---------- open paper stage (Persistent sleek topbar + As-Is Original PDF + Reflow Reader + Split) ----------
   const progressFill = h('div.st-progress-fill');
   const progressBar = h('div.st-progress', { 'aria-hidden': 'true' }, progressFill);
+  const topTitleEl = h('span.st-bar-title.ellipsis');
   const statusEl = h('span.st-status');
+  const pdfCtrlEl = h('div.st-bar-pdf', { hidden: true });
   const headActs = h('div.st-head-acts');
+  const topBar = h('header.st-topbar', null,
+    h('div.st-bar-left', null, statusEl, topTitleEl, pdfCtrlEl),
+    headActs);
+  const guidesPop = h('div.st-guides-pop', { hidden: true });
+
   const titleEl = h('h1.display.st-title');
   const metaEl = h('div.st-meta.dim');
   const errEl = h('div.mcard-err', { hidden: true });
@@ -264,19 +277,17 @@ export function createStudy() {
   const paperEl = h('article.st-paper', { 'aria-label': 'The document' });
   const lampBtn = h('button.st-lamp', { hidden: true, title: 'Lantern explains this paragraph', 'data-hue': 'sun', onclick: () => { const i = +lampBtn.dataset.i; if (Number.isFinite(i)) openLantern(i); } }, glyph('lantern', 15));
   const col = h('div.st-col', null,
-    h('header.st-head', null, h('div.st-head-top', null, statusEl, headActs), titleEl, metaEl),
-    errEl, typoPop, cardsEl, figsStripEl, outlineEl,
+    h('header.st-head', null, titleEl, metaEl),
+    errEl, typoPop, cardsEl,
     h('div.st-paper-wrap', null, lampBtn, paperEl));
   const scroller = h('div.st-scroll.scroll', null, col);
 
-  // Original PDF page viewer pane (crisp rendered pages + synced paragraph bbox highlight + raw PDF link)
-  const origNav = h('div.st-orig-bar');
-  const origHlBox = h('div.st-orig-hl', { hidden: true });
-  const origImg = h('img.st-orig-img', { alt: 'Original document page', draggable: 'false' });
-  const origStage = h('div.st-orig-stage', null, origImg, origHlBox);
-  const origCanvas = h('div.st-orig-canvas.scroll', null, origStage);
-  const origPane = h('section.st-orig-pane', { hidden: true, 'aria-label': 'Original document' }, origNav, origCanvas);
+  // Continuous, crisp, as-is Original PDF paper viewer (arXiv reading experience)
+  const origPagesEl = h('div.st-orig-pages');
+  const origCanvas = h('div.st-orig-canvas.scroll', null, origPagesEl);
+  const origPane = h('section.st-orig-pane', { hidden: true, 'aria-label': 'Original paper' }, origCanvas);
 
+  const overlaysHost = h('div.st-overlays', null, figsStripEl, outlineEl);
   const stage = h('div.st-stage', null, scroller, origPane);
 
   const wirePath = h('path', { class: 'st-wire-path' });
@@ -290,9 +301,44 @@ export function createStudy() {
   // Full-screen figure lightbox
   const lightbox = h('div.st-lightbox', { hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Figure viewer' });
   const dropOverlay = dropOverlayCard('Drop PDF or research doc to study with Sabha');
+  const zenFab = h('div.zen-fab', { hidden: true });
 
-  const session = h('div.st-session', { hidden: true }, progressBar, stage, wire, win, dockBar, selPill, lightbox);
+  const session = h('div.st-session', { hidden: true }, progressBar, topBar, guidesPop, overlaysHost, stage, wire, win, dockBar, selPill, lightbox, zenFab);
   const el = h('div.view.council.study', { 'data-view': 'council' }, rail, h('main.c-main', null, hero, session, dropOverlay));
+
+  function setZen(on) {
+    zenMode = !!(on && currentId);
+    document.body.classList.toggle('zen', zenMode);
+    el.classList.toggle('st-zen', zenMode);
+    renderZenFab();
+    renderHead();
+  }
+
+  function renderZenFab() {
+    if (!zenMode) { zenFab.hidden = true; return; }
+    const lanternOn = !!(tour && tour.gid === 'lantern');
+    const total = Math.max(1, (paper && paper.page_count) || 1);
+    zenFab.replaceChildren(
+      paper && paper.has_pdf && viewMode === 'original' ? h('span.zen-fab-name', null, `p. ${origPage} / ${total}`) : null,
+      h('button', {
+        type: 'button',
+        class: 'st-lantern-toggle' + (lanternOn ? ' on' : ''),
+        'data-hue': 'sun',
+        title: lanternOn ? 'Turn Lantern OFF' : 'Turn Lantern ON (L)',
+        onclick: toggleLantern,
+      }, glyph('lantern', 13), h('span', null, 'Lantern'), h('span.st-sw-track', null, h('i.st-sw-thumb'))),
+      h('button.btn.ghost.sm', { type: 'button', title: 'Exit Zen mode (Esc / Z)', onclick: () => setZen(false) }, icon('x', 13), 'Exit Zen'),
+    );
+    zenFab.hidden = false;
+  }
+
+  // Close Guides popover on outside click
+  document.addEventListener('click', (e) => {
+    if (!showGuidesPop) return;
+    if (guidesPop.contains(e.target) || (e.target.closest && e.target.closest('.st-guides-btn'))) return;
+    showGuidesPop = false;
+    guidesPop.hidden = true;
+  });
 
   function applyPrefs() {
     paperEl.dataset.size = prefs.size;
@@ -312,15 +358,38 @@ export function createStudy() {
 
   function openExportUrl(path) { window.open(authedUrl(path), '_blank'); }
 
-  // ---------- reading scroll progress ----------
+  // ---------- reading scroll progress + live PDF page tracking ----------
   let progRaf = 0;
-  scroller.addEventListener('scroll', () => {
+  function updateProgress(targetEl) {
     if (progRaf) return;
     progRaf = requestAnimationFrame(() => {
       progRaf = 0;
-      const max = scroller.scrollHeight - scroller.clientHeight;
-      const pct = max > 0 ? Math.min(100, Math.max(0, (scroller.scrollTop / max) * 100)) : 0;
+      const max = targetEl.scrollHeight - targetEl.clientHeight;
+      const pct = max > 0 ? Math.min(100, Math.max(0, (targetEl.scrollTop / max) * 100)) : 0;
       progressFill.style.width = `${pct.toFixed(1)}%`;
+    });
+  }
+  scroller.addEventListener('scroll', () => { if (viewMode !== 'original') updateProgress(scroller); }, { passive: true });
+  let origScrollRaf = 0;
+  origCanvas.addEventListener('scroll', () => {
+    if (viewMode === 'original') updateProgress(origCanvas);
+    if (origScrollRaf || !origPageEls.length) return;
+    origScrollRaf = requestAnimationFrame(() => {
+      origScrollRaf = 0;
+      const cr = origCanvas.getBoundingClientRect();
+      const midY = cr.top + cr.height * 0.34;
+      let best = origPage;
+      let bestDist = Infinity;
+      for (const item of origPageEls) {
+        const r = item.wrap.getBoundingClientRect();
+        if (r.top <= midY && r.bottom >= midY) { best = item.page; bestDist = 0; break; }
+        const d = Math.min(Math.abs(r.top - midY), Math.abs(r.bottom - midY));
+        if (d < bestDist) { bestDist = d; best = item.page; }
+      }
+      if (best !== origPage) {
+        origPage = best;
+        renderPdfControls();
+      }
     });
   }, { passive: true });
 
@@ -379,7 +448,8 @@ export function createStudy() {
   function canStartPeekTarget(target) {
     if (!tour || win.hidden || docked) return false;
     if (!target || win.contains(target) || dockBar.contains(target) || selPill.contains(target) || lightbox.contains(target)) return false;
-    if (target.closest('button, a, input, textarea, select, .st-orig-bar, .st-fig-acts, .st-card, .st-typo-pop')) return false;
+    if (target.closest('a, input, textarea, select, .st-fig-acts, .st-card, .st-typo-pop, .st-topbar, .st-guides-pop')) return false;
+    if (target.closest('button') && !target.closest('.st-orig-hit')) return false;
     return stage.contains(target);
   }
 
@@ -517,67 +587,236 @@ export function createStudy() {
     }
   });
 
-  // ---------- Original PDF Page Viewer ----------
-  function setViewMode(mode) {
+  // ---------- Continuous, As-Is Original PDF Paper Viewer ----------
+  function setViewMode(mode, userTriggered = false) {
     if (!paper || !paper.has_pdf) mode = 'reader';
-    if (mode === 'split' && innerWidth < 1100) mode = 'original';
+    if (mode === 'split' && innerWidth < 1180) mode = 'original';
+    if (userTriggered) viewModePinned = true;
     viewMode = mode;
     session.dataset.viewMode = mode;
     origPane.hidden = mode === 'reader';
     scroller.hidden = mode === 'original';
+    if (mode === 'original') typoPop.hidden = true;
     renderHead();
-    if (mode !== 'reader') renderOriginalPage();
+    if (mode !== 'reader') {
+      ensureOriginalPages();
+      updateOriginalHighlight(false);
+    }
     if (tour && !win.hidden && !docked && !raf) raf = requestAnimationFrame(drawWire);
+  }
+
+  function applyOrigZoom() {
+    const pct = Math.round(origZoom * 100);
+    const maxW = Math.round(860 * origZoom);
+    origPagesEl.style.setProperty('--st-pdf-w', `${maxW}px`);
+    renderPdfControls();
+    return pct;
+  }
+
+  function scrollToOrigPage(pageNum, bbox = null, smooth = true) {
+    const total = Math.max(1, (paper && paper.page_count) || 1);
+    const pg = Math.max(1, Math.min(Number(pageNum) || 1, total));
+    origPage = pg;
+    renderPdfControls();
+    const rec = origPageEls[pg - 1];
+    if (!rec) return;
+    loadOrigPageImg(rec);
+    // Preload immediate neighbors for zero-flicker reading
+    if (origPageEls[pg - 2]) loadOrigPageImg(origPageEls[pg - 2]);
+    if (origPageEls[pg]) loadOrigPageImg(origPageEls[pg]);
+    const cr = origCanvas.getBoundingClientRect();
+    const wr = rec.wrap.getBoundingClientRect();
+    let targetTop = wr.top - cr.top + origCanvas.scrollTop - 16;
+    if (Array.isArray(bbox) && bbox.length === 4 && wr.height > 40) {
+      const y0 = Math.max(0, Math.min(1, bbox[1]));
+      const y1 = Math.max(y0, Math.min(1, bbox[3]));
+      const boxMid = wr.height * ((y0 + y1) * 0.5);
+      targetTop = wr.top - cr.top + origCanvas.scrollTop + boxMid - cr.height * (narrow() ? 0.24 : 0.38);
+    }
+    origCanvas.scrollTo({ top: Math.max(0, targetTop), behavior: smooth ? 'smooth' : 'auto' });
+  }
+
+  function loadOrigPageImg(rec) {
+    if (!rec || rec.loaded || origFallback || !currentId) return;
+    rec.loaded = true;
+    const url = authedUrl(`/api/studies/${enc(currentId)}/page/${rec.page}.png`);
+    rec.img.onerror = () => {
+      if (origFallback) return;
+      origFallback = true;
+      const pdfUrl = authedUrl(`/api/studies/${enc(currentId)}/original`);
+      origPagesEl.replaceChildren(
+        h('object.st-pdf-embed', { data: `${pdfUrl}#page=${origPage}`, type: 'application/pdf' },
+          h('div.st-pdf-fallback', null,
+            h('p.dim', null, 'Open the original PDF directly in your browser:'),
+            h('a.btn.brand.sm', { href: pdfUrl, target: '_blank', rel: 'noopener' }, icon('download', 14), 'Open Original PDF'))));
+    };
+    rec.img.onload = () => { rec.wrap.classList.add('loaded'); };
+    rec.img.src = url;
+  }
+
+  function clearOriginalPages() {
+    if (origIo) { origIo.disconnect(); origIo = null; }
+    origPageEls = [];
+    origFallback = false;
+    clear(origPagesEl);
+  }
+
+  function ensureOriginalPages() {
+    if (!currentId || !paper || !paper.has_pdf) return;
+    if (origPageEls.length === Math.max(1, paper.page_count || 1) && origPagesEl.childElementCount > 0) {
+      renderPdfControls();
+      return;
+    }
+    clearOriginalPages();
+    const total = Math.max(1, paper.page_count || 1);
+    const sizes = Array.isArray(paper.page_sizes) ? paper.page_sizes : [];
+
+    // Group readable paragraphs with bbox by page so clicking directly on the PDF jumps Lantern there
+    const parasByPage = new Map();
+    for (const p of (paper.paras || [])) {
+      if (!p.page || !Array.isArray(p.bbox) || p.bbox.length !== 4) continue;
+      if (p.kind !== 'p' && p.kind !== 'eq' && p.kind !== 'fig') continue;
+      if (!parasByPage.has(p.page)) parasByPage.set(p.page, []);
+      parasByPage.get(p.page).push(p);
+    }
+
+    const frag = document.createDocumentFragment();
+    for (let pg = 1; pg <= total; pg++) {
+      const sz = sizes[pg - 1];
+      const aspect = (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) ? `${sz[0]} / ${sz[1]}` : '612 / 792';
+      const img = h('img.st-orig-img', { alt: `Page ${pg}`, draggable: 'false', decoding: 'async' });
+      const hlEl = h('div.st-orig-hl', { hidden: true });
+      const hitsEl = h('div.st-orig-hits');
+      const pgParas = parasByPage.get(pg) || [];
+      for (const p of pgParas) {
+        const [x0, y0, x1, y1] = p.bbox;
+        const w = Math.max(2, (x1 - x0) * 100);
+        const ht = Math.max(1.4, (y1 - y0) * 100);
+        hitsEl.appendChild(h('button', {
+          type: 'button',
+          class: 'st-orig-hit',
+          'data-i': String(p.i),
+          title: p.kind === 'fig' ? 'Ask Lantern to explain this figure' : p.kind === 'eq' ? 'Ask Lantern to explain this equation' : 'Ask Lantern to explain this paragraph',
+          style: {
+            left: `${Math.max(0, x0 * 100).toFixed(2)}%`,
+            top: `${Math.max(0, y0 * 100).toFixed(2)}%`,
+            width: `${Math.min(100, w).toFixed(2)}%`,
+            height: `${Math.min(100, ht).toFixed(2)}%`,
+          },
+          onclick: (e) => {
+            e.stopPropagation();
+            if (performance.now() < suppressClickUntil) return;
+            if (!tour) return;
+            setDocked(false);
+            openLantern(p.i);
+          },
+        }));
+      }
+      const badge = h('span.st-orig-pgbadge.micro', null, String(pg));
+      const wrap = h('div.st-orig-page', { 'data-page': String(pg), style: { aspectRatio: aspect } }, img, hitsEl, hlEl, badge);
+      origPageEls.push({ page: pg, wrap, img, hitsEl, hlEl, loaded: false });
+      frag.appendChild(wrap);
+    }
+    origPagesEl.appendChild(frag);
+    applyOrigZoom();
+
+    if ('IntersectionObserver' in window) {
+      origIo = new IntersectionObserver((entries) => {
+        for (const en of entries) {
+          if (!en.isIntersecting) continue;
+          const pg = Number(en.target.dataset.page);
+          const rec = origPageEls[pg - 1];
+          if (rec) loadOrigPageImg(rec);
+        }
+      }, { root: origCanvas, rootMargin: '900px 0px' });
+      for (const rec of origPageEls) origIo.observe(rec.wrap);
+    }
+    // Load first 3 pages immediately for instant crispness
+    for (let i = 0; i < Math.min(3, origPageEls.length); i++) loadOrigPageImg(origPageEls[i]);
+    updateOriginalHighlight(false);
+  }
+
+  function updateOriginalHighlight(scrollIntoView = true) {
+    for (const rec of origPageEls) {
+      rec.hlEl.hidden = true;
+      rec.wrap.classList.remove('st-orig-active');
+    }
+    if (!tour || !origHighlight || !origPageEls.length) return;
+    const rec = origPageEls[origHighlight.page - 1];
+    if (!rec) return;
+    loadOrigPageImg(rec);
+    rec.wrap.classList.add('st-orig-active');
+    if (Array.isArray(origHighlight.bbox) && origHighlight.bbox.length === 4) {
+      const [x0, y0, x1, y1] = origHighlight.bbox;
+      const padX = 0.008, padY = 0.005;
+      const lx = Math.max(0, x0 - padX);
+      const ty = Math.max(0, y0 - padY);
+      const rw = Math.min(1 - lx, Math.max(0.03, (x1 - x0) + padX * 2));
+      const rh = Math.min(1 - ty, Math.max(0.018, (y1 - y0) + padY * 2));
+      rec.hlEl.hidden = false;
+      rec.hlEl.setAttribute('data-hue', origHighlight.hue || 'sun');
+      rec.hlEl.style.left = `${(lx * 100).toFixed(2)}%`;
+      rec.hlEl.style.top = `${(ty * 100).toFixed(2)}%`;
+      rec.hlEl.style.width = `${(rw * 100).toFixed(2)}%`;
+      rec.hlEl.style.height = `${(rh * 100).toFixed(2)}%`;
+    }
+    if (scrollIntoView) scrollToOrigPage(origHighlight.page, origHighlight.bbox, true);
   }
 
   function syncOriginalToPara(p, hue = 'sun') {
     if (!paper || !paper.has_pdf || !p) return;
     if (p.page && p.page >= 1) {
       origPage = p.page;
-      origHighlight = p.bbox ? { page: p.page, bbox: p.bbox, hue } : null;
-      if (viewMode !== 'reader') renderOriginalPage();
+      origHighlight = { page: p.page, bbox: p.bbox || null, hue, i: p.i };
+      if (viewMode !== 'reader') {
+        ensureOriginalPages();
+        updateOriginalHighlight(true);
+      }
     }
   }
 
-  function renderOriginalPage() {
-    if (!currentId || !paper || !paper.has_pdf) return;
+  function renderPdfControls() {
+    if (zenMode) renderZenFab();
+    if (!currentId || !paper || !paper.has_pdf || viewMode === 'reader') {
+      pdfCtrlEl.hidden = true;
+      return;
+    }
+    pdfCtrlEl.hidden = false;
     const total = Math.max(1, paper.page_count || 1);
     origPage = Math.max(1, Math.min(origPage, total));
-    const pageUrl = authedUrl(`/api/studies/${enc(currentId)}/page/${origPage}.png`);
     const pdfUrl = authedUrl(`/api/studies/${enc(currentId)}/original`);
-    origNav.replaceChildren(
-      h('button.btn.ghost.icon.sm', { title: 'Previous page', disabled: origPage <= 1, onclick: () => { origPage--; renderOriginalPage(); } }, chev('l')),
-      h('span.micro.st-orig-pg', null, `Page ${origPage} / ${total}`),
-      h('button.btn.ghost.icon.sm', { title: 'Next page', disabled: origPage >= total, onclick: () => { origPage++; renderOriginalPage(); } }, chev('r')),
-      h('span.spacer'),
-      h('button.btn.ghost.sm', { title: 'Zoom out', onclick: () => { origZoom = Math.max(0.6, +(origZoom - 0.15).toFixed(2)); origStage.style.width = `${Math.round(origZoom * 100)}%`; } }, '−'),
-      h('span.micro.dim', null, `${Math.round(origZoom * 100)}%`),
-      h('button.btn.ghost.sm', { title: 'Zoom in', onclick: () => { origZoom = Math.min(2.2, +(origZoom + 0.15).toFixed(2)); origStage.style.width = `${Math.round(origZoom * 100)}%`; } }, '+'),
-      h('a.btn.ghost.sm', { href: pdfUrl, target: '_blank', rel: 'noopener', title: 'Open raw PDF in new tab' }, icon('download', 13), 'PDF'),
+    pdfCtrlEl.replaceChildren(
+      h('span.st-bar-sep'),
+      h('button.btn.ghost.icon.sm', { title: 'Previous page', disabled: origPage <= 1, onclick: () => scrollToOrigPage(origPage - 1) }, chev('l')),
+      h('span.micro.st-orig-pg', null, `${origPage} / ${total}`),
+      h('button.btn.ghost.icon.sm', { title: 'Next page', disabled: origPage >= total, onclick: () => scrollToOrigPage(origPage + 1) }, chev('r')),
+      h('span.st-bar-sep'),
+      h('button.btn.ghost.sm.st-zoom-btn', { title: 'Zoom out', onclick: () => { origZoom = Math.max(0.65, +(origZoom - 0.12).toFixed(2)); applyOrigZoom(); } }, '−'),
+      h('span.micro.dim.st-zoom-val', null, `${Math.round(origZoom * 100)}%`),
+      h('button.btn.ghost.sm.st-zoom-btn', { title: 'Zoom in', onclick: () => { origZoom = Math.min(1.9, +(origZoom + 0.12).toFixed(2)); applyOrigZoom(); } }, '+'),
+      h('a.btn.ghost.sm', { href: pdfUrl, target: '_blank', rel: 'noopener', title: 'Open raw PDF in new tab' }, 'PDF ↗'),
     );
-    origStage.style.width = `${Math.round(origZoom * 100)}%`;
-    origImg.onerror = () => {
-      // Graceful fallback if PyMuPDF page renderer is unavailable on box: embed raw PDF directly
-      origStage.replaceChildren(
-        h('object.st-pdf-embed', { data: `${pdfUrl}#page=${origPage}`, type: 'application/pdf' },
-          h('div.st-pdf-fallback', null,
-            h('p.dim', null, 'Open the original PDF directly in your browser:'),
-            h('a.btn.brand.sm', { href: pdfUrl, target: '_blank', rel: 'noopener' }, icon('download', 14), 'Open Original PDF'))));
-    };
-    if (!origImg.isConnected) origStage.replaceChildren(origImg, origHlBox);
-    if (origImg.src !== new URL(pageUrl, location.href).href) origImg.src = pageUrl;
+  }
 
-    if (origHighlight && origHighlight.page === origPage && Array.isArray(origHighlight.bbox) && origHighlight.bbox.length === 4) {
-      const [x0, y0, x1, y1] = origHighlight.bbox;
-      origHlBox.hidden = false;
-      origHlBox.setAttribute('data-hue', origHighlight.hue || 'sun');
-      origHlBox.style.left = `${(x0 * 100).toFixed(2)}%`;
-      origHlBox.style.top = `${(y0 * 100).toFixed(2)}%`;
-      origHlBox.style.width = `${Math.max(2, (x1 - x0) * 100).toFixed(2)}%`;
-      origHlBox.style.height = `${Math.max(1.5, (y1 - y0) * 100).toFixed(2)}%`;
-    } else {
-      origHlBox.hidden = true;
+  function firstParaOnPage(pg) {
+    if (!paper || !paper.paras) return 0;
+    const hit = paper.paras.find((p) => p.page === pg && (p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig'));
+    if (hit) return hit.i;
+    const after = paper.paras.find((p) => (p.page || 0) >= pg && (p.kind === 'p' || p.kind === 'eq' || p.kind === 'fig'));
+    return after ? after.i : firstPara(null);
+  }
+
+  function toggleLantern() {
+    if (!paper) return;
+    if (tour && tour.gid === 'lantern') {
+      closeTour();
+      return;
     }
+    setDocked(false);
+    const startIdx = (viewMode !== 'reader' && paper.has_pdf)
+      ? firstParaOnPage(origPage)
+      : firstPara(mark ? mark.i : null);
+    openLantern(startIdx);
   }
 
   // ---------- Lightbox for extracted figures ----------
@@ -592,7 +831,7 @@ export function createStudy() {
           h('span.micro', null, p.page ? `Figure · Page ${p.page}` : 'Figure'),
           h('span.spacer'),
           h('button.btn.ghost.sm', { onclick: () => { closeLb(); openLantern(p.i); } }, glyph('lantern', 14), 'Explain figure'),
-          p.page && paper && paper.has_pdf ? h('button.btn.ghost.sm', { onclick: () => { closeLb(); origPage = p.page; origHighlight = p.bbox ? { page: p.page, bbox: p.bbox, hue: 'sun' } : null; setViewMode('original'); } }, icon('book', 13), `Page ${p.page}`) : null,
+          p.page && paper && paper.has_pdf ? h('button.btn.ghost.sm', { onclick: () => { closeLb(); setViewMode('original', true); scrollToOrigPage(p.page, p.bbox || null, true); } }, icon('book', 13), `Page ${p.page}`) : null,
           h('a.btn.ghost.sm', { href: src, download: p.img }, icon('download', 13), 'Save'),
           h('button.btn.ghost.icon.sm', { title: 'Close (Esc)', onclick: closeLb }, icon('x', 15))),
         h('div.st-lb-imgwrap.scroll', null, h('img.st-lb-img', { src, alt: p.caption || 'Figure' })),
@@ -671,21 +910,32 @@ export function createStudy() {
   }
 
   function renderCards() {
-    clear(cardsEl);
-    for (const meta of GUIDES) {
+    const buildList = () => GUIDES.map((meta) => {
       const g = (study && study.guides || {})[meta.id] || {};
       const ready = meta.id === 'lantern' ? g.state !== 'off' && !!paper : g.state === 'done' && (g.tour || []).length;
       const canRun = meta.id !== 'lantern' && study && study.status === 'ready' && ['off', 'failed', 'stopped'].includes(g.state);
       const btn = ready
-        ? h('button.btn.sm.st-card-go', { onclick: () => openTour(meta.id) }, meta.go, chev('r'))
+        ? h('button.btn.sm.st-card-go', { onclick: () => { showGuidesPop = false; guidesPop.hidden = true; openTour(meta.id); } }, meta.go, chev('r'))
         : canRun ? h('button.btn.sm.ghost', { onclick: () => runGuide(meta.id) }, g.state === 'off' ? 'Ask ' + meta.name : 'Try again') : null;
       const isOn = tour && tour.gid === meta.id;
-      cardsEl.appendChild(h('div', { class: `st-card ${g.state || ''}${isOn ? ' on' : ''}`, 'data-hue': meta.hue },
-        h('div.st-card-top', null, h('span.st-glyph', null, glyph(meta.id, 20)),
+      return h('div', { class: `st-card ${g.state || ''}${isOn ? ' on' : ''}`, 'data-hue': meta.hue },
+        h('div.st-card-top', null, h('span.st-glyph', null, glyph(meta.id, 18)),
           h('div.st-card-names', null, h('div.st-card-name', null, meta.name), h('div.micro.st-card-role', null, meta.role))),
         h('div.st-card-line', null, stateLine(meta.id, g)),
-        h('div.st-card-foot', null, btn)));
+        h('div.st-card-foot', null, btn));
+    });
+    clear(cardsEl);
+    cardsEl.append(...buildList());
+    clear(guidesPop);
+    if (showGuidesPop) {
+      guidesPop.append(
+        h('div.st-gpop-head', null,
+          h('span.micro', null, 'Reading Guides'),
+          h('span.spacer'),
+          h('button.btn.ghost.icon.sm', { onclick: () => { showGuidesPop = false; guidesPop.hidden = true; } }, icon('x', 13))),
+        h('div.st-gpop-grid', null, ...buildList()));
     }
+    guidesPop.hidden = !showGuidesPop;
   }
 
   function renderFiguresStrip() {
@@ -696,14 +946,17 @@ export function createStudy() {
     figsStripEl.append(
       h('div.st-figstrip-head', null, h('span.micro', null, `Figures in this document (${figs.length})`),
         h('span.spacer'),
-        h('button.btn.ghost.icon.sm', { onclick: () => { showFiguresStrip = false; figsStripEl.hidden = true; } }, icon('x', 13))),
+        h('button.btn.ghost.icon.sm', { onclick: () => { showFiguresStrip = false; figsStripEl.hidden = true; renderHead(); } }, icon('x', 13))),
       h('div.st-figstrip-row.scroll', null, figs.map((f) => h('button.st-figthumb', {
         type: 'button',
         title: f.caption || 'Jump to figure',
         onclick: () => {
-          if (viewMode === 'original') setViewMode('reader');
-          const elFig = paraEl(f.i);
-          if (elFig) bring(elFig);
+          if (viewMode === 'original' && f.page) {
+            scrollToOrigPage(f.page, f.bbox || null, true);
+          } else {
+            const elFig = paraEl(f.i);
+            if (elFig) bring(elFig);
+          }
           openLightbox(f);
         },
       },
@@ -719,14 +972,18 @@ export function createStudy() {
     outlineEl.hidden = false;
     outlineEl.append(
       h('div.st-outline-head', null, h('span.micro', null, 'Sections'), h('span.spacer'),
-        h('button.btn.ghost.icon.sm', { onclick: () => { showOutline = false; outlineEl.hidden = true; } }, icon('x', 13))),
+        h('button.btn.ghost.icon.sm', { onclick: () => { showOutline = false; outlineEl.hidden = true; renderHead(); } }, icon('x', 13))),
       h('div.st-outline-list', null, secs.map((s) => h('button.st-outline-item', {
         type: 'button',
         onclick: () => {
-          if (viewMode === 'original') setViewMode('reader');
-          const target = paraEl(s.first);
-          if (target) bring(target);
-          showOutline = false; outlineEl.hidden = true;
+          const fp = paper.paras[s.first];
+          if (viewMode === 'original' && fp && fp.page) {
+            scrollToOrigPage(fp.page, fp.bbox || null, true);
+          } else {
+            const target = paraEl(s.first);
+            if (target) bring(target);
+          }
+          showOutline = false; outlineEl.hidden = true; renderHead();
         },
       }, s.title))),
     );
@@ -736,7 +993,10 @@ export function createStudy() {
     const s = study;
     if (!s) return;
     const p = s.paper;
-    setText(titleEl, (p && p.title) || s.title || 'Document');
+    const docTitle = (p && p.title) || s.title || 'Document';
+    setText(titleEl, docTitle);
+    setText(topTitleEl, docTitle);
+    topTitleEl.title = docTitle;
     clear(metaEl);
     if (p) {
       const who = (p.authors || []).slice(0, 4).join(', ') + ((p.authors || []).length > 4 ? ' and others' : '');
@@ -752,35 +1012,75 @@ export function createStudy() {
     } else if (s.source) metaEl.append(h('span', null, s.source));
     const busy = s.status === 'fetching' || Object.values(s.guides).some((g) => BUSY.includes(g.state));
     statusEl.className = 'st-status ' + (s.status === 'failed' ? 'failed' : busy ? 'busy' : 'ready');
-    setText(statusEl, s.status === 'fetching' ? 'getting the document' : s.status === 'failed' ? 'could not open the document' : busy ? 'the guides are reading' : 'ready to read');
+    statusEl.title = s.status === 'fetching' ? 'Getting the document' : s.status === 'failed' ? 'Could not open' : busy ? 'Guides are reading' : 'Ready';
+    setText(statusEl, '');
+    renderPdfControls();
     clear(headActs);
     if (s.status === 'ready') {
+      // Prominent sleek Lantern ON/OFF toggle: OFF = pure untouched arXiv paper, ON = guided walkthrough
+      const lanternOn = !!(tour && tour.gid === 'lantern');
+      headActs.append(h('button', {
+        type: 'button',
+        class: 'st-lantern-toggle' + (lanternOn ? ' on' : ''),
+        'data-hue': 'sun',
+        'aria-pressed': String(lanternOn),
+        title: lanternOn ? 'Turn Lantern OFF to read the paper untouched' : 'Turn Lantern ON to walk through the paper paragraph by paragraph',
+        onclick: toggleLantern,
+      },
+        glyph('lantern', 14),
+        h('span', null, 'Lantern'),
+        h('span.st-sw-track', null, h('i.st-sw-thumb'))));
+
+      // Zen Mode button (zero distraction to your vision)
+      headActs.append(h('button', {
+        type: 'button',
+        class: 'btn ghost sm' + (zenMode ? ' on' : ''),
+        title: 'Zen mode — hide all UI chrome for distraction-free reading (Z)',
+        onclick: () => setZen(!zenMode),
+      }, icon('expand', 13), 'Zen'));
+
+      // Compact Guides dropdown (Atlas, Vernier, Horizon)
+      const otherActive = !!(tour && tour.gid !== 'lantern');
+      headActs.append(h('button', {
+        type: 'button',
+        class: 'btn ghost sm st-guides-btn' + (showGuidesPop || otherActive ? ' on' : ''),
+        title: 'Atlas, Vernier & Horizon guides',
+        onclick: (e) => { e.stopPropagation(); showGuidesPop = !showGuidesPop; renderCards(); renderHead(); },
+      },
+        h('span.st-railmarks.sm', null, GUIDES.map((g) => h('i', { 'data-hue': g.hue, class: (s.guides[g.id] || {}).state || '' }))),
+        h('span', null, otherActive ? G[tour.gid].name : 'Guides'),
+        chev(showGuidesPop ? 'u' : 'd')));
+
+      // Clean Paper (as-is PDF) vs Reflow switch
       if (paper && paper.has_pdf) {
-        const modes = innerWidth >= 1100
-          ? [['reader', 'Reader'], ['split', 'Split'], ['original', 'Original']]
-          : [['reader', 'Reader'], ['original', 'Original']];
-        headActs.append(segmentedSwitch(modes, viewMode, setViewMode, 'Reading view'));
+        const modes = innerWidth >= 1220
+          ? [['original', 'Paper'], ['reader', 'Reflow'], ['split', 'Split']]
+          : [['original', 'Paper'], ['reader', 'Reflow']];
+        headActs.append(segmentedSwitch(modes, viewMode, (m) => setViewMode(m, true), 'Paper view'));
       }
-      const nFigs = (paper && paper.n_figures) || (p && p.n_figures) || 0;
-      if (nFigs > 0) {
-        headActs.append(h('button', {
-          class: 'btn ghost sm' + (showFiguresStrip ? ' on' : ''),
-          title: 'Browse figures in this document',
-          onclick: () => { showFiguresStrip = !showFiguresStrip; renderFiguresStrip(); renderHead(); },
-        }, icon('image', 13), `Figures (${nFigs})`));
-      }
+
       if (paper && paper.sections && paper.sections.length > 1) {
         headActs.append(h('button', {
           class: 'btn ghost sm' + (showOutline ? ' on' : ''),
           title: 'Jump to a section',
           onclick: () => { showOutline = !showOutline; renderOutline(); renderHead(); },
-        }, icon('log', 13), 'Outline'));
+        }, icon('log', 13), 'Sections'));
       }
-      headActs.append(h('button', {
-        class: 'btn ghost sm' + (!typoPop.hidden ? ' on' : ''),
-        title: 'Eye comfort: Sepia, Paper, Dark, Brightness & Font',
-        onclick: toggleTypo,
-      }, 'Aa · Comfort'));
+      const nFigs = (paper && paper.n_figures) || (p && p.n_figures) || 0;
+      if (nFigs > 0) {
+        headActs.append(h('button', {
+          class: 'btn ghost sm' + (showFiguresStrip ? ' on' : ''),
+          title: 'Browse extracted figures',
+          onclick: () => { showFiguresStrip = !showFiguresStrip; renderFiguresStrip(); renderHead(); },
+        }, icon('image', 13), `${nFigs}`));
+      }
+      if (viewMode !== 'original') {
+        headActs.append(h('button', {
+          class: 'btn ghost sm' + (!typoPop.hidden ? ' on' : ''),
+          title: 'Reflow typography & theme',
+          onclick: toggleTypo,
+        }, 'Aa'));
+      }
       const saveBtn = h('button.btn.ghost.sm', {
         title: 'Save analyzed document to box & cloud archive',
         onclick: async () => {
@@ -796,9 +1096,10 @@ export function createStudy() {
       }, icon('check', 13), 'Save');
       headActs.append(
         saveBtn,
-        h('button.btn.ghost.sm', { title: 'Download full analysis as Markdown', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.md?download=1`) }, 'Markdown'),
-        h('button.btn.ghost.sm', { title: 'Open offline HTML report', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.html`) }, icon('eye', 13), 'HTML'));
+        h('button.btn.ghost.sm', { title: 'Download full analysis as Markdown', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.md?download=1`) }, 'MD'),
+        h('button.btn.ghost.sm', { title: 'Open offline HTML report', onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.html`) }, 'HTML'));
     }
+    if (zenMode) renderZenFab();
     errEl.hidden = !s.error; setText(errEl, s.error || '');
     renderCards();
   }
@@ -937,7 +1238,13 @@ export function createStudy() {
           }
         }
         renderPaper();
-        renderHead();
+        // Default PDFs straight to untouched Original Paper mode (as-is arXiv joy, no re-render!)
+        if (!viewModePinned) {
+          setViewMode(p.has_pdf ? 'original' : 'reader', false);
+        } else {
+          if (viewMode !== 'reader' && p.has_pdf) ensureOriginalPages();
+          renderHead();
+        }
       }
     } catch { /* not ready yet */ }
   }
@@ -946,16 +1253,21 @@ export function createStudy() {
   }
 
   async function open(id) {
+    if (!id && zenMode) setZen(false);
     closeTour();
     hideSelPill();
     lightbox.hidden = true;
     typoPop.hidden = true;
+    showGuidesPop = false;
+    guidesPop.hidden = true;
     showFiguresStrip = false;
     showOutline = false;
     viewMode = 'reader';
+    viewModePinned = false;
     origPage = 1;
     origZoom = 1.0;
     origHighlight = null;
+    clearOriginalPages();
     session.dataset.viewMode = 'reader';
     origPane.hidden = true;
     scroller.hidden = false;
@@ -965,9 +1277,11 @@ export function createStudy() {
     hero.hidden = !!id; session.hidden = !id;
     clear(paperEl); clear(cardsEl); clear(figsStripEl); clear(outlineEl);
     figsStripEl.hidden = true; outlineEl.hidden = true;
+    pdfCtrlEl.hidden = true;
     progressFill.style.width = '0%';
     if (!id) { loadDriveDocs(); return; }
     scroller.scrollTop = 0;
+    origCanvas.scrollTop = 0;
     await refresh();
     if (!paper && study && study.status === 'fetching') renderPaper();
   }
@@ -1039,8 +1353,11 @@ export function createStudy() {
     const origBtn = (pageNum && paper && paper.has_pdf)
       ? h('button.st-win-orig', {
         type: 'button',
-        title: `Inspect original PDF page ${pageNum}`,
-        onclick: () => { origPage = pageNum; setViewMode(viewMode === 'original' ? 'reader' : (innerWidth >= 1100 ? 'split' : 'original')); },
+        title: `Jump to page ${pageNum} on original paper`,
+        onclick: () => {
+          if (viewMode === 'reader') setViewMode('original', true);
+          scrollToOrigPage(pageNum, origHighlight && origHighlight.page === pageNum ? origHighlight.bbox : null, true);
+        },
       }, icon('book', 12), `p. ${pageNum}`)
       : null;
 
@@ -1105,12 +1422,18 @@ export function createStudy() {
     inner.scrollTop = 0;
     if (docked) renderDock();
     else if (!raf) raf = requestAnimationFrame(drawWire);
-    renderCards();
+    renderHead();
   }
 
   function openTour(gid, idx = 0) {
     setDocked(false);
-    if (gid === 'lantern') { openLantern(firstPara(mark ? mark.i : null)); return; }
+    if (gid === 'lantern') {
+      const startIdx = (viewMode !== 'reader' && paper && paper.has_pdf)
+        ? firstParaOnPage(origPage)
+        : firstPara(mark ? mark.i : null);
+      openLantern(startIdx);
+      return;
+    }
     const g = study && study.guides[gid];
     if (!g || !(g.tour || []).length) return;
     tour = { gid, idx: Math.max(0, Math.min(idx, g.tour.length - 1)) };
@@ -1276,19 +1599,24 @@ export function createStudy() {
     dockBar.hidden = true;
     session.classList.remove('st-docked');
     tour = null;
+    origHighlight = null;
+    updateOriginalHighlight(false);
     win.hidden = true;
     session.classList.remove('st-touring');
     unmark();
     wirePath.setAttribute('d', ''); wireDot.setAttribute('cx', -10);
     cancelAnimationFrame(raf); raf = 0;
-    if (study) renderCards();
+    if (study) renderHead();
   }
 
   addEventListener('keydown', (e) => {
     if (!active || e.ctrlKey || e.metaKey || e.altKey) return;
     if (!lightbox.hidden && e.key === 'Escape') { e.preventDefault(); lightbox.hidden = true; clear(lightbox); return; }
-    if (!tour) return;
     if (e.target && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) return;
+    if (currentId && paper && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); setZen(!zenMode); return; }
+    if (currentId && paper && (e.key === 'l' || e.key === 'L')) { e.preventDefault(); toggleLantern(); return; }
+    if (zenMode && !tour && e.key === 'Escape') { e.preventDefault(); setZen(false); return; }
+    if (!tour) return;
     if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
     else if (e.key === 'Escape') { e.preventDefault(); if (docked) setDocked(false); else closeTour(); }
@@ -1320,6 +1648,7 @@ export function createStudy() {
       } else {
         clearTimeout(pollT);
         hideSelPill();
+        if (zenMode) setZen(false);
         if (tour) closeTour();
       }
     },

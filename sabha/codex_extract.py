@@ -504,8 +504,33 @@ def _finalize_cells(raw_cells: list[dict]) -> tuple[list[dict], dict]:
     gline = 1
     code_lines = 0
     with_out = 0
+    md_cells = 0
 
     for idx, rc in enumerate(raw_cells):
+        ctype = rc.get("cell_type") or "code"
+        if ctype == "markdown":
+            md_cells += 1
+            md_text = str(rc.get("markdown") or "").strip()
+            out_cells.append({
+                "index": idx,
+                "cell_type": "markdown",
+                "label": rc.get("label") or f"Markdown {idx:02d}",
+                "cell_id": rc.get("cell_id") or f"md_{idx}",
+                "title": rc.get("hint_title") or rc.get("label") or f"Markdown {idx}",
+                "language": "markdown",
+                "page_start": int(rc.get("page_start") or 1),
+                "page_end": int(rc.get("page_end") or 1),
+                "start_line": gline,
+                "end_line": gline - 1,
+                "lines": [],
+                "markdown": md_text,
+                "output": "",
+                "output_lines": 0,
+                "rich_outputs": [],
+                "explain": False,
+            })
+            continue
+
         raw_lines = rc["code"]
         lines_obj = []
         start_g = gline
@@ -516,14 +541,16 @@ def _finalize_cells(raw_cells: list[dict]) -> tuple[list[dict], dict]:
             gline += 1
         end_g = gline - 1
         output_text = "\n".join(rc.get("output") or []).strip()
-        if output_text:
+        rich_outputs = rc.get("rich_outputs") or []
+        if output_text or rich_outputs:
             with_out += 1
-        title = _guess_title(raw_lines, rc.get("hint_title") or rc.get("label") or f"Cell {idx}")
-        if rc.get("hint_title") and title.startswith(("import ", "from ")):
-            # Prefer explicit hint title if code starts with imports
-            pass
-        out_cells.append({
+        hint_title = (rc.get("hint_title") or "").strip()
+        title = _guess_title(raw_lines, hint_title or rc.get("label") or f"Cell {idx}")
+        if hint_title and (not title or title.startswith(("import ", "from ", "# " + hint_title))):
+            title = hint_title
+        cell_obj = {
             "index": idx,
+            "cell_type": "code",
             "label": rc.get("label") or f"Cell {idx:02d}",
             "cell_id": rc.get("cell_id") or f"c{idx}",
             "title": title,
@@ -534,11 +561,18 @@ def _finalize_cells(raw_cells: list[dict]) -> tuple[list[dict], dict]:
             "end_line": end_g,
             "lines": lines_obj,
             "output": output_text,
-            "output_lines": len(output_text.splitlines()) if output_text else 0,
-        })
+            "output_lines": len(output_text.splitlines()) if output_text else len(rich_outputs),
+        }
+        if rc.get("execution_count") is not None:
+            cell_obj["execution_count"] = rc.get("execution_count")
+        if rich_outputs:
+            cell_obj["rich_outputs"] = rich_outputs
+        out_cells.append(cell_obj)
 
     stats = {
         "cells": len(out_cells),
+        "code_cells": len(out_cells) - md_cells,
+        "markdown_cells": md_cells,
         "total_lines": gline - 1,
         "code_lines": code_lines,
         "cells_with_output": with_out,
@@ -554,63 +588,130 @@ def _extract_ipynb(path: Path) -> dict:
     raw_cells: list[dict] = []
     last_md = ""
     doc_ctx_parts: list[str] = []
+    code_seq = 0
+    nb_lang = (
+        ((nb.get("metadata") or {}).get("language_info") or {}).get("name")
+        or ((nb.get("metadata") or {}).get("kernelspec") or {}).get("language")
+        or "python"
+    )
+    if not isinstance(nb_lang, str) or not nb_lang.strip():
+        nb_lang = "python"
+    nb_lang = nb_lang.strip().lower()
 
     for idx, c in enumerate(nb.get("cells") or []):
         ctype = c.get("cell_type")
         src = c.get("source") or []
         text = "".join(src) if isinstance(src, list) else str(src)
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         if ctype == "markdown":
-            for ln in text.splitlines():
+            md_clean = text.strip()
+            if not md_clean:
+                continue
+            md_title = ""
+            for ln in md_clean.splitlines():
                 s = ln.strip().lstrip("#").strip()
                 if s:
-                    last_md = s[:96]
+                    md_title = s[:96]
+                    last_md = md_title
                     break
             if len(doc_ctx_parts) < 5:
-                doc_ctx_parts.append(text[:800])
+                doc_ctx_parts.append(md_clean[:800])
+            raw_cells.append({
+                "cell_type": "markdown",
+                "label": f"Markdown {idx:02d}",
+                "cell_id": str(c.get("id") or f"nb_md_{idx}"),
+                "hint_title": md_title or f"Section {idx}",
+                "language": "markdown",
+                "page_start": len(raw_cells) + 1,
+                "page_end": len(raw_cells) + 1,
+                "code": [],
+                "markdown": md_clean,
+                "output": [],
+                "rich_outputs": [],
+            })
             continue
         if ctype != "code":
             continue
-        code_lines = text.replace("\r\n", "\n").splitlines()
+        code_lines = text.splitlines()
         if not any(x.strip() for x in code_lines):
             continue
         outs: list[str] = []
+        rich_outs: list[dict] = []
         for o in c.get("outputs") or []:
             otype = o.get("output_type")
             if otype == "stream":
                 t = o.get("text") or ""
-                outs.append("".join(t) if isinstance(t, list) else str(t))
+                s = "".join(t) if isinstance(t, list) else str(t)
+                outs.append(s)
+                if s:
+                    rich_outs.append({"type": "stream", "name": str(o.get("name") or "stdout"), "text": s[:40000]})
             elif otype in ("execute_result", "display_data"):
                 data = o.get("data") or {}
+                added_rich = False
+                for img_mime in ("image/png", "image/jpeg", "image/svg+xml"):
+                    if img_mime in data:
+                        raw_img = data[img_mime]
+                        img_str = "".join(raw_img) if isinstance(raw_img, list) else str(raw_img)
+                        img_str = img_str.strip()
+                        if img_str and len(img_str) <= 1_800_000:
+                            rich_outs.append({"type": "image", "mime": img_mime, "data": img_str})
+                            added_rich = True
+                            break
+                if "text/markdown" in data:
+                    t = data["text/markdown"]
+                    s = "".join(t) if isinstance(t, list) else str(t)
+                    outs.append(s)
+                    if s.strip() and not added_rich:
+                        rich_outs.append({"type": "markdown", "text": s[:30000]})
+                        added_rich = True
+                if "text/html" in data and not added_rich:
+                    t = data["text/html"]
+                    s = "".join(t) if isinstance(t, list) else str(t)
+                    if s.strip() and len(s) <= 80000:
+                        rich_outs.append({"type": "html", "text": s})
+                        added_rich = True
                 if "text/plain" in data:
                     t = data["text/plain"]
-                    outs.append("".join(t) if isinstance(t, list) else str(t))
-                elif "text/markdown" in data:
-                    t = data["text/markdown"]
-                    outs.append("".join(t) if isinstance(t, list) else str(t))
-                elif "image/png" in data or "image/jpeg" in data or "image/svg+xml" in data:
+                    s = "".join(t) if isinstance(t, list) else str(t)
+                    outs.append(s)
+                    if not added_rich and s.strip():
+                        rich_outs.append({"type": "text", "text": s[:40000]})
+                        added_rich = True
+                elif added_rich and not outs:
                     outs.append("[Rich figure / image output]")
             elif otype == "error":
                 tb = o.get("traceback") or []
                 clean_tb = [re.sub(r"\x1b\[[0-9;]*m", "", str(x)) for x in tb]
-                outs.append("\n".join(clean_tb) or f"{o.get('ename')}: {o.get('evalue')}")
+                err_txt = "\n".join(clean_tb) or f"{o.get('ename')}: {o.get('evalue')}"
+                outs.append(err_txt)
+                rich_outs.append({
+                    "type": "error",
+                    "ename": str(o.get("ename") or "Error"),
+                    "evalue": str(o.get("evalue") or ""),
+                    "text": err_txt[:30000],
+                })
         ec = c.get("execution_count")
         raw_cells.append({
-            "label": f"Cell {len(raw_cells):02d}" + (f" [In {ec}]" if ec is not None else ""),
+            "cell_type": "code",
+            "execution_count": ec,
+            "label": f"Cell {code_seq:02d}" + (f" [In {ec}]" if ec is not None else ""),
             "cell_id": str(c.get("id") or f"nb_{idx}"),
             "hint_title": last_md,
-            "language": "python",
-            "page_start": len(raw_cells) + 1,
-            "page_end": len(raw_cells) + 1,
+            "language": nb_lang,
+            "page_start": code_seq + 1,
+            "page_end": code_seq + 1,
             "code": code_lines,
             "output": "\n".join(outs).splitlines(),
+            "rich_outputs": rich_outs,
         })
+        code_seq += 1
         last_md = ""
 
     cells, stats = _finalize_cells(raw_cells)
     return {
         "title": path.name,
         "source_type": "ipynb",
-        "pages": len(cells),
+        "pages": max(1, code_seq),
         "doc_context": "\n\n".join(doc_ctx_parts)[:3500],
         "stats": stats,
         "cells": cells,

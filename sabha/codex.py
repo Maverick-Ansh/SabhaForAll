@@ -1091,14 +1091,17 @@ class CodexManager:
             "architect": seats.get("architect") if seats.get("architect") in SEATS else "auto",
         }
         explain_total = doc["stats"].get("explain_lines", doc["stats"]["code_lines"])
+        code_cells_total = doc["stats"].get("code_cells", doc["stats"]["cells"])
+        map_cells_total = doc["stats"].get("map_cells", code_cells_total)
+        browse_only = (explain_total == 0 and map_cells_total == 0)
         cid = new_id("cx")
         art = {
             "id": cid,
             "title": doc["title"],
-            "status": "queued",
+            "status": "done" if browse_only else "queued",
             "created": now(),
             "updated": now(),
-            "note": "",
+            "note": "Opened in GitHub browse mode (explanations off). Tap Explain every line or Ask AI anytime." if browse_only else "",
             "error": "",
             "doc": doc,
             "seats": seats,
@@ -1107,21 +1110,21 @@ class CodexManager:
                     "name": "Vyakhya",
                     "role": "Line-by-Line Explainer",
                     "model": "",
-                    "status": "queued" if explain_total else "off",
+                    "status": "off" if (browse_only or not explain_total) else "queued",
                     "done": 0,
                     "total": explain_total,
-                    "detail": "Waiting to start" if explain_total else "No file is set to line by line",
+                    "detail": "Waiting to start" if (explain_total and not browse_only) else "No file is set to line by line",
                 },
                 "architect": {
                     "name": "Rachana",
                     "role": "Multi-Pass Block & Multi-Block Architect",
                     "model": "",
-                    "status": "queued",
+                    "status": "off" if browse_only else "queued",
                     "pass": 0,
                     "total_passes": 3,
                     "done": 0,
-                    "total": doc["stats"]["cells"],
-                    "detail": "Waiting to start",
+                    "total": map_cells_total,
+                    "detail": "Browse mode (GitHub view)" if browse_only else "Waiting to start",
                 },
             },
             "line_explanations": {},  # str(global_line_n) -> {short, detail, role}
@@ -1139,7 +1142,7 @@ class CodexManager:
         }
         self.jobs[cid] = art
         self._save(art)
-        if start:
+        if start and not browse_only:
             self._launch(cid)
         return self._summary(art)
 
@@ -2123,6 +2126,8 @@ class CodexManager:
         # Build work chunks across all cells (instant fast-path for pure syntax delimiters; O(1) context slicing)
         chunks: list[tuple[dict, list[dict], list[dict], list[dict]]] = []
         for c in cells:
+            if c.get("cell_type") == "markdown" or not c.get("lines"):
+                continue
             if only is not None and c["index"] not in only:
                 continue
             if only is None and c.get("explain") is False:
@@ -2245,7 +2250,14 @@ class CodexManager:
 
     async def _run_agent2_architect(self, art: dict, model: dict | None, doc_map: str, demo: bool) -> None:
         ag = art["agents"]["architect"]
-        cells = art["doc"]["cells"]
+        if ag.get("status") == "off":
+            return
+        cells = [c for c in art["doc"]["cells"] if c.get("cell_type") != "markdown" and c.get("lines") and c.get("map") is not False]
+        if not cells:
+            ag["status"] = "off"
+            ag["detail"] = "No code cells queued for mapping"
+            await self._save_async(art, force=True)
+            return
         total_lines = (art["doc"].get("stats") or {}).get("total_lines") or 0
         mega = (total_lines > MEGA_LINES or len(cells) > MEGA_FILES)
 
@@ -3587,8 +3599,9 @@ class CodexManager:
         want = set()
         for x in cells or []:
             try:
-                if int(x) in idx:
-                    want.add(int(x))
+                ci = int(x)
+                if ci in idx and idx[ci].get("cell_type") != "markdown" and idx[ci].get("lines"):
+                    want.add(ci)
             except (TypeError, ValueError):
                 continue
         if not want:
@@ -3688,7 +3701,8 @@ def add_routes(router, hub_of, body_of) -> None:
             out = await mgr.create_repo(b)
         else:
             out = await asyncio.to_thread(mgr.create, b, start=False)
-        mgr._launch(out["id"])
+        if out.get("status") != "done":
+            mgr._launch(out["id"])
         return web.json_response(out, status=201)
 
     async def repo_scan(request):

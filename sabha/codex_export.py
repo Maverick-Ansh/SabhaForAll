@@ -472,6 +472,11 @@ function renderMain() {{
   const lex = ART.line_explanations || {{}};
 
   for (const cell of ((ART.doc && ART.doc.cells) || [])) {{
+    if (cell.cell_type === 'markdown') {{
+      if (q && !(cell.markdown || '').toLowerCase().includes(q)) continue;
+      html += `<article class="cell" id="cell-${{cell.index}}" style="padding:14px 18px"><pre style="margin:0;white-space:pre-wrap;font:13.5px/1.6 inherit;color:var(--ink)">${{esc(cell.markdown || '')}}</pre></article>`;
+      continue;
+    }}
     const cBlocks = blocksByCell.get(cell.index) || [];
     const blockStart = new Map(cBlocks.map(b => [b.start_line, b]));
     const blockForLine = n => cBlocks.find(b => n >= b.start_line && n <= b.end_line);
