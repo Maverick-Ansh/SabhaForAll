@@ -1406,11 +1406,41 @@ export function createStudy() {
         h('span', null, otherActive ? G[tour.gid].name : 'Guides'),
         chev(showGuidesPop ? 'u' : 'd')));
 
-      // Prominent direct .sabha offline phone download right next to Guides (never clipped off-screen!)
-      headActs.append(h('button.btn.ghost.sm', {
-        title: 'Download portable .sabha bundle for Sabha Pocket phone app (PDF + Lantern + Guides)',
-        onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.sabha`),
-      }, icon('download', 13), '.sabha'));
+      // Live Lantern offline pack status & .sabha download button right next to Guides:
+      // While Lantern is concurrently processing all paragraphs, shows live progress (Packing x/y);
+      // once 100% done, lights up as a crisp highlighted ".sabha" download button!
+      const lextra = (s.guides && s.guides.lantern && s.guides.lantern.extra) || {};
+      const totalReadable = lextra.total || (paper ? (paper.paras || []).filter((x) => x.kind === 'p' || x.kind === 'eq' || x.kind === 'fig').length : 0);
+      const doneReadable = Math.max(Number(lextra.explained) || 0, explains.size || 0);
+      const isPacking = !!lextra.packing;
+      const allPacked = totalReadable > 0 && doneReadable >= totalReadable && !isPacking;
+      if (allPacked) {
+        headActs.append(h('button.btn.brand.sm', {
+          title: `All ${totalReadable} Lantern explanations complete — download .sabha for Sabha Pocket`,
+          onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.sabha`),
+        }, icon('download', 13), '.sabha'));
+      } else if (isPacking) {
+        headActs.append(h('span.btn.ghost.sm', {
+          style: { cursor: 'default', opacity: '0.88' },
+          title: `Lantern is concurrently explaining all ${totalReadable} passages — .sabha download activates automatically when complete`,
+        }, glyph('lantern', 13), `Packing ${doneReadable}/${totalReadable}…`));
+      } else if (totalReadable > 0) {
+        headActs.append(h('button.btn.ghost.sm', {
+          title: `Process all ${totalReadable} Lantern explanations concurrently so .sabha has full offline Lantern`,
+          onclick: async () => {
+            try {
+              const r = await post(`/api/studies/${enc(s.id)}/explain_all`);
+              toast('Lantern packing started', { sub: `Processing ${r.total - r.explained} passages concurrently — .sabha appears when complete` });
+              refresh();
+            } catch (e) { toast('Could not start Lantern pack', { sub: e.message, tone: 'coral' }); }
+          },
+        }, glyph('lantern', 13), `Pack Lantern (${doneReadable}/${totalReadable})`));
+      } else {
+        headActs.append(h('button.btn.brand.sm', {
+          title: 'Download portable .sabha bundle for Sabha Pocket phone app',
+          onclick: () => openExportUrl(`/api/studies/${enc(s.id)}/export.sabha`),
+        }, icon('download', 13), '.sabha'));
+      }
 
       // Clean Paper (as-is PDF) vs Reflow switch
       if (paper && paper.has_pdf) {
@@ -1578,7 +1608,9 @@ export function createStudy() {
     clearTimeout(pollT);
     const s = study;
     if (!s || !active) return;
-    const busy = s.status === 'fetching' || Object.values(s.guides).some((g) => BUSY.includes(g.state));
+    const busy = s.status === 'fetching'
+      || Object.values(s.guides).some((g) => BUSY.includes(g.state))
+      || !!(s.guides && s.guides.lantern && s.guides.lantern.extra && s.guides.lantern.extra.packing);
     if (busy) pollT = setTimeout(refresh, 2500);
   }
   async function refresh() {

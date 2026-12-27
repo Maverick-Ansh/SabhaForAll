@@ -17,15 +17,30 @@ let activeCleanup = null;
 let backHandler = null;
 let zenOn = false;
 
-// Apply persisted light/dark scheme
+// Apply persisted light/dark scheme (set both data-scheme & data-theme for constellation.js)
 const savedScheme = localStorage.getItem('sabha_pocket_scheme') || 'dark';
 document.documentElement.setAttribute('data-scheme', savedScheme);
+document.documentElement.setAttribute('data-theme', savedScheme);
 
 function toggleScheme() {
   const cur = document.documentElement.getAttribute('data-scheme') === 'light' ? 'dark' : 'light';
   document.documentElement.setAttribute('data-scheme', cur);
+  document.documentElement.setAttribute('data-theme', cur);
   localStorage.setItem('sabha_pocket_scheme', cur);
   window.dispatchEvent(new Event('sabha-theme'));
+}
+
+function copyToClipboard(text, label = 'Copied') {
+  if (Native && Native.copyText) {
+    Native.copyText(text);
+    if (label) toast(label);
+    return;
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => toast('Copy failed'));
+  } else {
+    toast('Clipboard unavailable');
+  }
 }
 
 function toast(msg) {
@@ -1004,12 +1019,55 @@ function openCodexReader(bundle) {
 
   let activeTab = 'code'; // code | overview | relations | see | ideas
   let explainMode = true; // true = Explain ON, false = pure GitHub mode
+  let copySelectMode = false; // tap start line -> scroll -> tap end line to copy range!
+  let selRange = null; // { cellIndex, startIdx, endIdx, lineObjs, copied }
   let currentFile = localState.last_file || (isRepo ? (files[0] && files[0].path) : null);
   let searchQ = '';
   let drawerOpen = false;
   let constellationInst = null;
   const openLines = new Set(); // "cellIdx:lineNo"
   const openBlocks = new Set();
+  const copyBar = h('div.pk-copy-bar', { hidden: true });
+
+  function updateCopyBar() {
+    if (!selRange) { copyBar.hidden = true; return; }
+    const lo = Math.min(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+    const hi = Math.max(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+    const count = hi - lo + 1;
+    const loLn = selRange.lineObjs[lo] ? (isRepo ? selRange.lineObjs[lo].localN : selRange.lineObjs[lo].n) : (lo + 1);
+    const hiLn = selRange.lineObjs[hi] ? (isRepo ? selRange.lineObjs[hi].localN : selRange.lineObjs[hi].n) : (hi + 1);
+    const sliceCode = () => selRange.lineObjs.slice(lo, hi + 1).map((l) => l.text).join('\n');
+    const lbl = selRange.endIdx == null
+      ? `Start L${loLn} · scroll & tap end line`
+      : `Copied L${loLn}–L${hiLn} (${count} lines) ✓`;
+    copyBar.replaceChildren(
+      h('span.pk-ellipsis', { style: { flex: 1, fontWeight: '600' } }, lbl),
+      h('button.pk-btn.brand.sm', {
+        onclick: () => copyToClipboard(sliceCode(), `Copied ${count} line${count === 1 ? '' : 's'} (L${loLn}${hi > lo ? `–L${hiLn}` : ''})`),
+      }, icon('copy', 12), selRange.endIdx == null ? `Copy L${loLn}` : 'Copy again'),
+      h('button.pk-btn.ghost.icon.sm', {
+        onclick: () => { selRange = null; copySelectMode = false; updateCopyBar(); renderBody(); },
+      }, icon('x', 13)));
+    copyBar.hidden = false;
+  }
+
+  function handleLineRangeTap(cellIndex, idx, lineObjs) {
+    if (!selRange || selRange.cellIndex !== cellIndex || selRange.endIdx != null) {
+      // First tap: set start line!
+      selRange = { cellIndex, startIdx: idx, endIdx: null, lineObjs };
+      updateCopyBar();
+      return;
+    }
+    // Second tap: set end line & IMMEDIATELY copy full range to Android clipboard!
+    selRange.endIdx = idx;
+    const lo = Math.min(selRange.startIdx, selRange.endIdx);
+    const hi = Math.max(selRange.startIdx, selRange.endIdx);
+    const loLn = isRepo ? lineObjs[lo].localN : lineObjs[lo].n;
+    const hiLn = isRepo ? lineObjs[hi].localN : lineObjs[hi].n;
+    const code = lineObjs.slice(lo, hi + 1).map((l) => l.text).join('\n');
+    copyToClipboard(code, `Copied ${hi - lo + 1} lines (L${loLn}–L${hiLn})`);
+    updateCopyBar();
+  }
 
   function syncArtState() {
     art.seen = { blocks: [...seenBlocks], cells: [...seenCells] };
@@ -1193,13 +1251,23 @@ function openCodexReader(bundle) {
     blocks.forEach((b, idx) => blockColor.set(b.id, BLOCK_HUES[idx % BLOCK_HUES.length]));
 
     const sub = h('div.pk-subbar', null,
-      isRepo ? h('button.pk-btn.sm', { onclick: openFileDrawer }, icon('folder', 13), h('span.pk-ellipsis', { style: { maxWidth: '160px' } }, currentFile || 'Choose file')) : null,
+      isRepo ? h('button.pk-btn.sm', { onclick: openFileDrawer }, icon('folder', 13), h('span.pk-ellipsis', { style: { maxWidth: '140px' } }, currentFile || 'Choose file')) : null,
       h('input.pk-input', {
-        style: { height: '28px', fontSize: '12px', flex: '1 1 110px' },
-        placeholder: 'Filter lines…',
+        style: { height: '28px', fontSize: '12px', flex: '1 1 95px' },
+        placeholder: 'Filter…',
         value: searchQ,
         oninput: (e) => { searchQ = e.target.value; paintCells(); },
       }),
+      h('button', {
+        class: 'pk-btn sm ' + (copySelectMode || selRange ? 'brand' : 'ghost'),
+        title: 'GitHub-style range copy: tap start line, scroll, tap end line',
+        onclick: () => {
+          copySelectMode = !copySelectMode;
+          if (!copySelectMode) { selRange = null; updateCopyBar(); }
+          else toast('Tap start line, scroll, then tap end line to copy');
+          renderBody();
+        },
+      }, icon('copy', 12), copySelectMode ? 'Selecting' : 'Copy lines'),
       explainMode ? h('button.pk-btn.ghost.sm', {
         onclick: () => {
           const keys = [];
@@ -1256,7 +1324,12 @@ function openCodexReader(bundle) {
           h('div.pk-cell-head', null,
             h('strong', null, headerLbl),
             h('span', null, `${lineObjs.length} lines`),
-            explainMode && nExp ? h('span.pk-card-badge.codex', { style: { marginLeft: 'auto' } }, `${nExp} notes`) : null));
+            explainMode && nExp ? h('span.pk-card-badge.codex', null, `${nExp} notes`) : null,
+            h('button.pk-btn.ghost.sm', {
+              style: { marginLeft: 'auto', height: '24px', padding: '0 8px' },
+              title: 'Copy entire file/cell code',
+              onclick: () => copyToClipboard(lineObjs.map((l) => l.text).join('\n'), `Copied ${headerLbl} (${lineObjs.length} lines)`),
+            }, icon('copy', 12), 'Copy')));
 
         // Build clean alternating segments: full-width block banners + horizontal-scrolling code tables + full-width line notes!
         let curTable = null;
@@ -1316,6 +1389,14 @@ function openCodexReader(bundle) {
                 style: { cursor: 'pointer' },
                 onclick: () => { if (bOpen) openBlocks.delete(b.id); else openBlocks.add(b.id); paintCells(); },
               }, b.title || b.id),
+              h('button.pk-btn.ghost.icon.sm', {
+                title: `Copy ${b.id} code`,
+                onclick: (e) => {
+                  e.stopPropagation();
+                  const bLines = lineObjs.filter((x) => x.n >= Number(b.start_line || 0) && x.n <= Number(b.end_line || 999999));
+                  copyToClipboard(bLines.map((x) => x.text).join('\n'), `Copied ${b.id} (${bLines.length} lines)`);
+                },
+              }, icon('copy', 12)),
               h('span.pk-micro', null, `L${b.start_line}-L${b.end_line}`)));
             if (bOpen && bSummary) {
               cellCard.appendChild(h('div.pk-blk-summary', { style: { '--blk-hue': blockColor.get(b.id) } }, md(bSummary)));
@@ -1325,17 +1406,43 @@ function openCodexReader(bundle) {
           ensureTable();
           const lineKey = `${cell.index}:${ln}`;
           const isOpen = explainMode && !!expJoined && openLines.has(lineKey);
-          const row = h('div', {
-            class: 'pk-loc' + (explainMode && expJoined ? ' has-exp' : '') + (isOpen ? ' open' : ''),
-            style: { '--blk-hue': hue },
-            onclick: explainMode && expJoined ? () => {
-              if (openLines.has(lineKey)) openLines.delete(lineKey); else openLines.add(lineKey);
+          let isSel = false, isSelStart = false, isSelEnd = false;
+          if (selRange && selRange.cellIndex === cell.index) {
+            const lo = Math.min(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+            const hi = Math.max(selRange.startIdx, selRange.endIdx ?? selRange.startIdx);
+            isSel = idx >= lo && idx <= hi;
+            isSelStart = idx === lo;
+            isSelEnd = idx === hi;
+          }
+          const gutterEl = h('span.pk-loc-gutter', {
+            title: 'Tap line number to select start/end for copy',
+            onclick: (e) => {
+              e.stopPropagation();
+              handleLineRangeTap(cell.index, idx, lineObjs);
               paintCells();
-            } : null,
+            },
           },
-            h('span.pk-loc-gutter', null,
-              String(displayLn),
-              explainMode ? h('span.pk-loc-chev', null, expJoined ? (isOpen ? '▾' : '▸') : '') : null),
+            String(displayLn),
+            explainMode ? h('span.pk-loc-chev', null, expJoined ? (isOpen ? '▾' : '▸') : '') : null);
+          const row = h('div', {
+            class: 'pk-loc'
+              + (explainMode && expJoined ? ' has-exp' : '')
+              + (isOpen ? ' open' : '')
+              + (isSel ? ' sel' : '')
+              + (isSelStart ? ' sel-start' : '')
+              + (isSelEnd ? ' sel-end' : ''),
+            style: { '--blk-hue': hue },
+            onclick: () => {
+              if (copySelectMode || (selRange && selRange.cellIndex === cell.index && selRange.endIdx == null)) {
+                handleLineRangeTap(cell.index, idx, lineObjs);
+                paintCells();
+              } else if (explainMode && expJoined) {
+                if (openLines.has(lineKey)) openLines.delete(lineKey); else openLines.add(lineKey);
+                paintCells();
+              }
+            },
+          },
+            gutterEl,
             h('span.pk-loc-code', null, ...highlightLine(lineText, lang)));
           curTable.appendChild(row);
 
@@ -1400,11 +1507,22 @@ function openCodexReader(bundle) {
       };
     };
 
-    constellationInst = createConstellation(art, {
-      onOpenBlock: (bid) => jumpToBlock(bid),
-      onToggleSeen: (bid) => toggleSeenBlock(bid),
+    constellationInst = createConstellation({
+      art,
+      onJumpBlock: (bid) => jumpToBlock(bid),
+      onJumpCell: (ci) => {
+        const c = cells.find((x) => Number(x.index) === Number(ci));
+        if (c && isRepo && cellPathOf(c)) currentFile = cellPathOf(c);
+        activeTab = 'code';
+        renderHeader();
+        renderBody();
+      },
+      onToggleSeen: (spec) => {
+        if (spec && spec.block_id) toggleSeenBlock(spec.block_id);
+        else if (typeof spec === 'string') toggleSeenBlock(spec);
+      },
       onToggleMark: (spec) => toggleMark(spec),
-      onAsk: offlineAsk,
+      ask: offlineAsk,
     });
     host.appendChild(constellationInst.el);
   }
@@ -1483,6 +1601,7 @@ function openCodexReader(bundle) {
   }
 
   backHandler = () => {
+    if (selRange || copySelectMode) { selRange = null; copySelectMode = false; updateCopyBar(); renderBody(); return true; }
     if (drawerOpen) { closeFileDrawer(); return true; }
     if (zenOn) { setZenMode(false); return true; }
     if (activeTab !== 'code') { activeTab = 'code'; renderHeader(); renderBody(); return true; }
@@ -1495,7 +1614,7 @@ function openCodexReader(bundle) {
   };
 
   clear(app);
-  app.append(topbar, tabsEl, bodyHost, drawerBg, zenPill);
+  app.append(topbar, tabsEl, bodyHost, copyBar, drawerBg, zenPill);
   renderHeader();
   renderBody();
 }

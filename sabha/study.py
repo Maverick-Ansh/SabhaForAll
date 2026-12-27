@@ -860,6 +860,12 @@ class StudyManager:
         for g in WORK:
             if st["guides"][g]["state"] == "waiting":
                 self._spawn(st["id"], g, self._guide(st, g))
+        # Auto-pack all Lantern explanations concurrently in the background so `.sabha` is ready as soon as Lantern finishes!
+        if st["guides"].get("lantern", {}).get("state") != "off":
+            try:
+                self.explain_all(st["id"])
+            except Exception as e:
+                log.warning("study %s auto explain_all: %s", st["id"], e)
 
     async def _guide(self, st: dict, guide: str) -> None:
         g = st["guides"][guide]
@@ -1186,7 +1192,7 @@ class StudyManager:
         self.explaining[key] = task
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # a failed prefetch is retried on demand
 
-    async def _explain_one(self, st: dict, paper: dict, i: int, refresh: bool = False) -> str:
+    async def _explain_one(self, st: dict, paper: dict, i: int, refresh: bool = False, bg: bool = False) -> str:
         """One explanation per paragraph: a second asker waits for the first call; a learner who leaves does not stop it."""
         cache = self._explained(st["id"])
         if not refresh and str(i) in cache:
@@ -1194,13 +1200,13 @@ class StudyManager:
         key = (st["id"], i)
         task = self.explaining.get(key)
         if task is None:
-            task = asyncio.create_task(self._explain_store(st, paper, i))
+            task = asyncio.create_task(self._explain_store(st, paper, i, bg=bg))
             self.explaining[key] = task
         return await asyncio.shield(task)
 
-    async def _explain_store(self, st: dict, paper: dict, i: int) -> str:
+    async def _explain_store(self, st: dict, paper: dict, i: int, bg: bool = False) -> str:
         try:
-            text = await self._explain_call(st, paper, i)
+            text = await self._explain_call(st, paper, i, bg=bg)
             cache = self._explained(st["id"])
             cache[str(i)] = text
             if self._dir(st["id"]).is_dir():
@@ -1210,12 +1216,13 @@ class StudyManager:
                 "explained": len(cache),
             }
             self._save(st)
-            self._cloud_mirror(st)
+            if not bg:
+                self._cloud_mirror(st)
             return text
         finally:
             self.explaining.pop((st["id"], i), None)
 
-    async def _explain_call(self, st: dict, paper: dict, i: int) -> str:
+    async def _explain_call(self, st: dict, paper: dict, i: int, bg: bool = False) -> str:
         p = paper["paras"][i]
         sec = paper["sections"][p["sec"]]["title"] if p["sec"] < len(paper["sections"]) else ""
         if p["kind"] == "h":
@@ -1226,7 +1233,8 @@ class StudyManager:
         nxt = next((q["text"] for q in paper["paras"][i + 1:] if q["kind"] in ("p", "eq")), "")
         atlas = (st["guides"]["atlas"].get("extra") or {}).get("one_line") or _clip(st["paper"]["abstract"], 600)
         sid = st["id"]
-        stream_cb = lambda piece: self._emit_ephemeral("study.lantern_delta", {"id": sid, "i": i, "delta": piece})  # noqa: E731
+        stream_cb = None if bg else (lambda piece: self._emit_ephemeral("study.lantern_delta", {"id": sid, "i": i, "delta": piece}))  # noqa: E731
+        step_prefix = "pack" if bg else ""
         if p["kind"] == "fig":
             cap = p.get("caption") or p.get("text") or "Figure"
             pg_note = f" (page {p['page']})" if p.get("page") else ""
@@ -1237,14 +1245,14 @@ class StudyManager:
                     + "Explain what this figure shows and why it matters to a smart learner. Use:\n"
                     + "**What this figure shows** 2 to 3 plain sentences.\n"
                     + "**Why it matters** 1 to 2 sentences linking it to the paper's main claim.\nUnder 160 words.")
-            return _clean_lantern_math(await self._ask(st, "lantern", user, 450, f"figure {i}", on_delta=stream_cb))
+            return _clean_lantern_math(await self._ask(st, "lantern", user, 450, f"{step_prefix} figure {i}".strip(), on_delta=stream_cb))
         if p["kind"] == "eq":
             eq_lbl = p.get("eq_num") or f"on page {p.get('page', '?')}"
             user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
                     + (f"CONTEXT LEADING UP TO THE EQUATION:\n{_clip(prev_ctx, 2000)}\n" if prev_ctx else "")
                     + (f"CONTEXT RIGHT AFTER THE EQUATION:\n{_clip(nxt, 800)}\n" if nxt else "")
                     + f"\nTHE EQUATION ({eq_lbl}):\n{p['text']}\n\n{LANTERN_EQUATION_TASK}")
-            return _clean_lantern_math(await self._ask(st, "lantern", user, 1050, f"equation {i}", on_delta=stream_cb))
+            return _clean_lantern_math(await self._ask(st, "lantern", user, 1050, f"{step_prefix} equation {i}".strip(), on_delta=stream_cb))
         n = sum(1 for q in paper["paras"] if q["kind"] in ("p", "eq"))
         k = sum(1 for q in paper["paras"][:i + 1] if q["kind"] in ("p", "eq"))
         has_math = _para_has_math(p.get("text") or "")
@@ -1253,11 +1261,11 @@ class StudyManager:
                     + (f"CONTEXT BEFORE THIS PARAGRAPH:\n{_clip(prev_ctx, 1600)}\n" if prev_ctx else "")
                     + (f"CONTEXT AFTER THIS PARAGRAPH:\n{_clip(nxt, 600)}\n" if nxt else "")
                     + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_MATH_PARA_TASK}")
-            return _clean_lantern_math(await self._ask(st, "lantern", user, 900, f"paragraph {i}", on_delta=stream_cb))
+            return _clean_lantern_math(await self._ask(st, "lantern", user, 900, f"{step_prefix} paragraph {i}".strip(), on_delta=stream_cb))
         user = (f"PAPER: {st['paper']['title']}\nTHE PAPER IN ONE LINE: {atlas}\nSECTION: {sec}\n"
                 + (f"THE PARAGRAPH BEFORE: {_clip(prev, 700)}\n" if prev else "")
                 + f"\nTHE PARAGRAPH TO EXPLAIN (item {k} of {n}):\n{p['text']}\n\n{LANTERN_TASK}")
-        return _clean_lantern_math(await self._ask(st, "lantern", user, 520, f"paragraph {i}", on_delta=stream_cb))
+        return _clean_lantern_math(await self._ask(st, "lantern", user, 520, f"{step_prefix} paragraph {i}".strip(), on_delta=stream_cb))
 
     async def explain_region(self, sid: str, body: dict) -> dict:
         """Crop & explain an exact user-selected PDF region [x0, y0, x1, y1] on `page` (diagrams, figures, scanned text, equations)."""
@@ -1401,7 +1409,7 @@ class StudyManager:
             return {"ok": True, "packing": False, "explained": already, "total": total}
 
         async def _runner() -> None:
-            sem = asyncio.Semaphore(4)
+            sem = asyncio.Semaphore(6)
             st["guides"]["lantern"]["extra"] = {
                 **(st["guides"]["lantern"].get("extra") or {}),
                 "explained": len(self._explained(sid)),
@@ -1418,7 +1426,7 @@ class StudyManager:
                         return
                     async with sem:
                         try:
-                            await self._explain_one(st, paper, idx, refresh=False)
+                            await self._explain_one(st, paper, idx, refresh=False, bg=True)
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:
