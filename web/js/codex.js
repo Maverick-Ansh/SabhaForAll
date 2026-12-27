@@ -114,6 +114,7 @@ export function createCodex() {
   let cleanCode = store('sabha.codex.clean') === true;
   let zenMode = false;        // zero-distraction full-screen code/notebook reading
   let intakeOpen = false;     // collapsed when an analysis is open so the UI stays sleek & GitHub-like
+  let loadingJobId = null;    // non-null while fetching a Codex job so loading bar & card show immediately
   let agentsOpen = false;     // expand 2-agent telemetry drawer on demand
   let mdRawView = false;      // .md files default to rendered GitHub Preview, toggleable to raw Code
   const repoTreeOpen = new Set(); // collapsible folder tree in repo code sidebar
@@ -383,9 +384,9 @@ export function createCodex() {
   }
 
   function syncChrome() {
-    const showIntake = !art || intakeOpen || !!scan;
+    const showIntake = (!art && !loadingJobId) || intakeOpen || !!scan;
     intakeCard.hidden = !showIntake;
-    header.hidden = !!art && !showIntake;
+    header.hidden = (!!art || !!loadingJobId) && !showIntake;
     picker.hidden = source !== 'github' || !scan;
   }
 
@@ -705,12 +706,20 @@ export function createCodex() {
   const loadingFilePaths = new Set();
   const jobCache = new Map();
 
+  const loadBar = h('div.cx-loadbar', { hidden: true }, h('div.cx-loadbar-fill'));
+  mainCol.prepend(loadBar);
+
+  function setLoadingBar(on) {
+    loadBar.hidden = !on;
+  }
+
   async function ensureFileCells(path) {
     if (!art || !path) return;
     const allCells = (art.doc && art.doc.cells) || [];
     const need = allCells.some((c) => fileOfCell(c) === path && c._lazy);
     if (!need || loadingFilePaths.has(path)) return;
     loadingFilePaths.add(path);
+    setLoadingBar(true);
     const jobId = art.id;
     try {
       const res = await get(`/api/codex/${enc(jobId)}/cells?path=${enc(path)}`);
@@ -722,36 +731,48 @@ export function createCodex() {
       }
       jobCache.set(jobId, art);
       renderWorkspace();
-    } catch { /* ignore */ } finally {
+    } catch (err) {
+      toast('Could not load file', { sub: err.message, tone: 'coral' });
+    } finally {
       loadingFilePaths.delete(path);
+      if (!loadingFilePaths.size && !loadingJobId) setLoadingBar(false);
     }
   }
 
   async function loadJob(id, { force = false } = {}) {
     if (!id) return;
     const switching = !art || art.id !== id;
+    const meta = jobs.find((j) => j.id === id);
     selectedId = id;
     store('sabha.codex.job', id);
     renderJobsBar();
     if (switching) {
+      loadingJobId = id;
       intakeOpen = false;
-      renderIntakeVisibility();
+      syncChrome();
+      setLoadingBar(true);
       if (jobCache.has(id)) {
         // 0ms instant switch from memory cache while fresh state syncs silently!
         art = jobCache.get(id);
         openFile = null;
         renderWorkspace();
       } else {
+        art = null;
         clear(workspace);
-        workspace.appendChild(h('div.cx-empty', null,
-          h('div.cx-empty-t', null, 'Opening codebase…'),
-          h('div.dim', null, 'Loading file tree & map…')));
+        const label = (meta && meta.title) ? meta.title : 'codebase';
+        const isCloudOnly = meta && meta.in_cloud && !meta.on_box;
+        workspace.appendChild(h('div.cx-loading-card', null,
+          h('div.cx-loading-track', null, h('div.cx-loading-bar')),
+          h('div.cx-empty-t', null, `Opening ${label}…`),
+          h('div.dim', null, isCloudOnly ? 'Pulling saved Codex from Hugging Face archive…' : 'Loading file tree & map…')));
       }
     }
     try {
       const qFile = (!switching && openFile) ? `&file=${enc(openFile)}` : '';
       const next = await get(`/api/codex/${enc(id)}?slim=1${qFile}`);
       if (selectedId !== id) return;
+      loadingJobId = null;
+      setLoadingBar(false);
       const firstLoad = !art || art.id !== next.id || switching;
       if (!firstLoad && !force && hasOpenComposer()) {
         // Never tear down the workspace DOM while the user is writing an idea/note!
@@ -780,7 +801,6 @@ export function createCodex() {
         agentsOpen = false;
         ideaDraft = null;
         for (const m of (art.multiblocks || [])) openMb.add(m.id);
-        // Show cell execution outputs cell-by-cell by default whenever cells have outputs
         for (const c of ((art.doc && art.doc.cells) || [])) {
           if (c && (c.output || (c.rich_outputs && c.rich_outputs.length))) openOut.add(c.index);
         }
@@ -793,7 +813,18 @@ export function createCodex() {
         return;
       }
       renderWorkspace();
-    } catch { /* ignore */ }
+    } catch (err) {
+      if (selectedId !== id) return;
+      loadingJobId = null;
+      setLoadingBar(false);
+      if (!art || art.id !== id) {
+        clear(workspace);
+        workspace.appendChild(h('div.cx-empty', null,
+          h('div.cx-empty-t', null, 'Could not open this codebase'),
+          h('div.dim', null, (err && err.message) || 'Network error'),
+          h('button.btn.brand.sm', { style: { marginTop: '12px' }, onclick: () => loadJob(id, { force: true }) }, 'Try again')));
+      }
+    }
   }
 
   function isTypingInWorkspace() {
