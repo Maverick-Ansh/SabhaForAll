@@ -126,7 +126,9 @@ async def serve(cfg: Config, tunnel_kind: str, models: list[str] | None = None, 
     if tunnel_kind != "none":
         tunnel = Tunnel(tunnel_kind, cfg.port, cfg.data_dir)
         try:
-            public_link = (await tunnel.start()).rstrip("/") + suffix
+            origin = (await tunnel.start()).rstrip("/")
+            public_link = origin + suffix
+            hub.skydive.announce(origin)  # the paired laptop finds the hub through this (sabha/skydive/rendezvous.py)
         except TunnelError as e:
             print(f"Tunnel failed: {e}", file=sys.stderr, flush=True)
             tunnel = None

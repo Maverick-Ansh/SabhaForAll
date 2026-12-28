@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Sabha Notebook — Kaggle</title></head>
+<body>
+  <header>
+    <button id="btn-run-all" type="button">Run All</button>
+    <button id="btn-save-run-all" type="button">Save &amp; Run All</button>
+    <button id="btn-session-opts" type="button">Session options</button>
+  </header>
+  <aside id="session-panel">
+    <h2>Session options</h2>
+    <div>
+      <label for="accel-select">Accelerator</label>
+      <select id="accel-select">
+        <option value="none">None</option>
+        <option value="t4x2" selected>GPU T4 x2</option>
+      </select>
+    </div>
+    <div>
+      <label for="internet-toggle">Internet</label>
+      <input id="internet-toggle" type="checkbox" checked />
+    </div>
+  </aside>
+  <script>
+    document.getElementById("btn-run-all").addEventListener("click", () => {
+      fetch("/_launcher_signal?event=run_all&accel=t4x2&net=true");
+    });
+    document.getElementById("btn-save-run-all").addEventListener("click", () => {
+      fetch("/_launcher_signal?event=save_and_run_all");
+    });
+  </script>
+</body>
+</html>

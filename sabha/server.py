@@ -51,6 +51,7 @@ from .codex import CodexManager, add_routes as add_codex_routes
 from .study import StudyManager, add_routes as add_study_routes
 from .web_research import WebResearchManager, add_routes as add_web_research_routes
 from .ira import IraManager, add_routes as add_ira_routes
+from .skydive.api import LINK_PATH as SKYDIVE_LINK_PATH, Skydive, add_routes as add_skydive_routes
 from . import exchanges
 from .research_feed import ResearchFeed
 from . import catalog
@@ -144,6 +145,9 @@ class Hub:
         self.study = StudyManager(self)  # four guides read a paper with the learner (sabha/study.py)
         self.web_research = WebResearchManager(self)  # SOTA iterative deep web research & verified price scout
         self.ira = IraManager(self)  # Ira: personal executive agent, scheduler & self-refining memory (sabha/ira.py)
+        # Skydive: the computer-use agent whose hands are a Chrome on the owner's laptop (sabha/skydive/, SKYDIVE.md).
+        # Its events go out live only: tasks live in memory, and the UI reloads them from /api/skydive/state.
+        self.skydive = Skydive(emit=lambda t, d: self.bus.emit(t, d, ephemeral=True))
         os.environ["SABHA_HUB"] = f"http://127.0.0.1:{cfg.port}"  # the `models` command (sabha/modeltools.py) calls the hub
         os.environ["SABHA_AGENT_TOKEN"] = agent_token(cfg.token)  # it opens /api/provision only
         try:  # dsh drops env names that look like secrets from its shell: the models command reads this copy too
@@ -189,6 +193,7 @@ class Hub:
         self.store.save_now()
 
     async def close(self) -> None:
+        await self.skydive.close()
         await self.ira.close()
         await self.study.close()
         await self.codex.close()
@@ -437,6 +442,8 @@ async def error_middleware(request: web.Request, handler):
 @web.middleware
 async def auth_middleware(request: web.Request, handler):
     path = request.path
+    if path == SKYDIVE_LINK_PATH and request.method == "GET":
+        return await handler(request)  # the laptop's link: the pairing-key handshake is its auth (skydive/api.py)
     if path == "/api" or path.startswith("/api/") or path == "/ws":
         if not _token_ok(request, _hub(request)):
             return json_error(401, "unauthorized")
@@ -1134,6 +1141,7 @@ def create_app(hub: Hub) -> web.Application:
     add_study_routes(r, _hub, _body)
     add_web_research_routes(r, _hub, _body)
     add_ira_routes(r, _hub, _body)
+    add_skydive_routes(r, _hub, _body)
     r.add_get("/api/exchanges/{scope}/{id}", get_exchanges)
     r.add_get("/api/exchanges/{scope}/{id}/{n}", get_exchange)
     r.add_get("/api/memory/search", memory_search)
@@ -1168,6 +1176,7 @@ def create_app(hub: Hub) -> web.Application:
     async def on_shutdown(app):
         for ws in list(hub.sockets):
             await ws.close(code=1001, message=b"hub shutting down")
+        await hub.skydive.close()  # its link socket too, or shutdown waits for it
 
     async def on_cleanup(app):
         await hub.close()

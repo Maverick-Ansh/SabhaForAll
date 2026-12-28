@@ -780,3 +780,125 @@ def search(q: str, limit: int = 20) -> list[dict]:
                                "downloads": int(r.get("downloads") or 0)})
     out.sort(key=lambda m: -(m.get("downloads") or 10 ** 9 if m.get("curated") else m.get("downloads") or 0))
     return out[:limit]
+
+
+# ---------------------------------------------------------------- Skydive (llama.cpp + Holo4 GGUF)
+
+SKYDIVE_PORT = 8090
+SKYDIVE_MODELS = {
+    "holo4-27b": {
+        "name": "holo4-27b",
+        "repo": "Hcompany/Holo4-27B-GGUF",
+        "file": "q4_k_m.gguf",
+        "mmproj": "mmproj.f16.gguf",
+        "label": "Holo4 27B (Q4_K_M)",
+        "weights_gib": 16.6,
+        "ctx": 32768,
+    },
+    "holo4-35b-a3b": {
+        "name": "holo4-35b-a3b",
+        "repo": "Hcompany/Holo4-35B-A3B-GGUF",
+        "file": "q4_k_m.gguf",
+        "mmproj": "mmproj.f16.gguf",
+        "label": "Holo4 35B-A3B (Q4_K_M)",
+        "weights_gib": 20.7,
+        "ctx": 32768,
+    },
+    "holo-3.1-9b": {
+        "name": "holo-3.1-9b",
+        "repo": "mradermacher/Holo-3.1-9B-GGUF",
+        "file": "Holo-3.1-9B.Q8_0.gguf",
+        "mmproj": "Holo-3.1-9B.mmproj-f16.gguf",
+        "label": "Holo 3.1 9B (Q8_0)",
+        "weights_gib": 9.8,
+        "ctx": 32768,
+    },
+}
+_SKYDIVE_ALIASES = {
+    "holo4-27b": "holo4-27b",
+    "27b": "holo4-27b",
+    "holo4-35b-a3b": "holo4-35b-a3b",
+    "35b-a3b": "holo4-35b-a3b",
+    "35b": "holo4-35b-a3b",
+    "holo-3.1-9b": "holo-3.1-9b",
+    "holo3.1-9b": "holo-3.1-9b",
+    "9b": "holo-3.1-9b",
+}
+
+
+def skydive_model_spec(
+    gpus: list[dict],
+    model_opt: str = "",
+    repo: str = "",
+    file: str = "",
+    mmproj: str = "",
+) -> dict:
+    """Choose the Skydive GGUF + mmproj pair for these GPUs and optional overrides."""
+    opt = (model_opt or "").strip().lower()
+    if opt in _SKYDIVE_ALIASES:
+        key = _SKYDIVE_ALIASES[opt]
+    elif len(gpus) == 1 and int(gpus[0].get("mem_mb") or 0) < 20000:
+        # Single 15-16 GB GPU (Colab T4): 27B Q4 does not fit, default to Holo-3.1-9B Q8_0.
+        key = "holo-3.1-9b"
+    else:
+        key = "holo4-27b"
+    spec = dict(SKYDIVE_MODELS[key])
+    if repo and repo.strip():
+        spec["repo"] = repo.strip()
+        if opt not in _SKYDIVE_ALIASES:
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", spec["repo"].split("/")[-1]).strip("-").lower()
+            spec["name"] = slug or "custom"
+            spec["label"] = spec["repo"].split("/")[-1]
+    if file and file.strip():
+        spec["file"] = file.strip()
+    if mmproj and mmproj.strip():
+        spec["mmproj"] = mmproj.strip()
+    return spec
+
+
+def skydive_preset(
+    gpus: list[dict],
+    model_opt: str = "",
+    repo: str = "",
+    file: str = "",
+    mmproj: str = "",
+) -> dict:
+    """Exclusive llama.cpp preset for Sabha Skydive (never mixed with normal vLLM presets)."""
+    spec = skydive_model_spec(gpus, model_opt=model_opt, repo=repo, file=file, mmproj=mmproj)
+    use = list(gpus[:2]) if len(gpus) >= 2 else list(gpus)
+    fits = "yes" if use else "no"
+    where = ", ".join(f"GPU {g['index']}" for g in use) or "no GPU"
+    srv = {
+        "role": "holo4",
+        "engine": "llamacpp",
+        "hf": spec["repo"],
+        "file": spec["file"],
+        "mmproj": spec["mmproj"],
+        "model_dir": spec["name"],
+        "name": "Holo4 (Skydive)",
+        "label": spec["label"],
+        "family": "holo4",
+        "gpus": [g["index"] for g in use],
+        "tp": len(use) or 1,
+        "port": SKYDIVE_PORT,
+        "util": 0.95,
+        "ctx": spec["ctx"],
+        "seqs": 1,
+        "dtype": "gguf",
+        "tool_parser": "",
+        "reasoning_parser": "deepseek",
+        "mm": True,
+        "no_think": False,
+        "weights_gib": spec["weights_gib"],
+        "fits": fits,
+        "why": f"{spec['label']} via llama.cpp on {where}",
+    }
+    return {
+        "id": "skydive",
+        "title": "Skydive (Holo4)",
+        "engine": "llamacpp",
+        "why": "Computer-use model served by llama.cpp for Sabha Skydive",
+        "fits": fits,
+        "servers": [srv],
+    }
+

@@ -1,0 +1,528 @@
+"""Tests for hands/link.py and hands/daemon.py against a fake protocol hub.
+
+Covers:
+- Mutual HMAC handshake ok + no Origin header + sealed `status` after `ready`
+- Wrong key failure + 5-min URL pause after 3 consecutive auth proof failures
+- Tampered frame closes socket; replayed seq closes socket
+- Reconnect after socket drop
+- Duplicate `act` request id returns cached result without re-executing
+- Stale `obs_id` and reused `obs_id` refused with "stale observation"
+- `observe` and `act` without task grant (or after `task.end`) refused
+- Console `user.task` auto-granted by `client_id`
+- UI `task.start` waits for console Accept/Decline (and auto-grants if `accept_ui_tasks=True`)
+- Approval flow: approve / deny / expire, with `approval.ask` (`re`, `action_hash`, target/url/reason/expires)
+- Target changed after approval refused with "the page changed after approval"
+- STOP during a slow `act` cancels it cleanly, releases held input, latches in `state.json`,
+  refuses later `observe`/`act` with `status="stopped"`, and survives daemon restart until `resume()`
+- Reader stays responsive (hub `ping` answered with `pong`) while an approval waits
+- `actions.jsonl` logs actions/decisions/results with no screenshots and redacted password text
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+import pytest
+
+from sabha.skydive import protocol
+from sabha.skydive.hands.config import HandsConfig, HandsState
+from sabha.skydive.hands.daemon import HandsDaemon
+from sabha.skydive.hands.policy import Policy
+
+KEY_HEX = protocol.new_key()
+KEY = protocol.parse_key(KEY_HEX)
+OTHER_KEY = protocol.parse_key(protocol.new_key())
+
+
+class FakeBrowser:
+    """In-memory browser fake for deterministic link/daemon/approval/STOP testing."""
+
+    def __init__(self) -> None:
+        self.is_running = True
+        self.chrome_version = "159.0.0.0"
+        self.active_tab = "T1"
+        self._tabs = {"T1": True}
+        self.url = "https://example.com/form"
+        self.target: dict[str, Any] = {
+            "id": 1,
+            "tag": "button",
+            "role": "button",
+            "name": "Send",
+            "type": "",
+            "href": "",
+            "form_submit_text": None,
+            "is_password": False,
+        }
+        self.act_calls: list[dict[str, Any]] = []
+        self.slow_act_delay: float = 0.0
+        self.slow_act_started = asyncio.Event()
+        self.released_on_cancel = False
+
+    async def start(self) -> None:
+        self.is_running = True
+
+    async def close(self) -> None:
+        self.is_running = False
+
+    async def observe(self, tab: str | None = None, shot: bool = True, max_elems: int = 150) -> dict[str, Any]:
+        tid = tab or self.active_tab
+        return {
+            "tab": tid,
+            "url": self.url,
+            "title": "Test Page",
+            "viewport": {"w": 1280, "h": 800, "dpr": 1, "scroll_x": 0, "scroll_y": 0, "doc_h": 800},
+            "shot": {"mime": "image/jpeg", "b64": "AQID", "w": 1280, "h": 800} if shot else None,
+            "elements": [dict(self.target)],
+            "tabs": [{"id": tid, "url": self.url, "title": "Test Page", "active": True}],
+            "dialog": None,
+            "frames": {"cross_origin": 0},
+            "ts": 1735400000.0,
+        }
+
+    async def resolve(self, action: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "domain": "example.com",
+            "tab": action.get("tab") or self.active_tab,
+            "target": dict(self.target),
+            "form_submit_text": self.target.get("form_submit_text"),
+            "in_composer": False,
+        }
+
+    async def act(self, action: dict[str, Any]) -> dict[str, Any]:
+        self.act_calls.append(dict(action))
+        if self.slow_act_delay > 0:
+            self.slow_act_started.set()
+            try:
+                await asyncio.sleep(self.slow_act_delay)
+            except asyncio.CancelledError:
+                self.released_on_cancel = True
+                raise
+        return {
+            "status": "done",
+            "detail": f"did {action.get('kind')}",
+            "changed": {"url": False, "title": False, "dom": True, "pixels": True, "new_tab": None, "dialog": False},
+            "error": "",
+        }
+
+
+class FakeHub:
+    """Real aiohttp WebSocket hub speaking protocol.py's handshake and Channel."""
+
+    def __init__(self, key: bytes = KEY, boot_id: str = "boot-1") -> None:
+        self.key = key
+        self.boot_id = boot_id
+        self.runner: web.AppRunner | None = None
+        self.origin: str = ""
+        self.session_count = 0
+        self.seen_origins: list[str | None] = []
+        self.ws: web.WebSocketResponse | None = None
+        self.ch: protocol.Channel | None = None
+        self.connected_event = asyncio.Event()
+        self.disconnected_event = asyncio.Event()
+        self.inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def start(self) -> None:
+        app = web.Application()
+        app.router.add_get("/api/skydive/link", self._ws_handler)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.origin = f"http://127.0.0.1:{port}"
+
+    async def close(self) -> None:
+        if self.ws is not None and not self.ws.closed:
+            await self.ws.close()
+        if self.runner is not None:
+            await self.runner.cleanup()
+
+    async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
+        self.seen_origins.append(request.headers.get("Origin"))
+        ws = web.WebSocketResponse(max_msg_size=protocol.MAX_FRAME)
+        await ws.prepare(request)
+        try:
+            hello_msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+            hello = json.loads(hello_msg.data)
+            chal, nh, nb = protocol.hub_challenge(self.key, hello)
+            await ws.send_str(json.dumps(chal))
+
+            auth_msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+            if auth_msg.type != aiohttp.WSMsgType.TEXT:
+                await ws.close()
+                return ws
+            ch = protocol.hub_verify(self.key, nh, nb, json.loads(auth_msg.data))
+            self.session_count += 1
+            self.ws = ws
+            self.ch = ch
+            await ws.send_str(ch.seal({"t": "ready", "session": f"s{self.session_count}", "boot": self.boot_id}))
+            self.disconnected_event.clear()
+            self.connected_event.set()
+
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    frame = ch.open(msg.data)
+                    await self.inbox.put(frame)
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                    break
+        except Exception:
+            await ws.close()
+        finally:
+            if self.ws is ws:
+                self.connected_event.clear()
+                self.disconnected_event.set()
+        return ws
+
+    async def send(self, frame: dict[str, Any]) -> None:
+        assert self.ws is not None and self.ch is not None
+        await self.ws.send_str(self.ch.seal(frame))
+
+    async def send_raw(self, text: str) -> None:
+        assert self.ws is not None
+        await self.ws.send_str(text)
+
+    async def recv_until(self, predicate, timeout: float = 5.0) -> dict[str, Any]:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            assert remaining > 0, "timed out waiting for expected frame"
+            frame = await asyncio.wait_for(self.inbox.get(), timeout=remaining)
+            if predicate(frame):
+                return frame
+
+
+def _make_daemon(tmp_path: Path, hub_origin: str, *, key_hex: str = KEY_HEX, browser: FakeBrowser | None = None, **kw) -> HandsDaemon:
+    cfg = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=True)
+    cfg.set_key_hex(key_hex)
+    cfg.hub_url_override = hub_origin
+    cfg.save()
+    return HandsDaemon(
+        cfg,
+        browser=browser or FakeBrowser(),
+        allow_http_loopback=True,
+        use_watcher=False,
+        backoff_base_s=0.05,
+        backoff_max_s=0.2,
+        **kw,
+    )
+
+
+def test_handshake_status_tamper_replay_and_reconnect(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY, boot_id="boot-alpha")
+        await hub.start()
+        daemon = _make_daemon(tmp_path, hub.origin)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            assert hub.seen_origins == [None], "LinkClient must not send Origin header"
+
+            # First frame after ready must be sealed status with capabilities.
+            st = await hub.recv_until(lambda f: f.get("t") == "status")
+            assert st["stopped"] is False and st["chrome"] == "up"
+            assert st["caps"]["desktop"] is False
+
+            # Tampered frame -> hands close socket and reconnect.
+            sealed = hub.ch.seal({"t": "ping"})
+            obj = json.loads(sealed)
+            obj["t"] = "tampered"
+            await hub.send_raw(json.dumps(obj))
+            await asyncio.wait_for(hub.disconnected_event.wait(), timeout=3.0)
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=3.0)
+            assert hub.session_count == 2
+
+            # Replay same frame (duplicate seq) -> hands close socket and reconnect.
+            ok_frame = hub.ch.seal({"t": "ping"})
+            await hub.send_raw(ok_frame)
+            await hub.recv_until(lambda f: f.get("t") == "pong")
+            await hub.send_raw(ok_frame)  # replayed seq!
+            await asyncio.wait_for(hub.disconnected_event.wait(), timeout=3.0)
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=3.0)
+            assert hub.session_count == 3
+
+            # Drop socket from hub side -> reconnects cleanly.
+            await hub.ws.close()
+            await asyncio.wait_for(hub.disconnected_event.wait(), timeout=3.0)
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=3.0)
+            assert hub.session_count == 4
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_wrong_key_pauses_url_after_3_failures(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(OTHER_KEY, boot_id="evil-box")
+        await hub.start()
+        daemon = _make_daemon(tmp_path, hub.origin, auth_fail_pause_s=300.0)
+        try:
+            await daemon.start()
+            assert daemon.link is not None
+            # Wait until 3 consecutive auth failures trigger the 5-minute pause.
+            for _ in range(80):
+                if daemon.link.is_url_paused(hub.origin):
+                    break
+                await asyncio.sleep(0.05)
+            assert daemon.link.is_url_paused(hub.origin)
+            assert daemon.link.link_state == "auth_failed"
+            assert hub.session_count == 0
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_grants_obs_id_cache_and_ui_task_offer(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Next"  # benign button
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+
+            # 1. observe & act without grant are refused.
+            await hub.send({"id": "obs0", "t": "observe", "task": "t_ungranted", "shot": False})
+            err0 = await hub.recv_until(lambda f: f.get("re") == "obs0")
+            assert err0["t"] == "error" and "not granted" in err0["error"]
+
+            await hub.send({"id": "act0", "t": "act", "task": "t_ungranted", "obs_id": "o_fake", "action": {"kind": "click", "id": 1}})
+            res0 = await hub.recv_until(lambda f: f.get("re") == "act0")
+            assert res0["t"] == "result" and res0["status"] == "failed"
+
+            # 2. Console task auto-grants via client_id.
+            submitted = daemon.submit_user_task("Click Next")
+            ut = await hub.recv_until(lambda f: f.get("t") == "user.task")
+            assert ut["client_id"] == submitted["client_id"]
+
+            await hub.send({
+                "id": "ts1",
+                "t": "task.start",
+                "task": {"id": "t1", "text": "Click Next", "origin": "console", "client_id": ut["client_id"]},
+            })
+            grant1 = await hub.recv_until(lambda f: f.get("re") == "ts1")
+            assert grant1["t"] == "task.grant" and grant1["granted"] is True
+
+            # 3. Observe returns fresh obs_id; stale obs_id refused; valid act runs once; duplicate req id cached.
+            await hub.send({"id": "obs1", "t": "observe", "task": "t1", "shot": True})
+            obs1 = await hub.recv_until(lambda f: f.get("re") == "obs1")
+            assert obs1["t"] == "obs" and obs1["obs_id"].startswith("o_")
+
+            await hub.send({"id": "act_stale", "t": "act", "task": "t1", "obs_id": "o_wrong", "action": {"kind": "click", "id": 1}})
+            r_stale = await hub.recv_until(lambda f: f.get("re") == "act_stale")
+            assert r_stale["status"] == "failed" and "stale observation" in r_stale["error"]
+
+            await hub.send({"id": "act1", "t": "act", "task": "t1", "obs_id": obs1["obs_id"], "action": {"kind": "click", "id": 1}})
+            r1 = await hub.recv_until(lambda f: f.get("re") == "act1")
+            assert r1["status"] == "done" and len(browser.act_calls) == 1
+
+            # Duplicate request id returns cached result, NEVER re-executes!
+            await hub.send({"id": "act1", "t": "act", "task": "t1", "obs_id": obs1["obs_id"], "action": {"kind": "click", "id": 1}})
+            r1_dup = await hub.recv_until(lambda f: f.get("re") == "act1")
+            assert r1_dup["status"] == "done" and len(browser.act_calls) == 1
+
+            # New request id reusing same obs_id -> refused (one act per observation!).
+            await hub.send({"id": "act2", "t": "act", "task": "t1", "obs_id": obs1["obs_id"], "action": {"kind": "click", "id": 1}})
+            r2 = await hub.recv_until(lambda f: f.get("re") == "act2")
+            assert r2["status"] == "failed" and "stale observation" in r2["error"]
+
+            # task.end drops grant.
+            await hub.send({"t": "task.end", "task": "t1", "state": "done"})
+            await asyncio.sleep(0.05)
+            await hub.send({"id": "obs_after_end", "t": "observe", "task": "t1", "shot": False})
+            err_end = await hub.recv_until(lambda f: f.get("re") == "obs_after_end")
+            assert err_end["t"] == "error"
+
+            # 4. UI task waits for local Accept in console (accept_ui_tasks is False by default).
+            await hub.send({
+                "id": "ts_ui",
+                "t": "task.start",
+                "task": {"id": "t_ui", "text": "UI task", "origin": "ui", "client_id": ""},
+            })
+            # Wait for pending offer to appear on daemon.
+            for _ in range(40):
+                if daemon.public_state()["pending_offers"]:
+                    break
+                await asyncio.sleep(0.02)
+            offers = daemon.public_state()["pending_offers"]
+            assert len(offers) == 1 and offers[0]["task_id"] == "t_ui"
+            assert daemon.decide_offer(offers[0]["id"], accept=True) is True
+            grant_ui = await hub.recv_until(lambda f: f.get("re") == "ts_ui")
+            assert grant_ui["t"] == "task.grant" and grant_ui["granted"] is True
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_approval_flow_ping_responsive_and_page_changed(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Send"  # risky word -> requires approval!
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, approval_timeout_s=0.5)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            daemon.update_settings(accept_ui_tasks=True)
+
+            await hub.send({"id": "ts", "t": "task.start", "task": {"id": "t_ap", "text": "Send email", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts")
+
+            # A. Approve + ping responsiveness while approval is waiting!
+            await hub.send({"id": "o1", "t": "observe", "task": "t_ap", "shot": False})
+            o1 = await hub.recv_until(lambda f: f.get("re") == "o1")
+            act = {"kind": "click", "id": 1}
+            await hub.send({"id": "a_ok", "t": "act", "task": "t_ap", "obs_id": o1["obs_id"], "action": act})
+
+            ask = await hub.recv_until(lambda f: f.get("t") == "approval.ask")
+            assert ask["re"] == "a_ok"
+            ap = ask["approval"]
+            assert ap["action_hash"] == protocol.action_hash(act)
+            assert "send" in ap["reason"].lower()
+
+            # Reader MUST stay responsive while approval waits: hub ping gets pong!
+            await hub.send({"id": "p1", "t": "ping"})
+            pong = await hub.recv_until(lambda f: f.get("t") == "pong")
+            assert pong.get("re") == "p1"
+
+            assert daemon.decide_approval(ap["id"], "approve") is True
+            done = await hub.recv_until(lambda f: f.get("t") == "approval.done" and f.get("id") == ap["id"])
+            assert done["decision"] == "approve"
+            res_ok = await hub.recv_until(lambda f: f.get("re") == "a_ok")
+            assert res_ok["status"] == "done" and len(browser.act_calls) == 1
+
+            # B. Deny -> status "denied" and act NOT executed.
+            await hub.send({"id": "o2", "t": "observe", "task": "t_ap", "shot": False})
+            o2 = await hub.recv_until(lambda f: f.get("re") == "o2")
+            await hub.send({"id": "a_no", "t": "act", "task": "t_ap", "obs_id": o2["obs_id"], "action": act})
+            ask2 = await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == "a_no")
+            assert daemon.decide_approval(ask2["approval"]["id"], "deny") is True
+            res_no = await hub.recv_until(lambda f: f.get("re") == "a_no")
+            assert res_no["status"] == "denied" and len(browser.act_calls) == 1
+
+            # C. Expire (approval_timeout_s=0.5s) -> status "denied", detail "no answer".
+            await hub.send({"id": "o3", "t": "observe", "task": "t_ap", "shot": False})
+            o3 = await hub.recv_until(lambda f: f.get("re") == "o3")
+            await hub.send({"id": "a_exp", "t": "act", "task": "t_ap", "obs_id": o3["obs_id"], "action": act})
+            await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == "a_exp")
+            res_exp = await hub.recv_until(lambda f: f.get("re") == "a_exp", timeout=3.0)
+            assert res_exp["status"] == "denied" and "no answer" in res_exp["detail"]
+
+            # D. Target changed after approval -> refused with "the page changed after approval"!
+            await hub.send({"id": "o4", "t": "observe", "task": "t_ap", "shot": False})
+            o4 = await hub.recv_until(lambda f: f.get("re") == "o4")
+            await hub.send({"id": "a_chg", "t": "act", "task": "t_ap", "obs_id": o4["obs_id"], "action": act})
+            ask4 = await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == "a_chg")
+            # Mutate the page target BEFORE approving!
+            browser.target["name"] = "Wire $10,000"
+            assert daemon.decide_approval(ask4["approval"]["id"], "approve") is True
+            res_chg = await hub.recv_until(lambda f: f.get("re") == "a_chg")
+            assert res_chg["status"] == "failed"
+            assert "the page changed after approval" in res_chg["error"].lower()
+            assert len(browser.act_calls) == 1
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_stop_cancels_slow_act_persists_across_restart_and_redacts_logs(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target = {
+            "id": 2,
+            "tag": "input",
+            "role": "textbox",
+            "name": "Password",
+            "type": "password",
+            "href": "",
+            "form_submit_text": None,
+            "is_password": True,
+        }
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            daemon.update_settings(accept_ui_tasks=True)
+
+            await hub.send({"id": "ts", "t": "task.start", "task": {"id": "t_s", "text": "Work", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts")
+
+            # Log redaction check: typing secret password (approved) must NEVER write password or shot to actions.jsonl.
+            await hub.send({"id": "o_pw", "t": "observe", "task": "t_s", "shot": True})
+            o_pw = await hub.recv_until(lambda f: f.get("re") == "o_pw")
+            secret_pw = "MyUltraSecretPassword99!"
+            await hub.send({"id": "a_pw", "t": "act", "task": "t_s", "obs_id": o_pw["obs_id"], "action": {"kind": "type", "id": 2, "text": secret_pw}})
+            ask_pw = await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == "a_pw")
+            assert secret_pw not in json.dumps(ask_pw)
+            daemon.decide_approval(ask_pw["approval"]["id"], "approve")
+            r_pw = await hub.recv_until(lambda f: f.get("re") == "a_pw")
+            assert r_pw["status"] == "done"
+
+            log_text = daemon.config.actions_log_path.read_text(encoding="utf-8")
+            assert secret_pw not in log_text
+            assert "AQID" not in log_text  # screenshot base64 never logged
+
+            # Now test STOP during a slow act!
+            browser.target = {"id": 3, "tag": "button", "role": "button", "name": "Slow", "is_password": False}
+            browser.slow_act_delay = 5.0
+            await hub.send({"id": "o_slow", "t": "observe", "task": "t_s", "shot": False})
+            o_slow = await hub.recv_until(lambda f: f.get("re") == "o_slow")
+            await hub.send({"id": "a_slow", "t": "act", "task": "t_s", "obs_id": o_slow["obs_id"], "action": {"kind": "click", "id": 3}})
+            await asyncio.wait_for(browser.slow_act_started.wait(), timeout=2.0)
+
+            # Send hub STOP while slow act is mid-flight!
+            await hub.send({"id": "stop1", "t": "stop", "task": None})
+            ack = await hub.recv_until(lambda f: f.get("t") == "stop.ack" and f.get("re") == "stop1")
+            assert ack["stopped"] is True
+            r_slow = await hub.recv_until(lambda f: f.get("re") == "a_slow")
+            assert r_slow["status"] == "stopped"
+            assert browser.released_on_cancel is True
+
+            # Subsequent observe & act refused with status="stopped".
+            await hub.send({"id": "o_after", "t": "observe", "task": "t_s", "shot": False})
+            err_after = await hub.recv_until(lambda f: f.get("re") == "o_after")
+            assert err_after.get("status") == "stopped"
+
+            await hub.send({"id": "a_after", "t": "act", "task": "t_s", "obs_id": "o_x", "action": {"kind": "wait", "seconds": 1}})
+            res_after = await hub.recv_until(lambda f: f.get("re") == "a_after")
+            assert res_after["status"] == "stopped"
+        finally:
+            await daemon.stop_daemon()
+
+        # Restart a brand-new daemon pointing at the same config dir -> STOP must STILL be latched!
+        daemon2 = _make_daemon(tmp_path, hub.origin, browser=FakeBrowser())
+        try:
+            assert daemon2.state.stopped is True
+            assert daemon2.policy.stopped is True
+            await daemon2.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            st2 = await hub.recv_until(lambda f: f.get("t") == "status")
+            assert st2["stopped"] is True
+
+            # Local resume clears STOP latch.
+            daemon2.resume()
+            assert daemon2.state.stopped is False
+            assert HandsState.load(daemon2.config.state_path).stopped is False
+        finally:
+            await daemon2.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())

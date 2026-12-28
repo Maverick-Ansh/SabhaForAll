@@ -9,10 +9,10 @@ import { THEMES, currentTheme, themeMeta, setTheme } from './theme.js';
 import { openProfile, initials } from './profile.js';
 import { get } from './api.js';
 
-// 8 powers: Code · Research · Desk · Watch · Talk · Council · Nirmana · Ira
-export const MODES = ['codex', 'research', 'desk', 'watch', 'talk', 'council', 'nirmana', 'ira'];
-const LABEL = { codex: 'Code', research: 'Research', desk: 'Desk', watch: 'Watch', talk: 'Talk', council: 'Council', nirmana: 'Nirmana', ira: 'Ira' };
-const TAB_ICON = { codex: 'braces', research: 'flask', desk: 'desk', watch: 'orbit', talk: 'chat', council: 'crew', nirmana: 'loom', ira: 'sparkles' };
+// 9 powers: Code · Research · Desk · Watch · Talk · Council · Nirmana · Ira · Skydive
+export const MODES = ['codex', 'research', 'desk', 'watch', 'talk', 'council', 'nirmana', 'ira', 'skydive'];
+const LABEL = { codex: 'Code', research: 'Research', desk: 'Desk', watch: 'Watch', talk: 'Talk', council: 'Council', nirmana: 'Nirmana', ira: 'Ira', skydive: 'Skydive' };
+const TAB_ICON = { codex: 'braces', research: 'flask', desk: 'desk', watch: 'orbit', talk: 'chat', council: 'crew', nirmana: 'loom', ira: 'sparkles', skydive: 'compass' };
 
 function shortGpu(name) {
   const s = String(name || 'GPU').replace(/NVIDIA|Tesla|GeForce|Corporation/gi, '').trim();

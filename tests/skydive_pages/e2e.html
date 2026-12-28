@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Skydive E2E Shop</title>
+  <style>
+    body { font-family: sans-serif; margin: 24px; }
+    .row { margin: 14px 0; }
+    button, input { font-size: 15px; padding: 6px 10px; }
+  </style>
+</head>
+<body>
+  <h1>Skydive end-to-end page</h1>
+  <div class="row">
+    <button id="count" type="button">Count up (0)</button>
+  </div>
+  <form id="order" class="row">
+    <label for="note">Order note</label>
+    <input id="note" type="text" placeholder="Order note" />
+    <button id="place" type="submit">Place order</button>
+  </form>
+  <script>
+    let n = 0;
+    document.getElementById("count").addEventListener("click", (e) => {
+      n += 1;
+      e.target.textContent = "Count up (" + n + ")";
+    });
+    document.getElementById("order").addEventListener("submit", (e) => {
+      e.preventDefault();
+      document.getElementById("place").textContent = "Order placed: " + document.getElementById("note").value;
+    });
+  </script>
+</body>
+</html>

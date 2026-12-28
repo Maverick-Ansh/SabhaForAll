@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Sabha Notebook — Kaggle</title></head>
+<body>
+  <header>
+    <button id="btn-run-all" type="button">Run All</button>
+    <button id="btn-save-run-all" type="button">Save &amp; Run All</button>
+    <button id="btn-session-opts" type="button">Session options</button>
+  </header>
+  <aside id="session-panel">
+    <h2>Session options</h2>
+    <div>
+      <label for="accel-select">Accelerator</label>
+      <select id="accel-select">
+        <option value="none">None</option>
+        <option value="t4x2" selected>GPU T4 x2</option>
+      </select>
+    </div>
+    <div>
+      <button id="net-switch" type="button" role="switch" aria-label="Internet" aria-checked="false">Internet off</button>
+    </div>
+  </aside>
+  <script>
+    const sw = document.getElementById("net-switch");
+    sw.addEventListener("click", () => {
+      const next = sw.getAttribute("aria-checked") !== "true";
+      sw.setAttribute("aria-checked", String(next));
+      sw.textContent = next ? "Internet on" : "Internet off";
+    });
+    document.getElementById("btn-run-all").addEventListener("click", () => {
+      fetch("/_launcher_signal?event=run_all&net=" + encodeURIComponent(sw.getAttribute("aria-checked")));
+    });
+    document.getElementById("btn-save-run-all").addEventListener("click", () => {
+      fetch("/_launcher_signal?event=save_and_run_all");
+    });
+  </script>
+</body>
+</html>

@@ -25,10 +25,16 @@ Environment (all optional)
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
+import struct
+import tarfile
+import zlib
 import signal
 import subprocess
 import sys
@@ -73,6 +79,23 @@ def box_mode() -> str:
     if os.environ.get("SABHA_JOIN"):
         return "worker"
     return "hub"
+
+
+SKYDIVE_PORT = catalog.SKYDIVE_PORT
+SKYDIVE_MIN_FREE_GB = 25.0
+SKYDIVE_MISSING_KEY_NOTE = "Skydive: add the SKYDIVE_KEY secret to pair your laptop"
+
+
+def is_skydive() -> bool:
+    """True when the box is booted in exclusive Sabha Skydive mode (SABHA_PRESET=skydive or SKYDIVE=1)."""
+    preset = (os.environ.get("SABHA_PRESET") or "").strip().lower()
+    flag = (os.environ.get("SKYDIVE") or "").strip().lower()
+    return preset == "skydive" or flag in ("1", "true", "yes", "on")
+
+
+def skydive_key_configured() -> bool:
+    """True when SKYDIVE_KEY is available (or was handed to the hub by the launcher), without exposing its value."""
+    return bool(secret("SKYDIVE_KEY")) or os.environ.get("SKYDIVE_KEY_PRESENT") == "1"
 BOOT = os.path.join(DATA, "boot.json")
 SETTINGS = os.path.join(DATA, "settings.json")
 LAYOUT = os.path.join(RUN, "layout.json")  # which model serves which role on which GPUs (sabha/catalog.py; the app writes it)
@@ -256,7 +279,13 @@ def frozen_root_env() -> dict:
 
 
 def box_env() -> dict:
+    has_skydive_key = is_skydive() and skydive_key_configured()
     env = dict(os.environ)
+    env.pop("SKYDIVE_KEY", None)  # never leak the Skydive pairing key to build/download/model subprocesses
+    if has_skydive_key:
+        env["SKYDIVE_KEY_PRESENT"] = "1"
+    else:
+        env.pop("SKYDIVE_KEY_PRESENT", None)
     frozen = frozen_root_env()
     if frozen:
         say("the root disk is read-only (Kaggle's scratch quota): caches and temp files go to " + frozen["TMPDIR"].rsplit("/", 1)[0])
@@ -271,6 +300,18 @@ def box_env() -> dict:
     hf = (read_json(SETTINGS, {}) or {}).get("hf_token") or ""
     if hf and not env.get("HF_TOKEN"):
         env["HF_TOKEN"] = hf
+    return env
+
+
+def hub_env() -> dict:
+    """Environment for the hub process only. Passes SKYDIVE_KEY exclusively to the hub when in Skydive mode."""
+    env = box_env()
+    if is_skydive():
+        env.setdefault("SKYDIVE_MODEL_URL", f"http://127.0.0.1:{SKYDIVE_PORT}/v1")
+        env.setdefault("SKYDIVE_MODEL_NAME", "holo4")
+        key = secret("SKYDIVE_KEY")
+        if key:
+            env["SKYDIVE_KEY"] = key
     return env
 
 
@@ -397,6 +438,9 @@ def _as_model(srv: dict) -> dict:
          "tool_parser": srv.get("tool_parser", "qwen3_xml"),
          "reasoning_parser": srv.get("reasoning_parser", "qwen3"), "mm": bool(srv.get("mm", True)),
          "no_think": bool(srv.get("no_think", True)), "label": srv.get("label") or srv["hf"].split("/")[-1]}
+    for extra_k in ("file", "mmproj", "model_dir"):
+        if srv.get(extra_k):
+            m[extra_k] = srv[extra_k]
     m["sig"] = "|".join(str(m[k]) for k in ("engine", "hf", "gpu", "tp", "util", "ctx", "seqs", "dtype", "kv_dtype", "hf_overrides", "kv_offload_gb", "tool_parser", "reasoning_parser", "mm"))
     return m
 
@@ -482,6 +526,18 @@ def layout(g: list[dict]) -> tuple[list[dict], str]:
     """(models to serve, problem). The saved layout (the app's Models panel) when it fits these GPUs, else the default."""
     if os.environ.get("SABHA_MODELS", "1") == "0" or box_mode() == "coordinator":
         return [], ""
+    if is_skydive():
+        ok = [x for x in g if x["mem_mb"] >= 14000]
+        if not ok:
+            return [], "Skydive needs a 15 GB+ CUDA GPU (Kaggle 2x T4 or Colab 1x T4)."
+        preset = catalog.skydive_preset(
+            ok,
+            model_opt=os.environ.get("SKYDIVE_MODEL", ""),
+            repo=os.environ.get("SKYDIVE_MODEL_REPO", ""),
+            file=os.environ.get("SKYDIVE_MODEL_FILE", ""),
+            mmproj=os.environ.get("SKYDIVE_MMPROJ_FILE") or os.environ.get("SKYDIVE_MODEL_MMPROJ", ""),
+        )
+        return [_as_model(x) for x in preset["servers"]], ""
     if os.environ.get("SABHA_FORCE_CPU") == "1":
         g = []
     # No GPU (a TPU or CPU runtime) and Kaggle's P100 are served by Ollama: see catalog.presets.
@@ -530,7 +586,9 @@ def profile(g: list[dict], models: list[dict]) -> list[str]:
     else:
         hw = "no GPU (" + ("a TPU runtime: the models run on its CPU cores" if h["accel"] == "tpu" else "a CPU runtime") + ")"
     lines = [f"Hardware: {plat} | {hw} | {h['ram_gb']:.0f} GB RAM | {h['cores']} CPU cores | {h['disk_gb']} GB disk free"]
-    if any(m.get("engine") == "ollama" for m in models):
+    if any(m.get("engine") == "llamacpp" for m in models):
+        lines.append("Engine: llama.cpp (Sabha Skydive GGUF + mmproj)")
+    elif any(m.get("engine") == "ollama" for m in models):
         why = ("vLLM has no kernels for this GPU's compute capability" if ok and min(catalog.gpu_sm(x["name"]) for x in ok) < 75
                else "SABHA_ENGINE=ollama" if ok else "no GPU, so the models run on the CPU: expect a few words per second")
         lines.append(f"Engine: Ollama, 4-bit GGUF ({why})")
@@ -538,9 +596,10 @@ def profile(g: list[dict], models: list[dict]) -> list[str]:
         lines.append("Engine: vLLM (fast batched GPU serving)")
     for m in models:
         lines.append(f"  {m['role']:<7} {m['label']} | {m['ctx'] // 1024}k context | " + where(m))
-    alts = [p["id"] for p in catalog.presets(ok, h)[1:]]
-    if alts:
-        lines.append("Other layouts that fit (SABHA_PRESET=<id> before Cell 1, or the app's Models panel): " + ", ".join(alts))
+    if not is_skydive():
+        alts = [p["id"] for p in catalog.presets(ok, h)[1:]]
+        if alts:
+            lines.append("Other layouts that fit (SABHA_PRESET=<id> before Cell 1, or the app's Models panel): " + ", ".join(alts))
     return lines
 
 
@@ -576,7 +635,8 @@ def start_hub() -> str:
     for attempt in (1, 2):
         left_h = max((session_start() + 12 * 3600 - time.time()) / 3600, 0.5)  # the app's countdown: what is left of 12 h
         pid = spawn([sys.executable, "-m", "sabha", "--host", "127.0.0.1", "--port", str(PORT), "--data", DATA,
-                     "--tunnel", TUNNEL, "--session-hours", f"{left_h:.2f}", *extra_flags], os.path.join(LOGS, "hub.log"), fresh_log=True)
+                     "--tunnel", TUNNEL, "--session-hours", f"{left_h:.2f}", *extra_flags], os.path.join(LOGS, "hub.log"),
+                    env=hub_env(), fresh_log=True)
         for _ in range(75):
             time.sleep(1)
             link = hub_link()
@@ -677,6 +737,8 @@ def status_line() -> str:
         bits.append(f"{s.get('short') or s.get('id')}: {st}{mins}")
     if b.get("note"):
         bits.append(b["note"][:100])
+    if is_skydive() and not skydive_key_configured() and SKYDIVE_MISSING_KEY_NOTE not in bits:
+        bits.append(SKYDIVE_MISSING_KEY_NOTE)
     tok = get_token()
     try:
         r = http_json("GET", f"http://127.0.0.1:{PORT}/api/research", token=tok, timeout=6)
@@ -890,6 +952,15 @@ def up() -> str:
     except ImportError:
         say("Installing aiohttp (the hub's only dependency)...")
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "aiohttp>=3.9"], check=False)
+    if is_skydive():
+        for pkg, mod in (("cryptography>=42.0", "cryptography"), ("huggingface_hub", "huggingface_hub")):
+            try:
+                __import__(mod)
+            except ImportError:
+                say(f"Installing {pkg} for Skydive...")
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
+        if not secret("SKYDIVE_KEY"):
+            say(SKYDIVE_MISSING_KEY_NOTE)
     if got:
         say("Optional settings found: " + ", ".join(got))
 
@@ -918,7 +989,9 @@ def up() -> str:
         say("The box supervisor is already running.")
     else:
         spawn([sys.executable, os.path.join(APP, "sabha", "box.py"), "supervise"], os.path.join(LOGS, "boot.log"))
-        if mode == "worker":
+        if is_skydive():
+            say("Skydive mode: building/reusing llama.cpp, downloading the Holo4 GGUF + mmproj, and starting llama-server on :8090.")
+        elif mode == "worker":
             say("Worker mode: skipping Node/dsh/Drive tools — installing vLLM and loading GPU models (~10-15 min cold, faster with cache).")
         elif mode == "coordinator":
             say("Coordinator mode: no local GPU needed — open the link and invite Kaggle/Colab worker boxes from Nirmana.")
@@ -1187,6 +1260,8 @@ def register(models: list[dict], token: str) -> bool:
 
 
 def supervise() -> int:
+    if is_skydive():
+        return supervise_skydive()
     os.makedirs(LOGS, exist_ok=True)
     os.makedirs(RUN, exist_ok=True)
     if find(SUP_MARK):
@@ -1303,15 +1378,681 @@ def supervise() -> int:
     return 0
 
 
+# ---------------------------------------------------------------- Skydive (exclusive llama.cpp boot path)
+
+
+def skydive_root(min_free_gb: float = SKYDIVE_MIN_FREE_GB) -> str:
+    """Writable scratch root with at least `min_free_gb` GiB free.
+
+    Tries SKYDIVE_ROOT (default /tmp/skydive), then falls back to /kaggle/working/skydive only if it is
+    writable and has enough space. Raises RuntimeError with a clear message if neither qualifies.
+    """
+    primary = (os.environ.get("SKYDIVE_ROOT") or "/tmp/skydive").strip() or "/tmp/skydive"
+    candidates = [primary]
+    fallback = "/kaggle/working/skydive"
+    if os.path.normpath(primary) != os.path.normpath(fallback):
+        candidates.append(fallback)
+    reasons = []
+    min_bytes = int(min_free_gb * (2 ** 30))
+    for cand in candidates:
+        if not _writable(cand):
+            reasons.append(f"{cand}: not writable")
+            continue
+        try:
+            free = shutil.disk_usage(cand).free
+        except OSError as e:
+            reasons.append(f"{cand}: disk check failed ({e})")
+            continue
+        if free >= min_bytes:
+            return cand
+        reasons.append(f"{cand}: only {free / 2**30:.1f} GB free (need >= {min_free_gb:.0f} GB)")
+    raise RuntimeError(
+        f"Skydive needs a writable scratch directory with at least {min_free_gb:.0f} GB free; checked "
+        + "; ".join(reasons)
+    )
+
+
+def cuda_arch(g: list[dict]) -> str:
+    """Detect CMAKE_CUDA_ARCHITECTURES (e.g. '75' for Tesla T4) from nvidia-smi or GPU names."""
+    caps: list[str] = []
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout
+        for line in out.splitlines():
+            s = line.strip()
+            if re.fullmatch(r"\d+\.\d+", s):
+                code = s.replace(".", "")
+                if code not in caps:
+                    caps.append(code)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if not caps and g:
+        for card in g:
+            code = str(catalog.gpu_sm(card.get("name") or ""))
+            if code not in caps:
+                caps.append(code)
+    return ";".join(caps) if caps else "75"
+
+
+def llama_server_bin(root: str) -> str:
+    return os.path.join(root, "llama.cpp", "build", "bin", "llama-server")
+
+
+def llama_server_usable(bin_path: str) -> bool:
+    if not os.path.isfile(bin_path):
+        return False
+    try:
+        r = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=15)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def llama_build_commands(root: str, arch: str, jobs: int | None = None) -> dict:
+    src = os.path.join(root, "llama.cpp")
+    nproc = str(jobs or os.cpu_count() or 4)
+    return {
+        "src": src,
+        "clone": ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", src],
+        "configure": [
+            "cmake", "-B", "build", "-G", "Ninja",
+            "-DGGML_CUDA=ON",
+            "-DGGML_CUDA_NO_VMM=ON",
+            f"-DCMAKE_CUDA_ARCHITECTURES={arch}",
+            "-DLLAMA_CURL=OFF",
+            "-DLLAMA_BUILD_TESTS=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ],
+        "build": ["cmake", "--build", "build", f"-j{nproc}", "--target", "llama-server"],
+    }
+
+
+# The llama.cpp release the box runs: its CUDA 12.8 Linux build carries PTX that the driver compiles for the T4
+# (sm_75) on first use, so no hour-long source build. Pinned with checksums: a changed or truncated archive is refused.
+SKYDIVE_LLAMA_RELEASE = os.environ.get("SKYDIVE_LLAMA_RELEASE_OVERRIDE", "") or "b13753"
+SKYDIVE_PREBUILT = {
+    "llama-b13753-bin-ubuntu-cuda-12.8-x64.tar.gz": "d9f97bfa74b9ccf38b99a0e1c45a2eb203f7c411582ab8f849bf1fc5d1eb6d0c",
+    "cudart-llama-b13753-bin-ubuntu-cuda-12.8-x64.tar.gz": "33ec02b9fe505021ee4e5c7f7bce40091ba458e88532c2dd64daa17950494207",
+}
+SKYDIVE_PREBUILT_URL = "https://github.com/ggml-org/llama.cpp/releases/download/{release}/{name}"
+CUDA_CACHE_BYTES = 4 * 2**30  # the compiled kernels (~150 MB per model); the driver's 256 MB default would evict them
+
+
+def prebuilt_dirs(root: str) -> tuple[str, str]:
+    """(directory of llama-server and its libraries, directory of the CUDA runtime libraries)."""
+    base = os.path.join(root, "prebuilt")
+    return (os.path.join(base, f"llama-{SKYDIVE_LLAMA_RELEASE}"),
+            os.path.join(base, f"cudart-llama-{SKYDIVE_LLAMA_RELEASE}-bin-ubuntu-cuda-12.8-x64"))
+
+
+def llama_env(bin_path: str, root: str, base: dict | None = None) -> dict:
+    """Environment for running `bin_path`: the prebuilt's library dirs in front of (never instead of) the
+    platform's LD_LIBRARY_PATH (Kaggle's driver, libcuda.so.1, lives on it), and a large kernel cache."""
+    env = dict(base if base is not None else box_env())
+    lib, cudart = prebuilt_dirs(root)
+    if os.path.dirname(bin_path) == lib:
+        env["LD_LIBRARY_PATH"] = ":".join(x for x in (lib, cudart, env.get("LD_LIBRARY_PATH", "")) if x)
+    env.setdefault("CUDA_CACHE_PATH", os.path.join(root, "cuda-cache"))
+    env.setdefault("CUDA_CACHE_MAXSIZE", str(CUDA_CACHE_BYTES))
+    return env
+
+
+def llama_cuda_devices(bin_path: str, env: dict) -> int:
+    """How many CUDA devices llama.cpp itself can use. 0 means its CUDA backend did not load: it would run on the CPU."""
+    try:
+        r = subprocess.run([bin_path, "--list-devices"], capture_output=True, text=True, timeout=120, env=env,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len(re.findall(r"^\s*CUDA\d+:", (r.stdout or "") + (r.stderr or ""), re.M))
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fetch_verified(url: str, dest: str, sha256: str, progress=None) -> None:
+    """Download `url` to `dest` unless it is already there with this sha256. Raises on any mismatch."""
+    if os.path.isfile(dest) and _sha256(dest) == sha256:
+        return
+    tmp = dest + ".part"
+    h = hashlib.sha256()
+    got = 0
+    req = urllib.request.Request(url, headers={"User-Agent": "sabha-box"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        for chunk in iter(lambda: r.read(1 << 20), b""):
+            f.write(chunk)
+            h.update(chunk)
+            got += len(chunk)
+            if progress and got % (64 << 20) < (1 << 20):
+                progress(got)
+    if h.hexdigest() != sha256:
+        os.remove(tmp)
+        raise RuntimeError(f"{os.path.basename(dest)}: checksum mismatch (got {h.hexdigest()[:16]}...)")
+    os.replace(tmp, dest)
+
+
+def _safe_extract(archive: str, dest: str) -> None:
+    with tarfile.open(archive, "r:gz") as tar:
+        if hasattr(tarfile, "data_filter"):  # Python 3.12+: no absolute paths, no escaping links, no devices
+            tar.extractall(dest, filter="data")
+            return
+        root = os.path.realpath(dest)
+        for m in tar.getmembers():
+            target = os.path.realpath(os.path.join(dest, m.name))
+            if not (target == root or target.startswith(root + os.sep)) or m.isdev():
+                raise RuntimeError(f"unsafe path in {os.path.basename(archive)}: {m.name}")
+            if (m.issym() or m.islnk()) and not os.path.realpath(os.path.join(os.path.dirname(target), m.linkname)).startswith(root + os.sep):
+                raise RuntimeError(f"unsafe link in {os.path.basename(archive)}: {m.name}")
+        tar.extractall(dest)
+
+
+def prebuilt_llama(boot: Boot | None, root: str) -> str | None:
+    """The pinned llama.cpp release, downloaded, verified and unpacked. None when it cannot be used here."""
+    lib, _cudart = prebuilt_dirs(root)
+    bin_path = os.path.join(lib, "llama-server")
+    base = os.path.join(root, "prebuilt")
+    os.makedirs(base, exist_ok=True)
+    try:
+        for name, sha in SKYDIVE_PREBUILT.items():
+            archive = os.path.join(base, name)
+            if boot:
+                boot.step("llama", status="running", detail=f"downloading llama.cpp {SKYDIVE_LLAMA_RELEASE} ({name.split('-bin')[0]})")
+                boot.save()
+            _fetch_verified(SKYDIVE_PREBUILT_URL.format(release=SKYDIVE_LLAMA_RELEASE, name=name), archive, sha,
+                            progress=(lambda n, _b=boot, _n=name: (_b.step("llama", detail=f"downloading {_n}: {n >> 20} MB"), _b.save())) if boot else None)
+        if not os.path.isfile(bin_path):
+            for name in SKYDIVE_PREBUILT:
+                _safe_extract(os.path.join(base, name), base)
+    except (OSError, RuntimeError, tarfile.TarError, urllib.error.URLError) as e:
+        say(f"[skydive] the llama.cpp release is not usable here ({str(e)[:160]}); building from source instead")
+        return None
+    env = llama_env(bin_path, root)
+    try:
+        ok = subprocess.run([bin_path, "--version"], capture_output=True, timeout=30, env=env, stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if not ok or llama_cuda_devices(bin_path, env) == 0:
+        say("[skydive] the llama.cpp release does not run or does not see a CUDA GPU here; building from source instead")
+        return None
+    if boot:
+        boot.step("llama", status="done", detail=f"llama.cpp {SKYDIVE_LLAMA_RELEASE} (release build)")
+        boot.save()
+    return bin_path
+
+
+def ensure_llama_server(boot: Boot | None, root: str, g: list[dict]) -> str:
+    """A llama-server to run: one built here before, else the pinned release (SKYDIVE_LLAMA_BUILD=source skips it),
+    else clone and build llama.cpp for this GPU (about an hour on Kaggle's 4 CPU cores)."""
+    bin_path = llama_server_bin(root)
+    if llama_server_usable(bin_path):
+        if boot:
+            boot.step("llama", status="done", detail="reused cached llama-server")
+            boot.save()
+        return bin_path
+    if os.environ.get("SKYDIVE_LLAMA_BUILD", "").lower() != "source":
+        pre = prebuilt_llama(boot, root)
+        if pre:
+            return pre
+
+    arch = cuda_arch(g)
+    cmds = llama_build_commands(root, arch)
+    src = cmds["src"]
+    log_path = os.path.join(LOGS, "skydive_build.log")
+    os.makedirs(LOGS, exist_ok=True)
+    env = box_env()
+
+    def run_step(args: list[str], cwd: str, label: str) -> None:
+        if boot:
+            boot.step("llama", status="running", detail=label)
+            boot.save()
+        with open(log_path, "a", encoding="utf-8") as logf:
+            logf.write(f"[skydive-build] {label}: {' '.join(args)}\n")
+            logf.flush()
+            p = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            last = label
+            assert p.stdout is not None
+            for line in p.stdout:
+                logf.write(line)
+                logf.flush()
+                clean = ANSI.sub("", line).strip()
+                if clean:
+                    last = clean[:160]
+                    if boot:
+                        boot.step("llama", detail=last)
+                        boot.save()
+            rc = p.wait()
+        if rc != 0:
+            raise RuntimeError(f"{label} failed (rc={rc}): {last}")
+
+    if not shutil.which("ninja"):
+        run_step([sys.executable, "-m", "pip", "install", "-q", "ninja"], APP, "installing ninja")
+    if not os.path.isdir(os.path.join(src, ".git")):
+        if os.path.exists(src):
+            shutil.rmtree(src, ignore_errors=True)
+        run_step(cmds["clone"], root, "cloning ggml-org/llama.cpp")
+    run_step(cmds["configure"], src, f"configuring llama.cpp (CUDA sm_{arch})")
+    run_step(cmds["build"], src, "building llama-server")
+    if not llama_server_usable(bin_path):
+        raise RuntimeError(f"llama-server binary missing or unusable after build: {bin_path}")
+    if boot:
+        boot.step("llama", status="done", detail="built llama-server")
+        boot.save()
+    return bin_path
+
+
+def skydive_model_spec(g: list[dict]) -> dict:
+    return catalog.skydive_model_spec(
+        g,
+        model_opt=os.environ.get("SKYDIVE_MODEL", ""),
+        repo=os.environ.get("SKYDIVE_MODEL_REPO", ""),
+        file=os.environ.get("SKYDIVE_MODEL_FILE", ""),
+        mmproj=os.environ.get("SKYDIVE_MMPROJ_FILE") or os.environ.get("SKYDIVE_MODEL_MMPROJ", ""),
+    )
+
+
+def skydive_expected_sizes(repo: str, files: list[str], token: str = "") -> dict[str, int]:
+    """Query Hugging Face for exact byte sizes of the requested GGUF/mmproj files (best effort)."""
+    want = set(files)
+    try:
+        from huggingface_hub import HfApi  # type: ignore
+        info = HfApi(token=token or None).model_info(repo, files_metadata=True)
+        out: dict[str, int] = {}
+        for sib in getattr(info, "siblings", None) or []:
+            rfn = getattr(sib, "rfilename", None)
+            sz = getattr(sib, "size", None)
+            if rfn in want and isinstance(sz, int) and sz > 0:
+                out[rfn] = sz
+        return out
+    except Exception:
+        return {}
+
+
+def download_skydive_model(boot: Boot | None, root: str, spec: dict) -> tuple[str, str]:
+    """Download GGUF + mmproj into $SKYDIVE_ROOT/models/<name>, skipping files already present with the right size."""
+    dest = os.path.join(root, "models", spec["name"])
+    os.makedirs(dest, exist_ok=True)
+    env = box_env()
+    hf_token = env.get("HF_TOKEN") or ""
+    files = [spec["file"], spec["mmproj"]]
+    expected = skydive_expected_sizes(spec["repo"], files, token=hf_token)
+
+    def present(fname: str) -> bool:
+        path = os.path.join(dest, fname)
+        if not os.path.isfile(path):
+            return False
+        sz = os.path.getsize(path)
+        exp = expected.get(fname)
+        return (sz == exp) if exp else (sz > 0)
+
+    def dir_gb() -> float:
+        total = 0
+        for dp, _ds, fs in os.walk(dest):
+            for fn in fs:
+                try:
+                    total += os.path.getsize(os.path.join(dp, fn))
+                except OSError:
+                    pass
+        return total / 2**30
+
+    for fname in files:
+        if present(fname):
+            if boot:
+                boot.step("model:holo4", status="downloading", detail=f"reusing {fname}")
+                boot.save()
+            continue
+        if boot:
+            boot.step("model:holo4", status="downloading", detail=f"downloading {fname} ({dir_gb():.1f} GB)")
+            boot.save()
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        done_ev = threading.Event()
+        err_box: list[BaseException] = []
+
+        def _pull(_fn: str = fname) -> None:
+            try:
+                hf_hub_download(
+                    repo_id=spec["repo"],
+                    filename=_fn,
+                    local_dir=dest,
+                    token=hf_token or None,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+            finally:
+                done_ev.set()
+
+        t = threading.Thread(target=_pull, daemon=True)
+        t.start()
+        while not done_ev.wait(timeout=3.0):
+            if boot:
+                boot.step("model:holo4", status="downloading", detail=f"downloading {fname}: {dir_gb():.1f} GB on disk")
+                boot.save()
+        if err_box:
+            raise RuntimeError(f"failed to download {spec['repo']}/{fname}: {err_box[0]}") from err_box[0]
+        local_p = os.path.join(dest, fname)
+        if not os.path.isfile(local_p):
+            raise RuntimeError(f"downloaded {fname} missing at {local_p}")
+        exp = expected.get(fname)
+        if exp and os.path.getsize(local_p) != exp:
+            raise RuntimeError(f"size mismatch for {fname}: got {os.path.getsize(local_p)}, expected {exp}")
+
+    gguf_path = os.path.join(dest, spec["file"])
+    mmproj_path = os.path.join(dest, spec["mmproj"])
+    if boot:
+        boot.step("model:holo4", detail=f"weights ready ({dir_gb():.1f} GB)")
+        boot.save()
+    return gguf_path, mmproj_path
+
+
+def skydive_llama_cmd(
+    bin_path: str,
+    gguf: str,
+    mmproj: str,
+    ngpus: int,
+    port: int = SKYDIVE_PORT,
+    ctx: int = 32768,
+) -> list[str]:
+    """Exact llama-server command line for Skydive (omits split flags on 1 GPU)."""
+    cmd = [
+        bin_path,
+        "-m", gguf,
+        "--mmproj", mmproj,
+        "--alias", "holo4",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "-ngl", "999",
+    ]
+    if ngpus >= 2:
+        cmd += ["--split-mode", "layer", "--tensor-split", "1,1"]
+    cmd += [
+        "-c", str(ctx),
+        "-np", "1",
+        "-fa", "on",
+        "--jinja",
+        "--reasoning-format", "deepseek",
+        "--image-min-tokens", os.environ.get("SKYDIVE_IMAGE_MIN_TOKENS", "1024"),
+        "--metrics",
+    ]
+    return cmd
+
+
+def skydive_health(port: int = SKYDIVE_PORT, timeout: float = 4.0) -> bool:
+    """True only when GET /health returns HTTP 200 with JSON status == 'ok' (not just an open port)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as r:
+            if r.status != 200:
+                return False
+            data = json.loads((r.read() or b"").decode("utf-8", "replace"))
+            return isinstance(data, dict) and data.get("status") == "ok"
+    except Exception:
+        return False
+
+
+def start_skydive_server(
+    bin_path: str,
+    gguf: str,
+    mmproj: str,
+    ngpus: int,
+    port: int = SKYDIVE_PORT,
+    ctx: int = 32768,
+) -> int:
+    if find("skydive_serve.sh") or skydive_health(port):
+        return 0
+    root = os.path.dirname(os.path.dirname(os.path.dirname(gguf)))  # <root>/models/<name>/<file>
+    env = llama_env(bin_path, root)
+    env.update(
+        LCPP=bin_path,
+        SKYDIVE_PORT=str(port),
+        SKYDIVE_GPUS=str(ngpus),
+        SKYDIVE_CTX=str(ctx),
+        SKYDIVE_ALIAS="holo4",
+        SKYDIVE_SLOTS="1",
+    )
+    return spawn(
+        ["bash", os.path.join(APP, "scripts", "skydive_serve.sh"), gguf, mmproj, str(port), str(ngpus), str(ctx)],
+        os.path.join(LOGS, "holo4.serve.log"),
+        env=env,
+    )
+
+
+def _tiny_png(w: int = 320, h: int = 200) -> bytes:
+    raw = b"".join(b"\x00" + bytes((236, 240, 244)) * w for _ in range(h))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def skydive_warmup(port: int = SKYDIVE_PORT, timeout: float = 300.0) -> bool:
+    """One small image + tool request, so the GPU kernels the agent uses are compiled before the first task."""
+    img = "data:image/png;base64," + base64.b64encode(_tiny_png()).decode()
+    body = {"model": "holo4", "max_tokens": 8, "temperature": 0, "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "tools": [{"type": "function", "function": {"name": "answer", "description": "Reply.",
+                                                         "parameters": {"type": "object", "properties": {"content": {"type": "string"}},
+                                                                        "required": ["content"]}}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Warm-up. Reply with the answer tool."},
+                                                      {"type": "image_url", "image_url": {"url": img}}]}]}
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 200
+    except Exception as e:  # noqa: BLE001  (the warm-up is an optimisation; the model works without it)
+        say(f"[skydive] warm-up request failed: {type(e).__name__}: {str(e)[:120]}")
+        return False
+
+
+def register_skydive(spec: dict, token: str, port: int = SKYDIVE_PORT) -> bool:
+    """Register Holo4 (Skydive) in the hub without creating the normal vLLM crew."""
+    hub = f"http://127.0.0.1:{PORT}"
+    state = http_json("GET", hub + "/api/state", token=token)
+    entries = state.get("models") or []
+    existing = next(
+        (x for x in entries if x.get("served_name") == "holo4" or x.get("name") == "Holo4 (Skydive)"),
+        None,
+    )
+    want = {
+        "name": "Holo4 (Skydive)",
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "served_name": "holo4",
+        "context_window": int(spec.get("ctx") or 32768),
+        "extra_body": {},
+        "notes": f"{spec['repo']} ({spec['file']}), started by the box launcher (Skydive)",
+    }
+    if existing is None:
+        http_json("POST", hub + "/api/models", {"kind": "chat", **want}, token=token)
+    elif any(existing.get(k) != v for k, v in want.items()):
+        http_json("PATCH", f"{hub}/api/models/{existing['id']}", want, token=token)
+    return True
+
+
+def _last_skydive_log_line() -> str:
+    log_path = os.path.join(LOGS, "holo4.llamacpp.log")
+    for line in reversed(tail(log_path, 3000).replace("\r", "\n").splitlines()):
+        line = ANSI.sub("", line).strip()
+        if len(line) > 10:
+            return line[:150]
+    return ""
+
+
+def supervise_skydive() -> int:
+    """Exclusive supervisor for Sabha Skydive: llama.cpp build/reuse, GGUF download, single llama-server."""
+    os.makedirs(LOGS, exist_ok=True)
+    os.makedirs(RUN, exist_ok=True)
+    if find(SUP_MARK):
+        say("a supervisor is already running")
+        return 0
+    token = get_token()
+    g = gpus()
+    ok = [x for x in g if x["mem_mb"] >= 14000]
+    spec = skydive_model_spec(ok)
+    ngpus = min(len(ok), 2) if ok else 0
+    where_str = ("GPUs " + ",".join(str(x["index"]) for x in ok[:2])) if ngpus >= 2 else (f"GPU {ok[0]['index']}" if ngpus == 1 else "no GPU")
+
+    boot = Boot(g, [])
+    boot.d["steps"] = [
+        {"id": "llama", "short": "llama.cpp", "status": "running", "detail": "checking llama-server",
+         "since": time.time(), "secs": 0, "label": "Build llama.cpp (CUDA)", "expect_s": 300},
+        {"id": "model:holo4", "short": "holo4", "status": "waiting", "detail": f"preparing {spec['label']}",
+         "since": time.time(), "secs": 0, "label": f"Holo4 (Skydive): {spec['label']} on {where_str}",
+         "expect_s": 600, "model": spec["repo"], "port": SKYDIVE_PORT},
+    ]
+    if not skydive_key_configured():
+        boot.d["note"] = SKYDIVE_MISSING_KEY_NOTE
+    boot.save()
+
+    if not ok:
+        boot.d["stage"] = "failed"
+        boot.d["note"] = "Skydive needs a 15 GB+ CUDA GPU (Kaggle 2x T4 or Colab 1x T4)."
+        boot.step("llama", status="failed", detail="no CUDA GPU found")
+        boot.step("model:holo4", status="failed", detail="no CUDA GPU found")
+        boot.save()
+        return 1
+
+    try:
+        root = skydive_root()
+    except RuntimeError as e:
+        boot.d["stage"] = "failed"
+        boot.d["note"] = str(e)
+        boot.step("llama", status="failed", detail=str(e)[:160])
+        boot.step("model:holo4", status="failed", detail="insufficient scratch space")
+        boot.save()
+        say(f"[skydive] {e}")
+        return 1
+
+    say(f"[skydive] root={root} ngpus={ngpus} model={spec['repo']}/{spec['file']} + {spec['mmproj']}")
+
+    build_res: dict = {"bin": "", "err": ""}
+    dl_res: dict = {"gguf": "", "mmproj": "", "err": ""}
+    build_done = threading.Event()
+    dl_done = threading.Event()
+
+    def _build_worker() -> None:
+        try:
+            build_res["bin"] = ensure_llama_server(boot, root, ok)
+        except Exception as e:  # noqa: BLE001
+            build_res["err"] = str(e)
+            boot.step("llama", status="failed", detail=str(e)[:180])
+            boot.save()
+        finally:
+            build_done.set()
+
+    def _dl_worker() -> None:
+        try:
+            gguf, mmproj = download_skydive_model(boot, root, spec)
+            dl_res["gguf"], dl_res["mmproj"] = gguf, mmproj
+        except Exception as e:  # noqa: BLE001
+            dl_res["err"] = str(e)
+            boot.step("model:holo4", status="failed", detail=str(e)[:180])
+            boot.save()
+        finally:
+            dl_done.set()
+
+    threading.Thread(target=_build_worker, daemon=True).start()
+    threading.Thread(target=_dl_worker, daemon=True).start()
+
+    registered = False
+    launched = False
+    gpu_checked = False
+    warm: dict = {"thread": None, "ok": False}
+    last_hub_check = time.time()
+    t_end = time.time() + 12 * 3600
+
+    while time.time() < t_end:
+        if time.time() - last_hub_check >= 30:
+            last_hub_check = time.time()
+            try:
+                ensure_hub_alive(quiet=False)
+            except Exception as e:
+                say(f"[skydive] hub watchdog error: {type(e).__name__}: {str(e)[:120]}")
+
+        if not registered:
+            try:
+                registered = register_skydive(spec, token, port=SKYDIVE_PORT)
+                say("[skydive] Holo4 (Skydive) registered in hub")
+            except Exception as e:
+                say(f"[skydive] hub not ready for registration: {type(e).__name__}: {str(e)[:120]}")
+
+        if build_done.is_set() and build_res["err"]:
+            boot.d["stage"] = "failed"
+            boot.d["note"] = "llama.cpp build failed: " + build_res["err"][:180]
+            boot.save()
+            say("[skydive] build failed: " + build_res["err"])
+            return 1
+        if dl_done.is_set() and dl_res["err"]:
+            boot.d["stage"] = "failed"
+            boot.d["note"] = "Holo4 download failed: " + dl_res["err"][:180]
+            boot.save()
+            say("[skydive] download failed: " + dl_res["err"])
+            return 1
+
+        if build_done.is_set() and dl_done.is_set() and not gpu_checked:
+            # A llama.cpp whose CUDA backend does not load still starts, and runs the model on the CPU at a few
+            # tokens a minute. Refuse that instead of looking ready.
+            seen = llama_cuda_devices(build_res["bin"], llama_env(build_res["bin"], root))
+            if seen == 0:
+                boot.d["stage"] = "failed"
+                boot.d["note"] = "llama.cpp cannot see the GPUs (its CUDA backend did not load); see skydive_build.log"
+                boot.step("model:holo4", status="failed", detail=boot.d["note"])
+                boot.save()
+                say("[skydive] " + boot.d["note"])
+                return 1
+            if seen < ngpus:
+                say(f"[skydive] llama.cpp sees {seen} of {ngpus} GPUs; using {seen}")
+                ngpus = seen
+            gpu_checked = True
+
+        if build_done.is_set() and dl_done.is_set():
+            if skydive_health(SKYDIVE_PORT):
+                if warm["thread"] is None:
+                    # The first request compiles the GPU kernels (about 90 s on a T4 with the release build): pay it
+                    # here, not on the user's first task. The compiled kernels stay in the cache for restarts.
+                    warm["thread"] = threading.Thread(target=lambda: warm.update(ok=skydive_warmup(SKYDIVE_PORT)), daemon=True)
+                    warm["thread"].start()
+                    boot.step("model:holo4", status="starting", detail="warming up: compiling the GPU kernels (first start only)")
+                elif not warm["thread"].is_alive() and boot.get("model:holo4").get("status") != "ready":
+                    boot.step("model:holo4", status="ready", detail="ready" if warm.get("ok") else "ready (warm-up did not finish)")
+                    say(f"[skydive] Holo4 is ready on :{SKYDIVE_PORT}")
+                launched = True
+            elif not launched or not find("skydive_serve.sh"):
+                start_skydive_server(build_res["bin"], dl_res["gguf"], dl_res["mmproj"], ngpus, port=SKYDIVE_PORT, ctx=spec["ctx"])
+                launched = True
+                boot.step("model:holo4", status="starting", detail="starting llama-server")
+                boot.d["stage"] = "models"
+            else:
+                was_ready = boot.get("model:holo4").get("status") == "ready"
+                boot.step(
+                    "model:holo4",
+                    status="starting",
+                    detail=("restarting llama-server. " if was_ready else "")
+                    + (_last_skydive_log_line() or "loading GGUF and mmproj weights"),
+                )
+
+        boot.save()
+        time.sleep(5 if not boot.d["ready"] else 15)
+    return 0
+
+
 # ---------------------------------------------------------------- status / stop
 
 
 def stop() -> None:
-    for name, marker in (("supervisor", SUP_MARK), ("hub", HUB_MARK), ("voice", "sabha/voice_server.py")):
+    for name, marker in (("supervisor", SUP_MARK), ("hub", HUB_MARK), ("voice", "sabha/voice_server.py"), ("skydive", "skydive_serve.sh")):
         pid = find(marker)
         if pid:
             kill_group(pid)
             say(f"stopped the {name}")
+    subprocess.run(["bash", os.path.join(APP, "scripts", "skydive_serve.sh"), "stop"], check=False)
     roles = {"deep", "reader", "s1"} | {f"m{i}" for i in range(3, 10)}
     for s in (read_json(LAYOUT, {}) or {}).get("servers") or []:
         if isinstance(s, dict) and s.get("role"):

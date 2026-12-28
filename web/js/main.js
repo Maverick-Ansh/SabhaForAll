@@ -13,6 +13,7 @@ import { createNirmana } from './nirmana.js';
 import { createDesk } from './desk.js';
 import { createCodex } from './codex.js';
 import { createIra } from './ira.js';
+import { createSkydive } from './skydive.js';
 import { createBattlefield } from './battlefield.js';
 import { createArchive } from './archive.js';
 import { createBoot } from './boot.js';
@@ -47,7 +48,7 @@ let helloHead = 0, helloSeen = false, pongSeen = false, conn = null, gateEl = nu
 initToken();
 
 // ---------- views ----------
-const views = { codex: createCodex(), research: createResearch(), desk: createDesk(), watch: createWatch(), talk: createTalk(), council: createStudy(), nirmana: createNirmana(), ira: createIra(), battlefield: createBattlefield() };
+const views = { codex: createCodex(), research: createResearch(), desk: createDesk(), watch: createWatch(), talk: createTalk(), council: createStudy(), nirmana: createNirmana(), ira: createIra(), skydive: createSkydive(), battlefield: createBattlefield() };
 let topbar = null;
 const archive = createArchive({ onCount: (n) => topbar && topbar.setArchiveCount(n) });
 topbar = createTopbar({
@@ -95,7 +96,7 @@ function setMode(next) {
   inEl.classList.remove('entering'); void inEl.offsetWidth; inEl.classList.add('entering');
   views[mode].setActive(true);
 }
-const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana|ira|battlefield)\b/); return m ? m[1] : null; };
+const modeFromHash = () => { const m = location.hash.match(/^#\/(codex|research|desk|watch|talk|council|nirmana|ira|skydive|battlefield)\b/); return m ? m[1] : null; };
 addEventListener('hashchange', () => {
   const m = modeFromHash();
   if (m === 'desk' && mode === 'desk') views.desk.setActive(true);
@@ -125,7 +126,7 @@ addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
   if (typing(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (document.querySelector('.modal, .drawer, .slideover, .r-sheet')) return;
-  const i = ['1', '2', '3', '4', '5', '6', '7', '8'].indexOf(e.key);
+  const i = ['1', '2', '3', '4', '5', '6', '7', '8', '9'].indexOf(e.key);
   if (i >= 0) { e.preventDefault(); setMode(MODES[i]); }
 });
 
@@ -178,11 +179,13 @@ function startSocket() {
       const prevMax = log.lastSeq();
       helloHead = ev.seq_head || 0;
       if (ev.state) store.reset(ev.state);
+      views.skydive.onReconnect && views.skydive.onReconnect();
       if (first) log.loadHistory(helloHead);
       else if (helloHead - prevMax > 4900) log.loadRange(prevMax, helloHead - 4900).catch(() => {});
     },
     onEvent: (ev) => {
       if (!ev || !ev.type) return;
+      if (ev.type.startsWith('skydive.')) { views.skydive.onEvent(ev); return; }
       if (!pongSeen && ev.type === 'sys.telemetry' && ev.ts) setClockOffset(ev.ts - Date.now() / 1000);
       const live = !ev.seq || ev.seq > helloHead;
       if (ev.seq && !log.ingest(ev)) return; // duplicate

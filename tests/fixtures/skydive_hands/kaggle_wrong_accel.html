@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Sabha Notebook — Kaggle</title></head>
+<body>
+  <header>
+    <button id="btn-run-all" type="button" disabled>Run All</button>
+    <button id="btn-save-run-all" type="button">Save &amp; Run All</button>
+    <button id="btn-start-session" type="button">Start session</button>
+    <button id="btn-session-opts" type="button" aria-label="Session options">Session options</button>
+  </header>
+  <aside id="session-panel" style="display:none;">
+    <h2>Session options</h2>
+    <div>
+      <label for="accel-select">Accelerator</label>
+      <select id="accel-select">
+        <option value="none" selected>None</option>
+        <option value="t4x2">GPU T4 x2</option>
+        <option value="p100">GPU P100</option>
+      </select>
+    </div>
+    <div>
+      <label for="internet-toggle">Internet</label>
+      <input id="internet-toggle" type="checkbox" />
+    </div>
+  </aside>
+  <div id="status">idle</div>
+  <script>
+    window.__events = [];
+    document.getElementById("btn-session-opts").addEventListener("click", () => {
+      document.getElementById("session-panel").style.display = "block";
+      window.__events.push("opened_options");
+    });
+    document.getElementById("accel-select").addEventListener("change", (e) => {
+      window.__events.push("accel:" + e.target.value);
+    });
+    document.getElementById("internet-toggle").addEventListener("change", (e) => {
+      window.__events.push("internet:" + e.target.checked);
+    });
+    document.getElementById("btn-start-session").addEventListener("click", () => {
+      window.__events.push("start_session");
+      setTimeout(() => {
+        document.getElementById("btn-run-all").disabled = false;
+        document.getElementById("status").textContent = "running";
+      }, 150);
+    });
+    document.getElementById("btn-run-all").addEventListener("click", () => {
+      window.__events.push("run_all");
+      fetch("/_launcher_signal?event=run_all&accel=" + encodeURIComponent(document.getElementById("accel-select").value) + "&net=" + encodeURIComponent(document.getElementById("internet-toggle").checked));
+    });
+    document.getElementById("btn-save-run-all").addEventListener("click", () => {
+      window.__events.push("save_and_run_all");
+      fetch("/_launcher_signal?event=save_and_run_all");
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Skydive Test Main</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; }
+    .row { margin: 12px 0; }
+    button, input, select, textarea { font-size: 14px; padding: 6px 10px; }
+    #move-zone { position: relative; height: 120px; border: 1px solid #ccc; margin: 12px 0; }
+    #mover-btn { position: absolute; left: 20px; top: 20px; width: 120px; height: 36px; }
+    #overlay-cover {
+      display: none; position: absolute; left: 0; top: 0; width: 100%; height: 120px;
+      background: rgba(200, 0, 0, 0.8); color: #fff; z-index: 10;
+    }
+    #drag-box {
+      width: 240px; height: 40px; background: #eee; border: 1px solid #666;
+      user-select: none; margin: 12px 0; line-height: 40px; text-align: center;
+    }
+    #tall-spacer { height: 1800px; background: linear-gradient(#f5f5f5, #d0e8ff); margin-top: 24px; }
+    iframe { width: 420px; height: 140px; border: 2px solid #444; display: block; margin: 12px 0; }
+    .composer { border: 1px solid #888; min-height: 40px; padding: 6px; width: 300px; }
+  </style>
+</head>
+<body>
+  <h1>Skydive Browser Test Page</h1>
+
+  <div class="row">
+    <button id="click-btn" type="button">Primary Action</button>
+    <span id="click-count">0</span>
+    <a id="blank-link" href="/second.html" target="_blank">Open Second Tab</a>
+    <a id="same-link" href="/second.html">Go Second</a>
+  </div>
+
+  <div class="row">
+    <label for="unicode-input">Greeting</label>
+    <input id="unicode-input" type="text" placeholder="Type greeting" />
+    <label for="prefilled-input">Prefilled</label>
+    <input id="prefilled-input" type="text" value="Old Content Here" />
+    <label for="secret-input">Secret</label>
+    <input id="secret-input" type="password" value="supersecret" />
+  </div>
+
+  <form id="order-form" class="row">
+    <input id="form-note" type="text" placeholder="Order note" />
+    <button id="form-submit" type="submit">Submit Order</button>
+    <span id="form-status">idle</span>
+  </form>
+
+  <div class="row">
+    <label for="color-select">Color</label>
+    <select id="color-select">
+      <option value="r">Red</option>
+      <option value="g">Green</option>
+      <option value="b">Blue</option>
+    </select>
+    <span id="select-events">none</span>
+  </div>
+
+  <div class="row">
+    <button id="alert-btn" type="button">Trigger Alert</button>
+    <button id="confirm-btn" type="button">Trigger Confirm</button>
+    <span id="dialog-result">none</span>
+  </div>
+
+  <div class="row">
+    <div id="chat-composer" class="composer" contenteditable="true" aria-label="Chat message"></div>
+  </div>
+
+  <div class="row">
+    <button id="delayed-btn" type="button">Show Delayed</button>
+    <span id="delayed-target"></span>
+  </div>
+
+  <div id="move-zone">
+    <button id="mover-btn" type="button">Stable Button</button>
+    <div id="overlay-cover">Covering Modal</div>
+    <span id="mover-clicks">0</span>
+  </div>
+
+  <div id="drag-box">Drag Track</div>
+  <span id="drag-result">none</span>
+
+  <skydive-card id="shadow-host"></skydive-card>
+
+  <iframe id="child-frame" src="/frame.html"></iframe>
+
+  <div id="tall-spacer">Scrollable Content</div>
+  <button id="bottom-btn" type="button">Bottom Target</button>
+
+  <script>
+    let clicks = 0;
+    document.getElementById("click-btn").addEventListener("click", () => {
+      clicks += 1;
+      document.getElementById("click-count").textContent = String(clicks);
+    });
+
+    document.getElementById("order-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      document.getElementById("form-status").textContent =
+        "submitted:" + document.getElementById("form-note").value;
+    });
+
+    const sel = document.getElementById("color-select");
+    const selLog = [];
+    sel.addEventListener("input", () => {
+      selLog.push("input:" + sel.value);
+      document.getElementById("select-events").textContent = selLog.join(",");
+    });
+    sel.addEventListener("change", () => {
+      selLog.push("change:" + sel.value);
+      document.getElementById("select-events").textContent = selLog.join(",");
+    });
+
+    document.getElementById("alert-btn").addEventListener("click", () => {
+      alert("Hello from alert!");
+      document.getElementById("dialog-result").textContent = "alert-closed";
+    });
+
+    document.getElementById("confirm-btn").addEventListener("click", () => {
+      const ok = confirm("Proceed with action?");
+      document.getElementById("dialog-result").textContent = ok ? "confirmed" : "cancelled";
+    });
+
+    document.getElementById("delayed-btn").addEventListener("click", () => {
+      setTimeout(() => {
+        document.getElementById("delayed-target").textContent = "READY_NOW_42";
+      }, 250);
+    });
+
+    let moverClicks = 0;
+    document.getElementById("mover-btn").addEventListener("click", () => {
+      moverClicks += 1;
+      document.getElementById("mover-clicks").textContent = String(moverClicks);
+    });
+
+    const dragBox = document.getElementById("drag-box");
+    let dragStart = null;
+    dragBox.addEventListener("mousedown", (e) => {
+      dragStart = [Math.round(e.clientX), Math.round(e.clientY)];
+    });
+    window.addEventListener("mouseup", (e) => {
+      if (dragStart) {
+        const dx = Math.round(e.clientX - dragStart[0]);
+        document.getElementById("drag-result").textContent = "dragged:" + dx;
+        dragStart = null;
+      }
+    });
+
+    // Open shadow DOM web component (like Colab/Kaggle)
+    class SkydiveCard extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML = `
+          <style>
+            .card { padding: 10px; border: 1px solid #0066cc; margin: 10px 0; }
+            button { padding: 6px 12px; }
+          </style>
+          <div class="card">
+            <button id="shadow-btn" type="button">Shadow Run</button>
+            <input id="shadow-input" type="text" aria-label="Shadow Field" />
+            <span id="shadow-status">idle</span>
+          </div>
+        `;
+        root.getElementById("shadow-btn").addEventListener("click", () => {
+          root.getElementById("shadow-status").textContent = "shadow-clicked";
+        });
+      }
+    }
+    customElements.define("skydive-card", SkydiveCard);
+  </script>
+</body>
+</html>

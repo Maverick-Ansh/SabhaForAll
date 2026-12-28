@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Child Frame</title>
+  <style>
+    body { font-family: sans-serif; margin: 12px; }
+    button { padding: 8px 14px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <button id="frame-btn" type="button">Iframe Action</button>
+  <a id="frame-link" href="/second.html" target="_top">Frame Link</a>
+  <span id="frame-status">frame-idle</span>
+  <script>
+    document.getElementById("frame-btn").addEventListener("click", () => {
+      document.getElementById("frame-status").textContent = "frame-clicked";
+    });
+  </script>
+</body>
+</html>

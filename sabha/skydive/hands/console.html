@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sabha Skydive — Laptop Console</title>
+  <link rel="stylesheet" href="/console.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Sabha Skydive</h1>
+      <span id="pairing-badge" class="badge">checking…</span>
+    </div>
+    <div class="stop-controls">
+      <button id="btn-stop" type="button" class="btn btn-danger">STOP</button>
+      <button id="btn-resume" type="button" class="btn btn-ok hidden">Resume</button>
+    </div>
+  </header>
+
+  <div id="stop-banner" class="banner banner-danger hidden">
+    STOP is latched. All agent actions are blocked until you press Resume on this laptop.
+  </div>
+  <div id="token-banner" class="banner banner-warn hidden">
+    Missing console token. Open the console with <code>python -m sabha.skydive.hands open</code>.
+  </div>
+  <div id="error-banner" class="banner banner-warn hidden"></div>
+
+  <section class="status-grid" aria-label="Connection state">
+    <div class="stat-card">
+      <div class="stat-label">Watcher (ntfy)</div>
+      <div id="st-watcher" class="stat-value">—</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Link Socket</div>
+      <div id="st-link" class="stat-value">—</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">GPU Box</div>
+      <div id="st-box" class="stat-value">—</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Model</div>
+      <div id="st-model" class="stat-value">—</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Agent Chrome</div>
+      <div id="st-chrome" class="stat-value">—</div>
+    </div>
+  </section>
+
+  <main class="layout">
+    <section class="col-left">
+      <div id="approvals-panel" class="card hidden">
+        <h2>Pending Approvals</h2>
+        <div id="approvals-list" class="stack"></div>
+      </div>
+
+      <div id="offers-panel" class="card hidden">
+        <h2>Sabha UI Task Offers</h2>
+        <div id="offers-list" class="stack"></div>
+      </div>
+
+      <div class="card">
+        <h2>Tasks</h2>
+        <form id="task-form" class="row">
+          <input id="task-input" type="text" placeholder="Tell the agent what to do…" autocomplete="off" />
+          <button type="submit" class="btn btn-primary">Send Task</button>
+        </form>
+        <form id="msg-form" class="row">
+          <input id="msg-input" type="text" placeholder="Send follow-up / correction to active task…" autocomplete="off" />
+          <button type="submit" class="btn">Follow-up</button>
+        </form>
+        <div id="tasks-list" class="stack"></div>
+      </div>
+
+      <div class="card">
+        <h2>GPU Box Launcher</h2>
+        <div class="row">
+          <button id="btn-launch" type="button" class="btn btn-primary">Start a GPU box</button>
+          <button id="btn-launch-abort" type="button" class="btn hidden">Abort Launch</button>
+          <span id="launcher-state" class="muted">idle</span>
+        </div>
+        <div id="launcher-detail" class="muted small"></div>
+        <img id="launcher-shot" class="shot hidden" alt="Launcher failure screenshot" />
+      </div>
+
+      <div class="card">
+        <h2>Laptop Settings</h2>
+        <label class="check-row">
+          <input id="chk-accept-ui" type="checkbox" />
+          <span>Accept tasks from the Sabha UI automatically</span>
+        </label>
+        <div class="field">
+          <label for="inp-kaggle-url">Kaggle notebook edit URL</label>
+          <input id="inp-kaggle-url" type="url" placeholder="https://www.kaggle.com/code/user/notebook/edit" />
+        </div>
+        <div class="field">
+          <label for="inp-hub-override">Manual Hub URL override (bare https:// origin)</label>
+          <input id="inp-hub-override" type="url" placeholder="https://example.trycloudflare.com" />
+        </div>
+        <div class="row">
+          <button id="btn-save-settings" type="button" class="btn">Save Settings</button>
+          <span id="pairing-topic" class="muted small"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="col-right">
+      <div class="card">
+        <div class="row between">
+          <h2>Agent Tab Live View</h2>
+          <span id="live-meta" class="muted small">waiting for observation…</span>
+        </div>
+        <div class="live-frame">
+          <img id="live-img" class="shot hidden" alt="Agent browser tab view" />
+          <div id="live-placeholder" class="placeholder">No observation captured yet.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Step &amp; Action Log</h2>
+        <div id="log-list" class="log-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/console.js" defer></script>
+</body>
+</html>
