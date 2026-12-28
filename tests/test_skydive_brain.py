@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -311,3 +312,91 @@ def test_result_text():
     assert B.result_text(NOCHANGE) == "Done: ok. Changed: nothing visible"
     assert B.result_text({"status": "denied", "detail": "click 'Send'"}).startswith("The user did not approve")
     assert B.result_text({"status": "blocked", "detail": "file: is not allowed"}).startswith("Blocked by the safety rules")
+
+
+class HealthModel(FakeModel):
+    """A scripted model whose server reports a health state per check (the last one repeats)."""
+
+    def __init__(self, script, health):
+        super().__init__(script)
+        self.health_script = list(health)
+        self.checks = 0
+
+    async def health(self):
+        self.checks += 1
+        return self.health_script.pop(0) if len(self.health_script) > 1 else self.health_script[0]
+
+
+async def run_with(model, hands=None, wait_s=None, until=("done", "failed", "stopped")):
+    events = []
+    mgr = B.SkydiveManager(lambda t, d: events.append((t, json.loads(json.dumps(d)))), model=model)
+    if wait_s is not None:
+        mgr.model_wait_s = wait_s
+    mgr.set_hands(hands or FakeHands())
+    task = mgr.submit("click Go then tell me")
+    deadline = time.monotonic() + 10  # by the clock: on Windows a sleep under ~16 ms returns at once
+    while task.state not in until and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    await mgr.close()
+    return task, mgr, events
+
+
+def test_a_task_sent_while_the_model_loads_waits_for_it(monkeypatch):
+    monkeypatch.setattr(B, "MODEL_POLL_S", 0.02)
+    hands = FakeHands()
+    model = HealthModel([[call("answer", content="ok")]], ["loading", "loading", "loading", "ready"])
+    task, mgr, events = asyncio.run(run_with(model, hands))
+    assert task.state == "done" and task.answer == "ok"
+    assert [d["state"] for t, d in events if t == "skydive.model"][:2] == ["loading", "ready"]
+    waiting = [d for t, d in events if t == "skydive.task" and d.get("question", "").startswith("Waiting for the model")]
+    assert waiting and waiting[0]["state"] == "running"
+    assert hands.started, "the laptop is asked only after the model is up"
+    assert ("model", {"state": "ready"}) in hands.notes  # the laptop hears the model's state
+    assert mgr.state()["model"]["state"] == "ready"
+
+
+def test_a_model_that_never_loads_fails_the_task_without_asking_the_laptop(monkeypatch):
+    monkeypatch.setattr(B, "MODEL_POLL_S", 0.02)
+    hands = FakeHands()
+    task, _, _ = asyncio.run(run_with(HealthModel([], ["loading"]), hands, wait_s=0.1))
+    assert task.state == "failed" and "did not come up" in task.error
+    assert hands.started == [] and hands.observes == 0
+
+
+def test_a_model_restart_mid_task_waits_then_looks_again(monkeypatch):
+    monkeypatch.setattr(B, "MODEL_POLL_S", 0.02)
+    hands = FakeHands()
+    script = [[call("click", element="Go", x=100, y=100, id=1)], B.ModelError("model server unreachable"),
+              [call("answer", content="done after restart")]]
+    # ready (start), ready (first step), then down/loading after the error, then ready again
+    model = HealthModel(script, ["ready", "ready", "down", "loading", "ready"])
+    task, _, _ = asyncio.run(run_with(model, hands))
+    assert task.state == "done" and task.answer == "done after restart"
+    assert hands.observes == 3  # the look before the failed call is thrown away and taken again
+    last = model.seen[-1]
+    assert sum(1 for m in last if m["role"] == "tool") == 1 and check_tool_pairs(last) is None
+
+
+def test_model_errors_while_the_server_is_up_still_fail():
+    task, _, _ = asyncio.run(run_with(HealthModel([B.ModelError("HTTP 400: bad request")], ["ready"])))
+    assert task.state == "failed" and "bad request" in task.error
+
+
+def test_stop_while_waiting_for_the_model(monkeypatch):
+    monkeypatch.setattr(B, "MODEL_POLL_S", 0.02)
+
+    async def main():
+        mgr = B.SkydiveManager(lambda t, d: None, model=HealthModel([], ["loading"]))
+        mgr.set_hands(FakeHands())
+        task = mgr.submit("anything")
+        await asyncio.sleep(0.3)
+        assert task.state == "running" and task.question.startswith("Waiting for the model")
+        mgr.stop(task.id)
+        deadline = time.monotonic() + 5
+        while task.state != "stopped" and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        await mgr.close()
+        return task
+
+    task = asyncio.run(main())
+    assert task.state == "stopped" and task.error == "stopped by the user"

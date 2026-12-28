@@ -31,6 +31,10 @@ OBSERVE_TIMEOUT_S = 20.0
 ASK_TIMEOUT_S = 30 * 60.0
 REPEAT_WARN, REPEAT_FAIL = 3, 5
 GRANT_TIMEOUT_S = 15 * 60.0  # a task typed in the Sabha UI waits this long for you to accept it on the laptop
+MODEL_WAIT_S = float(os.environ.get("SKYDIVE_MODEL_WAIT_S", str(20 * 60)))  # a task waits this long for a loading model
+MODEL_POLL_S = 3.0  # how often the model's health is checked while it is not ready
+MODEL_WATCH_S = 15.0  # and while it is
+MODEL_RETRIES = 2  # model errors in one task that wait for the server to come back (then look again) before failing
 SHOTS_KEPT = 30
 LOG_KEPT = 300
 
@@ -87,6 +91,19 @@ class ModelClient:
         self.temperature = temperature if temperature is not None else float(os.environ.get("SKYDIVE_TEMPERATURE", "0.8"))
         self.timeout_s = timeout_s
         self._required_ok = True  # flips off if the server rejects tool_choice "required"
+
+    async def health(self, timeout: float = 4.0) -> str:
+        """"ready", "loading" (llama-server answers 503 while it loads the weights) or "down" (nothing answers)."""
+        root = self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
+                async with s.get(f"{root}/health", headers=headers) as r:
+                    if r.status == 503:
+                        return "loading"
+                    return "down" if r.status >= 500 else "ready"  # a server without /health (404) is taken as ready
+        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, OSError):
+            return "down"
 
     async def chat(self, messages: list[dict], tools: list[dict]) -> Reply:
         body = {"model": self.model, "messages": messages, "tools": tools, "parallel_tool_calls": False,
@@ -207,6 +224,9 @@ class SkydiveManager:
         self._n = 0
         self._new_id = new_id or self._seq_id
         self.hands_wait_s = 120.0  # how long a task waits for the laptop to (re)connect before it fails
+        self.model_wait_s = MODEL_WAIT_S
+        self.model_state = "unknown"  # ready | loading | down, from the model server's /health (watch_model)
+        self._model_watch: asyncio.Task | None = None
 
     def _seq_id(self, prefix: str) -> str:
         self._n += 1
@@ -219,10 +239,10 @@ class SkydiveManager:
             self._worker = asyncio.get_running_loop().create_task(self._work(), name="skydive-worker")
 
     async def close(self) -> None:
-        for t in (self._run_future, self._worker):
+        for t in (self._run_future, self._worker, self._model_watch):
             if t and not t.done():
                 t.cancel()
-        for t in (self._run_future, self._worker):
+        for t in (self._run_future, self._worker, self._model_watch):
             if t:
                 try:
                     await t
@@ -233,6 +253,60 @@ class SkydiveManager:
         self.hands = hands
         self.emit("skydive.link", {"connected": bool(hands and hands.connected)})
         self._wake.set()
+        if hands and hands.connected:
+            self.watch_model()
+            if self.model_state != "unknown":  # a new session hears the model's state at once, not at the next change
+                asyncio.get_running_loop().create_task(self._notify_model(hands, self.model_state))
+
+    # -------------------------------------------------- the model's health
+
+    def watch_model(self) -> None:
+        """Keep model_state current (and tell the UI and the laptop when it changes). Safe to call often."""
+        if self._model_watch is None or self._model_watch.done():
+            self._model_watch = asyncio.get_running_loop().create_task(self._watch_model(), name="skydive-model")
+
+    async def _watch_model(self) -> None:
+        while True:
+            state = await self.model_health()
+            await asyncio.sleep(MODEL_WATCH_S if state == "ready" else MODEL_POLL_S)
+
+    async def model_health(self) -> str:
+        probe = getattr(self.model, "health", None)  # a model object without one (tests, a custom client) is ready
+        try:
+            state = await probe() if probe else "ready"
+        except Exception:
+            state = "down"
+        if state != self.model_state:
+            self.model_state = state
+            self.emit("skydive.model", {"state": state})
+            hands = self.hands
+            if hands and hands.connected:
+                asyncio.get_running_loop().create_task(self._notify_model(hands, state))
+        return state
+
+    async def _notify_model(self, hands: Hands, state: str) -> None:
+        try:
+            await hands.notify("model", {"state": state})
+        except Exception:
+            pass
+
+    async def _wait_model(self, task: Task) -> bool:
+        """Wait (up to model_wait_s) while the model server loads or restarts. False if it never comes up."""
+        if await self.model_health() == "ready":
+            return True
+        deadline = time.monotonic() + self.model_wait_s
+        task.question = "Waiting for the model to finish loading on the box"
+        self._publish(task)
+        while await self.model_health() != "ready":
+            if task.stop_requested:
+                raise asyncio.CancelledError()
+            if time.monotonic() > deadline:
+                task.question = ""
+                return False
+            await asyncio.sleep(MODEL_POLL_S)
+        task.question = ""
+        self._publish(task)
+        return True
 
     # -------------------------------------------------- user side
 
@@ -292,7 +366,8 @@ class SkydiveManager:
     def state(self) -> dict:
         return {"connected": bool(self.hands and self.hands.connected),
                 "running": self._running.id if self._running else None,
-                "model": {"base_url": self.model.base_url, "name": self.model.model, "think": self.model.think},
+                "model": {"base_url": self.model.base_url, "name": self.model.model, "think": self.model.think,
+                          "state": self.model_state},
                 "tasks": [t.public() for t in reversed(self.tasks.values())][:50]}
 
     # -------------------------------------------------- internals
@@ -398,6 +473,9 @@ class SkydiveManager:
     async def _run(self, task: Task) -> None:
         task.state, task.started = "running", time.time()
         self._publish(task)
+        if not await self._wait_model(task):  # a task sent while the box is still loading the model waits for it
+            return self._finish(task, "failed", error=f"the model did not come up on the box within "
+                                                      f"{self.model_wait_s / 60:.0f} minutes")
         try:
             hands = await self._wait_hands(task)
             task.question = "Waiting for you to accept this task on the laptop" if task.source != "console" else ""
@@ -415,6 +493,7 @@ class SkydiveManager:
         nudges = 0
         last_key, stuck = "", 0
         note = ""
+        model_waits = 0
         while True:
             if task.stop_requested:
                 raise asyncio.CancelledError()
@@ -450,6 +529,13 @@ class SkydiveManager:
             try:
                 reply = await self.model.chat(P.trim(history), A.TOOLS)
             except ModelError as e:
+                if model_waits < MODEL_RETRIES and await self.model_health() != "ready":
+                    # The server is loading or restarting (the box supervisor brings it back): wait for it, then
+                    # look again, since the screen may have changed meanwhile.
+                    model_waits += 1
+                    history.pop()
+                    if await self._wait_model(task):
+                        continue
                 return self._finish(task, "failed", error=str(e))
             if task.inbox:  # the user corrected the task while the model was thinking: that reply is out of date
                 history.pop()  # drop the observation too; a fresh one follows the correction

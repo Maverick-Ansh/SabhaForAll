@@ -339,6 +339,7 @@ def add_routes(r, hub_of, body_of) -> None:
 
     async def state(request):
         s = sk(request)
+        s.manager.watch_model()
         link = s.link.public()
         return web.json_response({**s.manager.state(), "link": link, "approvals": link["approvals"]})
 

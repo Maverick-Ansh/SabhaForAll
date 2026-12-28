@@ -152,6 +152,7 @@ Requests carry `"id"` (string); the answer to a request has `"re": <id>`.
 | hub | `task.end` | `{"task":<id>,"state":"done"|"failed"|"stopped"}` | none (the hands drop the grant) |
 | hub | `stop` | `{"task":<id or null>}` (STOP pressed in the Sabha UI; with an id: "stop this task") | `stop.ack` |
 | hub | `task.update` | `{"task":{…public task…}}` | none |
+| hub | `model` | `{"state":"ready"|"loading"|"down"}`, sent on connect and whenever it changes | none |
 | hands | `task.grant` | `{"re":…,"task":<id>,"granted":bool,"reason":"…"}` | none |
 | hands | `user.task` | `{"text":"…","client_id":"<random>"}` | none (the hub answers with `task.start`) |
 | hands | `user.message` | `{"task":<id or null>,"text":"…"}` | none |
@@ -363,11 +364,18 @@ screenshot thumbnails) in its data dir like every other Sabha run.
      `"[user, now] …"` and the current plan is dropped.
   5. `answer`: accepted only if an observation was taken after the last action; otherwise the hub observes
      once more and asks the model to confirm. `ask_user`: the task waits for the next `user.message`.
+  6. The model's health: the hub checks `GET /health` on the model server (llama-server answers 503 while it
+     loads the weights). A task sent while the model is loading waits for it (up to `SKYDIVE_MODEL_WAIT_S`,
+     20 min) before the laptop is asked, with the question "Waiting for the model to finish loading on the box".
+     A model error mid-task while the server is down or loading (the supervisor restarting it) waits the same
+     way, then observes again; at most 2 such waits per task. A model error while the server is up fails the task.
 - Events on the Sabha bus (so the UI sees them over `/ws`): `skydive.link` (connected/disconnected),
+  `skydive.model` (`{state}`: ready, loading or down),
   `skydive.task` (public task), `skydive.step` (`{task, n, thought, action, result, shot_id}`),
   `skydive.approval` (`{id, task, reason, target, url, expires, status:"pending"}`, then the same with
   `status:"done"` and `decision`). All are live only (not stored in the event log); the UI reloads from REST.
-- REST (Sabha token): `GET /api/skydive/state` (`connected`, `running`, `model`, `tasks`, `approvals`, `link`),
+- REST (Sabha token): `GET /api/skydive/state` (`connected`, `running`, `model` with its `state`, `tasks`,
+  `approvals`, `link`),
   `POST /api/skydive/tasks {text}`, `GET /api/skydive/tasks/{id}` (the task and its step `log`, memory only),
   `POST /api/skydive/tasks/{id}/message {text}`, `POST /api/skydive/tasks/{id}/stop`, `POST /api/skydive/stop`,
   `GET /api/skydive/shots/{shot_id}.jpg` (the last 30 screenshots, memory only). There is no approval route:

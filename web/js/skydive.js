@@ -512,7 +512,8 @@ export function createSkydive() {
     linkHint.hidden = connected;
     if (modelInfo && modelInfo.name) {
       modelChip.hidden = false;
-      setText(modelChip, modelInfo.name);
+      const loading = modelInfo.state === 'loading' || modelInfo.state === 'down';
+      setText(modelChip, loading ? `${modelInfo.name} (${modelInfo.state === 'down' ? 'not running' : 'loading'})` : modelInfo.name);
       modelChip.title = modelInfo.base_url || modelInfo.name;
     } else {
       modelChip.hidden = true;
@@ -711,6 +712,12 @@ export function createSkydive() {
     if (ev.type === 'skydive.link') {
       linkGen++;
       connected = Boolean(d.connected);
+      paintHeader();
+      return;
+    }
+
+    if (ev.type === 'skydive.model') {
+      if (modelInfo) modelInfo = { ...modelInfo, state: d.state || '' };
       paintHeader();
       return;
     }

@@ -255,7 +255,9 @@ class HandsDaemon:
             )
 
         self.launcher: Any | None = None  # Attached by CLI/caller (KaggleLauncher)
-        self.model_state: str = "unknown"  # unknown | ready | running | error
+        self.model_state: str = "unknown"  # unknown | ready | loading | down | running (what the console shows)
+        self._hub_model: str = ""  # the model's state as the hub last reported it ("model" frames)
+        self._task_running = False
 
         self._pending_client_ids: set[str] = set()
         self._grants: dict[str, _TaskGrant] = {}
@@ -363,13 +365,12 @@ class HandsDaemon:
         self.state.last_boot = boot_id
         self.state.last_ts = time.time()
         self.state.save()
-        if self.model_state == "unknown":
-            self.model_state = "ready"
         self.send_status()
         self._broadcast("state", self.public_state())
 
     def _on_link_disconnected(self, _reason: str) -> None:
         self.model_state = "unknown"
+        self._hub_model, self._task_running = "", False
         # Invalidate pending UI offers on disconnect (hub will not wait for stale session).
         for off in list(self._pending_offers.values()):
             if not off.future.done():
@@ -594,6 +595,12 @@ class HandsDaemon:
             self._spawn(self._handle_hub_stop(frame), name=f"hub-stop-{req_id}")
         elif ftype == "task.update":
             self._handle_task_update(frame)
+        elif ftype == "model":
+            st = str(frame.get("state") or "")
+            if st in ("ready", "loading", "down"):
+                self._hub_model = st
+                self._show_model()
+                self._broadcast("state", self.public_state())
         elif ftype == "error":
             log.warning("hub error frame: %s", frame.get("error"))
         else:
@@ -714,10 +721,16 @@ class HandsDaemon:
         self._record_task(dict(task_obj))
         st = str(task_obj.get("state") or "")
         if st == "running":
-            self.model_state = "running"
+            self._task_running = True
         elif st in ("done", "failed", "stopped", "waiting_user"):
-            self.model_state = "ready"
+            self._task_running = False
+        self._show_model()
         self._broadcast("task.update", dict(task_obj))
+
+    def _show_model(self) -> None:
+        """The console's model line: the hub's report, or "running" while a task runs on a model that is up."""
+        hub = self._hub_model or "unknown"
+        self.model_state = "running" if self._task_running and hub in ("ready", "unknown") else hub
 
     def _record_task(self, task_obj: dict[str, Any]) -> None:
         tid = str(task_obj.get("id") or "")

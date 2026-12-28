@@ -526,3 +526,42 @@ def test_stop_cancels_slow_act_persists_across_restart_and_redacts_logs(tmp_path
             await hub.close()
 
     asyncio.run(run())
+
+
+def test_model_state_comes_from_the_hub_not_from_connecting(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY, boot_id="boot-model")
+        await hub.start()
+        daemon = _make_daemon(tmp_path, hub.origin)
+
+        async def settle(want: str) -> None:
+            for _ in range(200):
+                if daemon.model_state == want:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"model_state {daemon.model_state!r}, wanted {want!r}")
+
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+            assert daemon.model_state == "unknown"  # connected is not the same as the model being ready
+            await hub.send({"t": "model", "state": "loading"})
+            await settle("loading")
+            task = {"id": "t_m", "text": "x", "state": "running"}
+            await hub.send({"t": "task.update", "task": task})
+            await asyncio.sleep(0.1)
+            assert daemon.model_state == "loading"  # a task waiting for the model is not shown as running
+            await hub.send({"t": "model", "state": "ready"})
+            await settle("running")
+            await hub.send({"t": "task.update", "task": {**task, "state": "done"}})
+            await settle("ready")
+            await hub.send({"t": "model", "state": "bogus"})
+            await asyncio.sleep(0.1)
+            assert daemon.model_state == "ready"
+            assert daemon.public_state()["connection"]["model"] == "ready"
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
