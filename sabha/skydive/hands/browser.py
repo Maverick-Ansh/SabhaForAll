@@ -419,9 +419,13 @@ class AgentBrowser:
         waiting: bool,
         ready_ev: asyncio.Event,
     ) -> None:
+        documents = target_type in ("page", "iframe")
+        guarded = not documents  # workers and the like load no documents: nothing to guard
+        cancelled = False
         try:
-            if target_type in ("page", "iframe"):
+            if documents:
                 await self._install_fetch_guard(session, target_id)
+                guarded = True
                 try:
                     await session.send(
                         "Target.setAutoAttach",
@@ -436,11 +440,24 @@ class AgentBrowser:
                     await session.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=5.0)
                 except CDPError:
                     pass
-        except (CDPError, asyncio.CancelledError):
-            pass
+        except CDPError as e:
+            if documents and not guarded:
+                log.warning("Skydive network guard did not install on %s %s: %s", target_type, target_id[:12], e)
+        except asyncio.CancelledError:
+            cancelled = True
         finally:
             ready_ev.set()
-            if waiting:
+            if not guarded or cancelled:
+                # Fail closed: a page or frame without its network guard never runs. A paused frame stays paused
+                # (it never loads); a page is closed.
+                if documents and not guarded and not cancelled:
+                    self._blocked_requests.append(("", f"{target_type} closed: its network guard did not install"))
+                    if target_type == "page" and self._cdp is not None:
+                        try:
+                            await self._cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=5.0)
+                        except CDPError:
+                            pass
+            elif waiting:
                 try:
                     await session.send("Runtime.runIfWaitingForDebugger", timeout=5.0)
                 except CDPError:
@@ -451,17 +468,21 @@ class AgentBrowser:
         sid = session.session_id
         if sid in self._guarded_sessions:
             return
-        self._guarded_sessions.add(sid)
         unsub = session.on(
             "Fetch.requestPaused",
             lambda p: self._on_fetch_request_paused(session, target_id, p),
         )
+        try:
+            await session.send(
+                "Fetch.enable",
+                {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]},
+                timeout=10.0,
+            )
+        except BaseException:
+            unsub()  # not guarded: the next attempt (or _configure_tab) must install it again, not skip it
+            raise
         self._session_unsubs.setdefault(sid, []).append(unsub)
-        await session.send(
-            "Fetch.enable",
-            {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]},
-            timeout=10.0,
-        )
+        self._guarded_sessions.add(sid)  # only once interception is really on
 
     async def _on_fetch_request_paused(
         self,

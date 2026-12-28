@@ -736,3 +736,68 @@ def test_target_blank_gets_exact_t2_on_fresh_browser(tmp_path: Path):
             await runner.cleanup()
 
     asyncio.run(run())
+
+
+class _GuardSession:
+    """A CDP session whose Fetch.enable can be made to fail."""
+
+    def __init__(self, fail_fetch: bool) -> None:
+        self.session_id = "S1"
+        self.fail_fetch = fail_fetch
+        self.sent: list[str] = []
+        self.listeners = 0
+
+    def on(self, _event: str, _cb: Any):
+        self.listeners += 1
+
+        def unsub() -> None:
+            self.listeners -= 1
+
+        return unsub
+
+    async def send(self, method: str, params: Any = None, timeout: float | None = None) -> dict:
+        self.sent.append(method)
+        if method == "Fetch.enable" and self.fail_fetch:
+            raise CDPTimeoutError("CDP command Fetch.enable timed out after 10.0s")
+        return {}
+
+
+class _GuardBrowserCDP:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, Any]] = []
+
+    async def send(self, method: str, params: Any = None, timeout: float | None = None) -> dict:
+        self.sent.append((method, params))
+        return {}
+
+
+@pytest.mark.parametrize("target_type", ["page", "iframe"])
+def test_a_target_whose_network_guard_fails_never_runs(tmp_path: Path, target_type: str):
+    browser = AgentBrowser(profile_dir=tmp_path / "agent")
+    browser._cdp = _GuardBrowserCDP()  # type: ignore[assignment]
+    session, ready = _GuardSession(fail_fetch=True), asyncio.Event()
+    asyncio.run(browser._setup_attached_session(session, "TGT1", target_type, True, ready))  # type: ignore[arg-type]
+    assert ready.is_set()
+    assert "Runtime.runIfWaitingForDebugger" not in session.sent  # it stays paused: it never loads unguarded
+    assert "S1" not in browser._guarded_sessions and session.listeners == 0
+    closed = ("Target.closeTarget", {"targetId": "TGT1"}) in browser._cdp.sent  # type: ignore[attr-defined]
+    assert closed == (target_type == "page")  # a page is closed; a frame just never resumes
+    assert browser.blocked_requests and "network guard did not install" in browser.blocked_requests[-1][1]
+
+
+def test_a_guarded_target_resumes_and_a_failed_guard_is_retried(tmp_path: Path):
+    browser = AgentBrowser(profile_dir=tmp_path / "agent")
+    browser._cdp = _GuardBrowserCDP()  # type: ignore[assignment]
+    session, ready = _GuardSession(fail_fetch=False), asyncio.Event()
+    asyncio.run(browser._setup_attached_session(session, "TGT2", "page", True, ready))  # type: ignore[arg-type]
+    assert session.sent[0] == "Fetch.enable" and session.sent[-1] == "Runtime.runIfWaitingForDebugger"
+    assert "S1" in browser._guarded_sessions and browser._cdp.sent == []  # type: ignore[attr-defined]
+
+    # A session whose first attempt failed is not marked guarded, so _configure_tab's install tries again.
+    retry = _GuardSession(fail_fetch=True)
+    browser2 = AgentBrowser(profile_dir=tmp_path / "agent2")
+    with pytest.raises(CDPTimeoutError):
+        asyncio.run(browser2._install_fetch_guard(retry, "TGT3"))  # type: ignore[arg-type]
+    retry.fail_fetch = False
+    asyncio.run(browser2._install_fetch_guard(retry, "TGT3"))  # type: ignore[arg-type]
+    assert retry.sent.count("Fetch.enable") == 2 and "S1" in browser2._guarded_sessions
