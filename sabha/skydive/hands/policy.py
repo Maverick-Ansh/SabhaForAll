@@ -401,6 +401,230 @@ DEFAULT_RISKY_WORDS: tuple[str, ...] = (
 # Word-char class that keeps Latin/Unicode letters & digits AND Devanagari combining marks together.
 _WORD_CHAR = r"[\w\u0900-\u097f]"
 
+
+# ------------------------------------------------------------------ Google account & app rules
+
+GOOGLE_ACCOUNT_HOSTS: frozenset[str] = frozenset(
+    {
+        "myaccount.google.com",
+        "accounts.google.com",
+        "passwords.google.com",
+        "pay.google.com",
+        "payments.google.com",
+        "admin.google.com",
+        "takeout.google.com",
+        "security.google.com",
+    }
+)
+
+GOOGLE_ACCOUNT_REFUSAL_REASON = (
+    "Google account pages are off-limits; if the Google session expired, the person must sign in "
+    "again on the laptop with `python -m sabha.skydive.hands login agent --url https://accounts.google.com/`."
+)
+
+GOOGLE_GMAIL_HOSTS: frozenset[str] = frozenset({"mail.google.com"})
+GOOGLE_GMAIL_REFUSAL_REASON = (
+    'Gmail (mail.google.com) is off by default; set "allow_gmail": true in policy.json to allow it'
+)
+
+
+@dataclass(frozen=True)
+class GoogleAppRule:
+    """Table-driven approval rules for one Google web app."""
+
+    name: str
+    hosts: frozenset[str]
+    ask_words: tuple[str, ...] = ()
+    ask_word_reason: str = "{app}: '{word}' changes your data"
+    ask_on_drag: str = ""
+    ask_on_type_submit: str = ""
+    ask_keys: frozenset[str] = frozenset()
+    ask_key_reason: str = "{app}: pressing {key} can modify your data"
+    ask_single_alnum_outside_text: str = ""
+    settings_path_fragments: tuple[str, ...] = ()
+    settings_actions: frozenset[str] = frozenset()
+    settings_reason: str = "{app}: settings pages control sharing and account options"
+
+
+GOOGLE_CALENDAR_ASK_WORDS: tuple[str, ...] = (
+    "Save",
+    "Delete",
+    "Remove",
+    "Trash",
+    "Send",
+    "Invite",
+    "Add guests",
+    "Yes",
+    "No",
+    "Maybe",
+    "RSVP",
+    "Restore",
+    "Book",
+    "Publish",
+    "Share",
+    "Change owner",
+    "Unsubscribe",
+    "Duplicate",
+    "Accept",
+    "Decline",
+)
+
+GOOGLE_APP_RULES: tuple[GoogleAppRule, ...] = (
+    GoogleAppRule(
+        name="Google Calendar",
+        hosts=frozenset({"calendar.google.com"}),
+        ask_words=GOOGLE_CALENDAR_ASK_WORDS,
+        ask_word_reason="{app}: '{word}' changes your calendar",
+        ask_on_drag="Google Calendar: dragging moves or resizes events on your calendar",
+        ask_on_type_submit="Google Calendar: submitting text saves or creates an event on your calendar",
+        ask_keys=frozenset({"enter", "return", "delete", "backspace"}),
+        ask_key_reason="Google Calendar: pressing {key} can create, save, or delete events on your calendar",
+        ask_single_alnum_outside_text=(
+            "Google Calendar: shortcut '{key}' can create or modify events on your calendar"
+        ),
+        settings_path_fragments=("/settings",),
+        settings_actions=frozenset({"click", "press", "type", "select"}),
+        settings_reason="Google Calendar: settings pages control calendar and sharing settings",
+    ),
+)
+
+_NON_TEXT_INPUT_TYPES: frozenset[str] = frozenset(
+    {"button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "hidden", "image"}
+)
+_TEXT_FIELD_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "combobox", "spinbutton"})
+
+
+def _compile_word_patterns(phrases: Iterable[str]) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    seen: set[str] = set()
+    for phrase in phrases:
+        label = phrase.strip()
+        low = label.lower()
+        if not low or low in seen:
+            continue
+        seen.add(low)
+        escaped = r"\s+".join(re.escape(tok) for tok in label.split())
+        rx = re.compile(rf"(?<!{_WORD_CHAR}){escaped}(?!{_WORD_CHAR})", re.IGNORECASE | re.UNICODE)
+        compiled.append((label, rx))
+    return tuple(compiled)
+
+
+_GOOGLE_APP_WORD_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    rule.name: _compile_word_patterns(rule.ask_words) for rule in GOOGLE_APP_RULES
+}
+
+
+def _match_google_app_rule(domain: str) -> GoogleAppRule | None:
+    if not domain:
+        return None
+    for rule in GOOGLE_APP_RULES:
+        if _match_domain(domain, rule.hosts) is not None:
+            return rule
+    return None
+
+
+def _is_text_field(target: dict[str, Any] | None, res: dict[str, Any] | None = None) -> bool:
+    if not isinstance(target, dict) or not target:
+        return False
+    tag = str(target.get("tag") or "").lower()
+    inp_type = str(target.get("type") or "").lower()
+    role = str(target.get("role") or "").lower()
+    if tag == "textarea":
+        return True
+    if tag == "input" and inp_type not in _NON_TEXT_INPUT_TYPES:
+        return True
+    if role in _TEXT_FIELD_ROLES:
+        return True
+    if target.get("in_composer") or (isinstance(res, dict) and res.get("in_composer")):
+        return True
+    if target.get("contenteditable") or target.get("is_contenteditable"):
+        return True
+    return False
+
+
+def _match_google_app_words(rule: GoogleAppRule, target: dict[str, Any]) -> str | None:
+    patterns = _GOOGLE_APP_WORD_PATTERNS.get(rule.name, ())
+    if not patterns or not target:
+        return None
+    for key in ("name", "text", "aria-label", "aria_label"):
+        val = target.get(key)
+        if isinstance(val, str) and val:
+            for label, rx in patterns:
+                if rx.search(val):
+                    return label
+    return None
+
+
+def _classify_google_app(
+    kind: str,
+    action: dict[str, Any],
+    res: dict[str, Any],
+    target: dict[str, Any],
+    page_url: str,
+    page_domain: str,
+) -> Decision | None:
+    rule = _match_google_app_rule(page_domain)
+    if rule is None:
+        return None
+
+    page_path = ""
+    if page_url:
+        try:
+            page_path = (urlsplit(page_url).path or "").lower()
+        except ValueError:
+            page_path = ""
+
+    if (
+        rule.settings_path_fragments
+        and kind in rule.settings_actions
+        and any(frag in page_path for frag in rule.settings_path_fragments)
+    ):
+        return Decision("ask", rule.settings_reason)
+
+    if kind == "drag":
+        if rule.ask_on_drag:
+            return Decision("ask", rule.ask_on_drag)
+        return None
+
+    if kind == "type":
+        if action.get("submit") and rule.ask_on_type_submit:
+            return Decision("ask", rule.ask_on_type_submit)
+        return None
+
+    if kind == "click":
+        word = _match_google_app_words(rule, target)
+        if word:
+            return Decision("ask", rule.ask_word_reason.format(app=rule.name, word=word))
+        return None
+
+    if kind == "press":
+        keys = str(action.get("keys") or "").strip()
+        parts = [p.strip() for p in keys.split("+") if p.strip()]
+        if not parts:
+            return None
+        main = parts[-1]
+        main_low = main.lower()
+        mods = {p.lower() for p in parts[:-1]}
+
+        if main_low in ("enter", "return"):
+            word = _match_google_app_words(rule, target)
+            if word:
+                return Decision("ask", rule.ask_word_reason.format(app=rule.name, word=word))
+
+        if main_low in rule.ask_keys:
+            return Decision("ask", rule.ask_key_reason.format(app=rule.name, key=keys))
+
+        if (
+            rule.ask_single_alnum_outside_text
+            and len(main) == 1
+            and main.isalnum()
+            and not (mods - {"shift"})
+            and not _is_text_field(target, res)
+        ):
+            return Decision("ask", rule.ask_single_alnum_outside_text.format(app=rule.name, key=keys))
+
+    return None
+
 _SENSITIVE_AUTOCOMPLETE_EXACT = frozenset(
     {
         "one-time-code",
@@ -620,6 +844,8 @@ def url_allowed(
     *,
     deny_domains: Iterable[str] = (),
     allow_origins: Collection[str] = (),
+    is_main_frame: bool = True,
+    allow_gmail: bool = False,
 ) -> tuple[bool, str]:
     """Hard URL check (SKYDIVE.md 5.1).
 
@@ -705,6 +931,13 @@ def url_allowed(
     denied = _match_domain(bare_host, deny_domains)
     if denied:
         return False, f"domain {bare_host!r} is in deny list ({denied})"
+
+    # Google account pages & Gmail off-by-default (top-level / main frame only so cookie-rotation iframes work).
+    if is_main_frame:
+        if _match_domain(bare_host, GOOGLE_ACCOUNT_HOSTS) is not None:
+            return False, GOOGLE_ACCOUNT_REFUSAL_REASON
+        if not allow_gmail and _match_domain(bare_host, GOOGLE_GMAIL_HOSTS) is not None:
+            return False, GOOGLE_GMAIL_REFUSAL_REASON
 
     return True, ""
 
@@ -825,6 +1058,7 @@ class Policy:
         max_actions_per_task: int = 150,
         max_task_minutes: float = 90.0,
         max_identical_actions: int = 3,
+        allow_gmail: bool = False,
         stopped: bool = False,
         path: Path | None = None,
     ) -> None:
@@ -835,6 +1069,7 @@ class Policy:
         self.max_actions_per_task = int(max_actions_per_task)
         self.max_task_minutes = float(max_task_minutes)
         self.max_identical_actions = int(max_identical_actions)
+        self.allow_gmail = bool(allow_gmail)
         self.stopped = bool(stopped)
         self._risky_patterns: list[tuple[str, re.Pattern[str]]] = []
         self._compile_risky_words()
@@ -861,6 +1096,7 @@ class Policy:
             "max_actions_per_task": self.max_actions_per_task,
             "max_task_minutes": self.max_task_minutes,
             "max_identical_actions": self.max_identical_actions,
+            "allow_gmail": self.allow_gmail,
         }
 
     def save(self, path: Path | None = None) -> None:
@@ -895,6 +1131,7 @@ class Policy:
             max_actions_per_task=max_actions,
             max_task_minutes=max_minutes,
             max_identical_actions=int(raw.get("max_identical_actions", 3)),
+            allow_gmail=bool(raw.get("allow_gmail", False)),
             stopped=stopped,
             path=target,
         )
@@ -905,8 +1142,15 @@ class Policy:
         url: str,
         *,
         allow_origins: Collection[str] = (),
+        is_main_frame: bool = True,
     ) -> tuple[bool, str]:
-        return url_allowed(url, deny_domains=self.deny_domains, allow_origins=allow_origins)
+        return url_allowed(
+            url,
+            deny_domains=self.deny_domains,
+            allow_origins=allow_origins,
+            is_main_frame=is_main_frame,
+            allow_gmail=self.allow_gmail,
+        )
 
     def match_risky_word(self, text: str | None) -> str | None:
         if not text:
@@ -1016,14 +1260,21 @@ class Policy:
             if tok_kind:
                 return Decision("ask", f"text looks like a {tok_kind}")
 
+            google_dec = _classify_google_app(kind, action, res, target, page_url, page_domain)
+            if google_dec is not None:
+                return google_dec
+
             if action.get("submit"):
                 submit_dec = self._classify_enter_or_submit(res, target, page_url, page_domain, explicit_submit=True)
                 if submit_dec is not None:
                     return submit_dec
             return Decision("allow", "")
 
-        # 5. Pressing Enter/Return: check composer, target text, and form submit button.
+        # 5. Pressing keys: Google app rules, then Enter/Return composer/target/submit checks.
         if kind == "press":
+            google_dec = _classify_google_app(kind, action, res, target, page_url, page_domain)
+            if google_dec is not None:
+                return google_dec
             keys = str(action.get("keys") or "")
             if _is_enter_combo(keys):
                 submit_dec = self._classify_enter_or_submit(res, target, page_url, page_domain, explicit_submit=False)
@@ -1031,7 +1282,7 @@ class Policy:
                     return submit_dec
             return Decision("allow", "")
 
-        # 6. Click: check executable href, sensitive link destination, and risky words on target.
+        # 6. Click: check executable href, sensitive link destination, Google app rules, and risky words on target.
         if kind == "click":
             href = str(target.get("href") or "")
             if href:
@@ -1057,10 +1308,19 @@ class Policy:
                         ):
                             return Decision("ask", f"first navigation to sensitive domain '{href_host}'")
 
+            google_dec = _classify_google_app(kind, action, res, target, page_url, page_domain)
+            if google_dec is not None:
+                return google_dec
+
             matched = self._match_target_risky_words(target)
             if matched:
                 return Decision("ask", f"risky word '{matched}'")
             return Decision("allow", "")
+
+        # 7. Other actions with Google app rules (e.g. drag on Google Calendar, select on settings).
+        google_dec = _classify_google_app(kind, action, res, target, page_url, page_domain)
+        if google_dec is not None:
+            return google_dec
 
         return Decision("allow", "")
 

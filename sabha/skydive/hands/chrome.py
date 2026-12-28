@@ -116,6 +116,7 @@ def build_chrome_args(
         "--disable-renderer-backgrounding",
         "--disable-gpu",
         "--deny-permission-prompts",
+        "--hide-crash-restore-bubble",  # a hard stop must not leave a "Restore pages?" bubble over the page
         f"--window-size={w},{h}",
     ]
     if mode == "headless":

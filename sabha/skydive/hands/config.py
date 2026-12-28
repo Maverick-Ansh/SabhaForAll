@@ -19,6 +19,7 @@ import base64
 import ctypes
 import ctypes.wintypes
 import json
+import math
 import os
 import secrets
 import sys
@@ -34,6 +35,9 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x1
 DEFAULT_CONSOLE_PORT = 47900
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_DOWNLOAD_MAX_MB = 1024
+DEFAULT_SETTLE_QUIET_S = 0.6
+DEFAULT_SETTLE_CAP_S = 4.0
+DEFAULT_MIN_ACTION_GAP_S = 1.2
 MAX_USED_CLIENT_IDS = 500
 
 
@@ -185,6 +189,18 @@ def read_json_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _parse_nonneg_float(raw_val: Any, default: float) -> float:
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    try:
+        val = float(raw_val)
+        if math.isnan(val) or math.isinf(val) or val < 0.0:
+            return default
+        return val
+    except (TypeError, ValueError):
+        return default
+
+
 # ------------------------------------------------------------------ HandsConfig & HandsState
 
 
@@ -203,6 +219,9 @@ class HandsConfig:
     kaggle_notebook_url: str = ""
     show_actions: bool = True
     download_max_mb: int | float = DEFAULT_DOWNLOAD_MAX_MB
+    settle_quiet_s: float = DEFAULT_SETTLE_QUIET_S
+    settle_cap_s: float = DEFAULT_SETTLE_CAP_S
+    min_action_gap_s: float = DEFAULT_MIN_ACTION_GAP_S
 
     @property
     def config_path(self) -> Path:
@@ -256,6 +275,9 @@ class HandsConfig:
             "kaggle_notebook_url": self.kaggle_notebook_url,
             "show_actions": self.show_actions,
             "download_max_mb": self.download_max_mb,
+            "settle_quiet_s": self.settle_quiet_s,
+            "settle_cap_s": self.settle_cap_s,
+            "min_action_gap_s": self.min_action_gap_s,
         }
 
     def save(self) -> None:
@@ -316,6 +338,9 @@ class HandsConfig:
             kaggle_notebook_url=str(raw.get("kaggle_notebook_url") or "").strip(),
             show_actions=bool(raw.get("show_actions", True)),
             download_max_mb=download_max_mb,
+            settle_quiet_s=_parse_nonneg_float(raw.get("settle_quiet_s"), DEFAULT_SETTLE_QUIET_S),
+            settle_cap_s=_parse_nonneg_float(raw.get("settle_cap_s"), DEFAULT_SETTLE_CAP_S),
+            min_action_gap_s=_parse_nonneg_float(raw.get("min_action_gap_s"), DEFAULT_MIN_ACTION_GAP_S),
         )
         if create and need_save:
             cfg.save()

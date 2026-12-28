@@ -256,6 +256,15 @@ Hands execution (CDP, all in the agent tab, no OS input):
   CDP `Fetch` before it is sent. Refused: loopback, private, link-local and reserved addresses (IPv4 and IPv6,
   including mapped forms), `localhost` and `*.local`, URLs with credentials, and the user's deny list. So the
   agent cannot open the local console, the CDP port, the router or other machines on your network.
+- Google account pages and Gmail: top-level (main-frame) navigations to `myaccount.google.com`,
+  `accounts.google.com`, `passwords.google.com`, `pay.google.com`, `payments.google.com`, `admin.google.com`,
+  `takeout.google.com` and `security.google.com` are refused in both the policy layer (`navigate`, `new_tab`,
+  and link clicks) and the CDP `Fetch` guard; the refusal tells the model that Google account pages are
+  off-limits and that an expired session requires signing in again on the laptop with
+  `python -m sabha.skydive.hands login agent --url https://accounts.google.com/`. Subframe documents and
+  XHR/fetch to `accounts.google.com` stay allowed so Google's hidden cookie-rotation iframes do not log the
+  profile out. Top-level navigations to `mail.google.com` are also refused by default unless `policy.json`
+  sets `"allow_gmail": true` (same main-frame rule).
 - No shell, no arbitrary file system access, no clipboard; the agent never opens or runs files. Uploads and
   file pickers are refused; permission prompts (camera, microphone, location, notifications) are denied.
   A `navigate` straight to a file ends with `net::ERR_ABORTED` because Chrome turns it into a download; when a
@@ -312,6 +321,15 @@ The hands classify each action before running it:
   synchronously on STOP latch, per-task stop, grant drop, task end, and browser close or relaunch; without a
   live token, executable downloads are cancelled.
 - Kaggle/Colab specific: deleting notebooks or datasets, "Stop session", "Factory reset".
+- Google Calendar (`calendar.google.com`, any path): reading stays free (navigating weeks or days, opening an
+  event to read it, scrolling, hovering, `Escape`, `Tab`, arrow keys). Actions that can change the calendar
+  require approval on the laptop with a reason explaining what would change: clicks or `Enter` on targets
+  whose name, text, or `aria-label` matches whole words (`Save`, `Delete`, `Remove`, `Trash`, `Send`,
+  `Invite`, `Add guests`, `Yes`, `No`, `Maybe`, `RSVP`, `Restore`, `Book`, `Publish`, `Share`,
+  `Change owner`, `Unsubscribe`, `Duplicate`, `Accept`, `Decline`), any `drag`, any `press` of `Enter`,
+  `Delete` or `Backspace`, any `press` of a single letter or digit when focus is not in a text field, any
+  `type` with `submit: true`, and any `click`, `press`, `type` or `select` on settings pages (paths
+  containing `/settings`).
 
 A matching action is not run. The hands send `approval.ask`, show it in the console, and wait up to 5
 minutes. Approve runs it once; Deny returns `denied`; no answer returns `denied` with "no answer". Right
@@ -337,8 +355,8 @@ that talks the model into "click Pay" still needs your approval.
 
 ### 5.5 Logs
 
-The hands keep `<home>/SabhaSkydive/logs/actions.jsonl`: every action, decision, result and URL (no
-screenshots, typed text into password fields is never logged). Download events are rate-limited to at most 30
+The hands keep `<home>/SabhaSkydive/logs/actions.jsonl`: every action, decision, result, `settle_ms`
+(when measured) and URL (no screenshots, typed text into password fields is never logged). Download events are rate-limited to at most 30
 per minute in `actions.jsonl` and console broadcasts; dropped events are counted and logged as one
 `download.suppressed` summary event (`{"event":"download.suppressed","count":n}`) when the window rolls over.
 When the watchdog notices the agent Chrome went from `up` to `down`, it logs a `browser.down` event with the
@@ -353,9 +371,19 @@ The hub keeps the task transcript (with screenshot thumbnails) in its data dir l
 
 - Config: `<home>/.sabha-skydive/config.json` (`key` (DPAPI-protected on Windows), `ntfy_server`,
   `hub_url_override`, `chrome_path`, `mode`: `headless` (default) | `window`, `show_actions`: `true`,
-  `download_max_mb`: `1024`, `console_port` 47900, `console_token`, `accept_ui_tasks` false,
-  `kaggle_notebook_url`), `policy.json` (deny list, sensitive domains, extra risky words), and `state.json`
-  (STOP latch, last good hub URL, used client ids).
+  `download_max_mb`: `1024`, `settle_quiet_s`: `0.6`, `settle_cap_s`: `4.0`, `min_action_gap_s`: `1.2`,
+  `console_port` 47900, `console_token`, `accept_ui_tasks` false, `kaggle_notebook_url`), `policy.json`
+  (deny list, sensitive domains, extra risky words, `allow_gmail` false), and `state.json` (STOP latch, last
+  good hub URL, used client ids).
+- Pace and scroll cap: after each non-`wait` action (and after `navigate`, `back`, `forward` and `reload`
+  finish loading), the hands poll the observer's `mutationCount()` until DOM mutations stay quiet for
+  `settle_quiet_s` (default 0.6 s), capped at `settle_cap_s` (default 4.0 s); a JavaScript dialog opening or
+  a CDP error ends the wait quietly, and the measured settle duration is recorded as `settle_ms` in the
+  action log (nothing new is sent to the model). Between consecutive actions of the same task, the daemon
+  waits until at least `min_action_gap_s` (default 1.2 s) has elapsed since the previous action ended, using
+  monotonic deadlines; `observe` calls are not delayed, and STOP or stop-task ends the gap wait immediately
+  without dispatching the action. Scroll actions are capped on the hands side to at most 2 viewport widths
+  or heights per action.
 - `run`: start Chrome (below), the console, the rendezvous watcher and the link client; reconnect forever.
 - `login launcher` / `login agent [--url https://x.com]`: open that profile's Chrome in a visible window,
   without a debugging port, on kaggle.com (launcher), accounts.google.com and kaggle.com (agent), or the
@@ -370,7 +398,7 @@ The hub keeps the task transcript (with screenshot thumbnails) in its data dir l
 - Chrome: `<chrome> --user-data-dir=<profile dir> --remote-debugging-port=0
   --no-first-run --no-default-browser-check --disable-background-timer-throttling
   --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-gpu
-  --deny-permission-prompts --window-size=1280,900` (`+ --headless=new` in headless mode, or
+  --deny-permission-prompts --hide-crash-restore-bubble --window-size=1280,900` (`+ --headless=new` in headless mode, or
   `+ --start-maximized` in window mode). Chrome ignores `--start-maximized` when the profile has a saved
   window placement, so in window mode the hands also send `Browser.setWindowBounds {windowState:"maximized"}`
   once at start (a refusal is ignored). The DevTools port is read from `<profile>/DevToolsActivePort`. If
@@ -378,8 +406,12 @@ The hub keeps the task transcript (with screenshot thumbnails) in its data dir l
   rendering when covered by other windows; if it is minimised, screenshots time out after 3 s and the
   observation says so (elements still work).
 - Viewport and visible window mode: in headless mode, `Emulation.setDeviceMetricsOverride` fixes 1280x800,
-  dpr 1. In window mode, it sends `width: 0, height: 0, deviceScaleFactor: 1` so the page fills the real
-  maximized window and follows resizes. At every observation the CSS viewport (`window.innerWidth` /
+  dpr 1. In window mode there is no emulation (`Emulation.clearDeviceMetricsOverride`): the page uses the
+  window's real size and the display's real scale, fills the maximized window and follows resizes. (Forcing
+  `deviceScaleFactor: 1` on a 150% display drew the page at 1x into the top-left corner of the window and real
+  mouse input missed its targets.) Screenshots then come at device pixels (1.5x on a 150% display) and are
+  scaled down to the CSS viewport with Pillow when it is installed; without Pillow they are sent as they are,
+  which only costs the model more image tokens, because the model points in [0, 1000] of the image. At every observation the CSS viewport (`window.innerWidth` /
   `window.innerHeight`) is measured live and used for `obs.viewport`, `shot.w`/`shot.h`, and scrolling;
   before pointer actions with coordinates or an element id, the stale-viewport guard fails closed—a >2 px
   resize since `last_obs` fails with `"stale observation: the window was resized"` and an unmeasurable

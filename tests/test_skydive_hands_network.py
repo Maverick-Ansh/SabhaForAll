@@ -91,6 +91,8 @@ def test_network_guard_direct_redirect_popup_and_file_chooser(tmp_path: Path):
             profile_dir=tmp_path / "net-guard-prof",
             mode="headless",
             allow_origins={allowed_origin},
+            settle_quiet_s=0.05,
+            settle_cap_s=0.5,
         )
         try:
             await browser.start()

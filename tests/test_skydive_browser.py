@@ -283,6 +283,8 @@ class _Harness:
             downloads_dir=self.tmp_path / "downloads",
             uploads_dir=self.tmp_path / "uploads",
             allow_origins={self.base_url},
+            settle_quiet_s=0.05,
+            settle_cap_s=0.5,
         )
         await self.browser.start()
 
@@ -715,6 +717,8 @@ def test_target_blank_gets_exact_t2_on_fresh_browser(tmp_path: Path):
             downloads_dir=tmp_path / "dl",
             uploads_dir=tmp_path / "ul",
             allow_origins={base_url},
+            settle_quiet_s=0.05,
+            settle_cap_s=0.5,
         )
         try:
             await browser.start()
@@ -889,6 +893,7 @@ class _FakeCDPSession:
         self.on_click_hook: Any = None
         self.on_insert_text_hook: Any = None
         self.on_navigate_hook: Any = None
+        self.mutation_count_fn: Any = None
         self._listeners: dict[str, list[Any]] = {}
 
     def on(self, method: str, cb: Any):
@@ -900,6 +905,12 @@ class _FakeCDPSession:
                 lst.remove(cb)
 
         return unsub
+
+    def emit(self, method: str, params: dict[str, Any]) -> None:
+        for cb in list(self._listeners.get(method, ())):
+            res = cb(params)
+            if asyncio.iscoroutine(res):
+                asyncio.create_task(res)
 
     async def send(self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None) -> dict[str, Any]:
         del timeout
@@ -956,6 +967,8 @@ class _FakeCDPSession:
             if "window.scrollX" in expr:
                 return {"result": {"value": {"url": self.url, "title": self.title, "sx": 0, "sy": 0}}}
             if "mutationCount()" in expr:
+                if callable(self.mutation_count_fn):
+                    return {"result": {"value": self.mutation_count_fn()}}
                 return {"result": {"value": 1}}
             for el in self.elements:
                 eid = el["id"]
@@ -1049,6 +1062,9 @@ async def _make_fake_browser(
     show_actions: bool = True,
     download_max_mb: int | float = 1024,
     on_download_event: Any = None,
+    settle_quiet_s: float = 0.0,
+    settle_cap_s: float = 4.0,
+    policy: Any = None,
 ) -> tuple[AgentBrowser, _FakeCDPClient, _FakeCDPSession]:
     b = AgentBrowser(
         profile_dir=tmp_path / "prof",
@@ -1057,6 +1073,9 @@ async def _make_fake_browser(
         show_actions=show_actions,
         download_max_mb=download_max_mb,
         on_download_event=on_download_event,
+        settle_quiet_s=settle_quiet_s,
+        settle_cap_s=settle_cap_s,
+        policy=policy,
     )
     b.downloads_dir.mkdir(parents=True, exist_ok=True)
     b._browser_generation += 1
@@ -1079,8 +1098,9 @@ async def _make_fake_browser(
 def test_window_vs_headless_device_metrics_and_pixel_hash_no_clip_scale(tmp_path: Path):
     async def run() -> None:
         b_win, _cdp_w, sess_w = await _make_fake_browser(tmp_path / "win", mode="window")
-        metrics_win = [p for m, p in sess_w.sent if m == "Emulation.setDeviceMetricsOverride"]
-        assert metrics_win == [{"width": 0, "height": 0, "deviceScaleFactor": 1, "mobile": False}]
+        # A visible window gets no emulation at all (real size, real display scale).
+        assert [m for m, _p in sess_w.sent if m == "Emulation.setDeviceMetricsOverride"] == []
+        assert [m for m, _p in sess_w.sent if m == "Emulation.clearDeviceMetricsOverride"] == ["Emulation.clearDeviceMetricsOverride"]
 
         b_hl, _cdp_h, sess_h = await _make_fake_browser(tmp_path / "hl", mode="headless")
         metrics_hl = [p for m, p in sess_h.sent if m == "Emulation.setDeviceMetricsOverride"]
@@ -1995,3 +2015,313 @@ def test_window_mode_maximizes_the_agent_window_once(tmp_path: Path):
             await b.close()
 
     asyncio.run(run())
+
+
+def test_settle_waits_for_mutations_to_stop_and_records_settle_ms(tmp_path: Path):
+    import time
+
+    async def run() -> None:
+        b, _cdp, sess = await _make_fake_browser(
+            tmp_path,
+            mode="headless",
+            settle_quiet_s=0.12,
+            settle_cap_s=2.0,
+        )
+        try:
+            await b.observe(shot=False)
+            # Emit 3 changes during settle, then hold steady.
+            seq = iter([10, 11, 12, 13, 13])
+            last = {"v": 10}
+
+            def _mc() -> int:
+                try:
+                    last["v"] = next(seq)
+                except StopIteration:
+                    pass
+                return last["v"]
+
+            sess.mutation_count_fn = _mc
+            t0 = time.monotonic()
+            res = await b.act({"kind": "click", "id": 1})
+            elapsed = time.monotonic() - t0
+            assert res["status"] == "done"
+            assert last["v"] == 13
+            assert isinstance(res.get("settle_ms"), int) and res["settle_ms"] >= 100
+            assert elapsed >= 0.12
+
+            # Navigation actions also run the quiet wait after load.
+            nav_seq = iter([20, 21, 21])
+            nav_last = {"v": 20}
+
+            def _nav_mc() -> int:
+                try:
+                    nav_last["v"] = next(nav_seq)
+                except StopIteration:
+                    pass
+                return nav_last["v"]
+
+            sess.mutation_count_fn = _nav_mc
+            res_nav = await b.act({"kind": "navigate", "url": "https://example.com/next"})
+            assert res_nav["status"] == "done"
+            assert nav_last["v"] == 21
+            assert isinstance(res_nav.get("settle_ms"), int) and res_nav["settle_ms"] >= 100
+
+            # CDP error during settle polling ends the wait quietly without failing the action.
+            calls = {"n": 0}
+
+            def _flaky_mc() -> int:
+                calls["n"] += 1
+                if calls["n"] >= 3:
+                    raise CDPCommandError("Runtime.evaluate", -32000, "execution context destroyed")
+                return calls["n"]
+
+            await b.observe(shot=False)
+            sess.mutation_count_fn = _flaky_mc
+            res_err = await b.act({"kind": "click", "id": 1})
+            assert res_err["status"] == "done"
+            assert isinstance(res_err.get("settle_ms"), int)
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_settle_cap_respected(tmp_path: Path):
+    import time
+
+    async def run() -> None:
+        b, _cdp, sess = await _make_fake_browser(
+            tmp_path,
+            mode="headless",
+            settle_quiet_s=0.5,
+            settle_cap_s=0.2,
+        )
+        try:
+            await b.observe(shot=False)
+            counter = {"n": 0}
+
+            def _always_changing() -> int:
+                counter["n"] += 1
+                return counter["n"]
+
+            sess.mutation_count_fn = _always_changing
+            t0 = time.monotonic()
+            res = await b.act({"kind": "click", "id": 1})
+            elapsed = time.monotonic() - t0
+            assert res["status"] == "done"
+            assert 0.18 <= elapsed < 0.8
+            assert isinstance(res.get("settle_ms"), int) and res["settle_ms"] >= 180
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_dialog_opening_ends_settle_immediately(tmp_path: Path):
+    import time
+
+    async def run() -> None:
+        b, _cdp, sess = await _make_fake_browser(
+            tmp_path,
+            mode="headless",
+            settle_quiet_s=2.0,
+            settle_cap_s=5.0,
+        )
+        try:
+            await b.observe(shot=False)
+
+            async def _open_dialog_soon() -> None:
+                await asyncio.sleep(0.06)
+                sess.emit("Page.javascriptDialogOpening", {"type": "alert", "message": "Hi!"})
+
+            opener = asyncio.create_task(_open_dialog_soon())
+            t0 = time.monotonic()
+            res = await b.act({"kind": "click", "id": 1})
+            elapsed = time.monotonic() - t0
+            await opener
+            assert res["status"] == "done"
+            assert res["changed"]["dialog"] is True
+            assert elapsed < 0.8, f"dialog should end settle immediately, took {elapsed:.2f}s"
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_hands_side_scroll_capped_at_two_screens(tmp_path: Path):
+    async def run() -> None:
+        b, _cdp, sess = await _make_fake_browser(tmp_path, mode="headless", show_actions=False)
+        try:
+            sess.viewport = (1000, 600)
+            await b.observe(shot=False)
+
+            cases = [
+                ({"kind": "scroll", "dx": 0, "dy": 5000}, 0.0, 1200.0),
+                ({"kind": "scroll", "dx": 0, "dy": -9999}, 0.0, -1200.0),
+                ({"kind": "scroll", "dx": 8000, "dy": 0}, 2000.0, 0.0),
+                ({"kind": "scroll", "dx": -8000, "dy": 0}, -2000.0, 0.0),
+                ({"kind": "scroll", "direction": "down", "amount": 5.0}, 0.0, 1200.0),
+                ({"kind": "scroll", "direction": "up", "amount": 4.0}, 0.0, -1200.0),
+                ({"kind": "scroll", "direction": "right", "amount": 3.5}, 2000.0, 0.0),
+                ({"kind": "scroll", "direction": "left", "amount": 3.0}, -2000.0, 0.0),
+            ]
+            for action, exp_dx, exp_dy in cases:
+                sess.sent.clear()
+                res = await b.act(action)
+                assert res["status"] == "done", action
+                wheels = [p for m, p in sess.sent if m == "Input.dispatchMouseEvent" and p.get("type") == "mouseWheel"]
+                assert len(wheels) == 1
+                assert wheels[0]["deltaX"] == pytest.approx(exp_dx), (action, wheels[0])
+                assert wheels[0]["deltaY"] == pytest.approx(exp_dy), (action, wheels[0])
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_pace_config_defaults_and_persistence(tmp_path: Path):
+    from sabha.skydive.hands.config import HandsConfig
+
+    cfg = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=True)
+    assert cfg.settle_quiet_s == pytest.approx(0.6)
+    assert cfg.settle_cap_s == pytest.approx(4.0)
+    assert cfg.min_action_gap_s == pytest.approx(1.2)
+
+    cfg.settle_quiet_s = 0.0
+    cfg.settle_cap_s = 2.5
+    cfg.min_action_gap_s = 0.75
+    cfg.save()
+
+    reloaded = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=False)
+    assert reloaded.settle_quiet_s == pytest.approx(0.0)
+    assert reloaded.settle_cap_s == pytest.approx(2.5)
+    assert reloaded.min_action_gap_s == pytest.approx(0.75)
+
+    # Negative values fall back to defaults.
+    raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+    raw["settle_quiet_s"] = -1.0
+    raw["settle_cap_s"] = -2.0
+    raw["min_action_gap_s"] = -0.5
+    cfg.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded2 = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=False)
+    assert reloaded2.settle_quiet_s == pytest.approx(0.6)
+    assert reloaded2.settle_cap_s == pytest.approx(4.0)
+    assert reloaded2.min_action_gap_s == pytest.approx(1.2)
+
+
+def test_fetch_guard_google_account_main_frame_vs_subframe_and_gmail(tmp_path: Path):
+    from sabha.skydive.hands.policy import GOOGLE_ACCOUNT_HOSTS, GOOGLE_ACCOUNT_REFUSAL_REASON, Policy
+
+    async def run() -> None:
+        # 1. Default policy (allow_gmail=False): all 8 Google account hosts & Gmail blocked on main frame,
+        #    subframe documents of accounts.google.com allowed (both same-process child frame & OOPIF target).
+        b, cdp, sess = await _make_fake_browser(tmp_path / "default", mode="headless", policy=Policy())
+        try:
+            for host in sorted(GOOGLE_ACCOUNT_HOSTS):
+                sess.sent.clear()
+                b.clear_blocked_requests()
+                url = f"https://{host}/"
+                await b._on_fetch_request_paused(
+                    sess,  # type: ignore[arg-type]
+                    "TGT1",
+                    {"requestId": f"req_{host}", "frameId": "TGT1", "request": {"url": url}},
+                )
+                assert ("Fetch.failRequest", {"requestId": f"req_{host}", "errorReason": "BlockedByClient"}) in sess.sent
+                assert b.blocked_requests == [(url, GOOGLE_ACCOUNT_REFUSAL_REASON)]
+
+            # Subframe document of accounts.google.com (same-process child frameId != TGT1) is allowed!
+            sess.sent.clear()
+            b.clear_blocked_requests()
+            await b._on_fetch_request_paused(
+                sess,  # type: ignore[arg-type]
+                "TGT1",
+                {"requestId": "req_sub", "frameId": "CHILD_FRAME_99", "request": {"url": "https://accounts.google.com/RotateCookiesPage"}},
+            )
+            assert ("Fetch.continueRequest", {"requestId": "req_sub"}) in sess.sent
+            assert b.blocked_requests == []
+
+            # OOPIF iframe target of accounts.google.com (is_iframe_target=True) is also allowed!
+            oopif_sess = _FakeCDPSession(cdp, "S_OOPIF")
+            await b._on_fetch_request_paused(
+                oopif_sess,  # type: ignore[arg-type]
+                "OOPIF_TGT",
+                {"requestId": "req_oopif", "frameId": "OOPIF_TGT", "request": {"url": "https://accounts.google.com/RotateCookiesPage"}},
+                is_iframe_target=True,
+            )
+            assert ("Fetch.continueRequest", {"requestId": "req_oopif"}) in oopif_sess.sent
+            assert b.blocked_requests == []
+
+            # Subframe to loopback is STILL blocked (existing network rules never weakened).
+            sess.sent.clear()
+            await b._on_fetch_request_paused(
+                sess,  # type: ignore[arg-type]
+                "TGT1",
+                {"requestId": "req_local_sub", "frameId": "CHILD_FRAME_99", "request": {"url": "http://127.0.0.1:47900/"}},
+            )
+            assert ("Fetch.failRequest", {"requestId": "req_local_sub", "errorReason": "BlockedByClient"}) in sess.sent
+
+            # Gmail blocked on main frame by default, allowed in subframe.
+            sess.sent.clear()
+            await b._on_fetch_request_paused(
+                sess,  # type: ignore[arg-type]
+                "TGT1",
+                {"requestId": "req_gmail_main", "frameId": "TGT1", "request": {"url": "https://mail.google.com/mail/u/0/"}},
+            )
+            assert ("Fetch.failRequest", {"requestId": "req_gmail_main", "errorReason": "BlockedByClient"}) in sess.sent
+
+            sess.sent.clear()
+            await b._on_fetch_request_paused(
+                sess,  # type: ignore[arg-type]
+                "TGT1",
+                {"requestId": "req_gmail_sub", "frameId": "CHILD_FRAME_99", "request": {"url": "https://mail.google.com/mail/u/0/"}},
+            )
+            assert ("Fetch.continueRequest", {"requestId": "req_gmail_sub"}) in sess.sent
+        finally:
+            await b.close()
+
+        # 2. Policy(allow_gmail=True): Gmail main frame is allowed, Google account pages stay blocked.
+        b2, _cdp2, sess2 = await _make_fake_browser(tmp_path / "gmail", mode="headless", policy=Policy(allow_gmail=True))
+        try:
+            sess2.sent.clear()
+            await b2._on_fetch_request_paused(
+                sess2,  # type: ignore[arg-type]
+                "TGT1",
+                {"requestId": "req_gmail_ok", "frameId": "TGT1", "request": {"url": "https://mail.google.com/mail/u/0/"}},
+            )
+            assert ("Fetch.continueRequest", {"requestId": "req_gmail_ok"}) in sess2.sent
+
+            sess2.sent.clear()
+            await b2._on_fetch_request_paused(
+                sess2,  # type: ignore[arg-type]
+                "TGT1",
+                {"requestId": "req_acct_still_blocked", "frameId": "TGT1", "request": {"url": "https://accounts.google.com/"}},
+            )
+            assert ("Fetch.failRequest", {"requestId": "req_acct_still_blocked", "errorReason": "BlockedByClient"}) in sess2.sent
+        finally:
+            await b2.close()
+
+    asyncio.run(run())
+
+
+def test_window_screenshot_is_scaled_from_device_pixels_to_css_size():
+    import base64
+    import io
+
+    from PIL import Image
+
+    from sabha.skydive.hands.browser import _fit_jpeg_b64
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 998), (200, 30, 30)).save(buf, format="JPEG")
+    big = base64.b64encode(buf.getvalue()).decode("ascii")
+    small = _fit_jpeg_b64(big, 1280, 665)
+    with Image.open(io.BytesIO(base64.b64decode(small))) as img:
+        assert img.size == (1280, 665)
+
+    # Already CSS-sized (100% display): sent as it is.
+    buf = io.BytesIO()
+    Image.new("RGB", (1280, 665)).save(buf, format="JPEG")
+    same = base64.b64encode(buf.getvalue()).decode("ascii")
+    assert _fit_jpeg_b64(same, 1280, 665) == same
+    # Not an image: unchanged, never an error.
+    assert _fit_jpeg_b64("bm90IGFuIGltYWdl", 1280, 665) == "bm90IGFuIGltYWdl"

@@ -8,6 +8,9 @@ from pathlib import Path
 import pytest
 
 from sabha.skydive.hands.policy import (
+    GOOGLE_ACCOUNT_HOSTS,
+    GOOGLE_ACCOUNT_REFUSAL_REASON,
+    GOOGLE_CALENDAR_ASK_WORDS,
     Decision,
     Policy,
     PolicyContext,
@@ -266,3 +269,175 @@ def test_old_default_limits_in_a_saved_policy_are_lifted(tmp_path: Path):
     custom.write_text(json.dumps({"max_actions_per_task": 40, "max_task_minutes": 30.0}), encoding="utf-8")
     pol = Policy.load(custom, create=False)
     assert (pol.max_actions_per_task, pol.max_task_minutes) == (40, 30.0)
+
+
+# ------------------------------------------------------------------ 3. Google account, Gmail & Calendar rules
+
+
+GOOGLE_ACCOUNT_HOST_CASES = sorted(GOOGLE_ACCOUNT_HOSTS)
+
+
+@pytest.mark.parametrize("host", GOOGLE_ACCOUNT_HOST_CASES)
+def test_google_account_hosts_blocked_main_frame_and_policy_but_subframe_allowed(host: str):
+    url = f"https://{host}/some/path?hl=en"
+    pol = Policy()
+
+    # Main frame URL check refuses with the sign-in guidance.
+    ok, reason = pol.url_allowed(url, is_main_frame=True)
+    assert not ok
+    assert reason == GOOGLE_ACCOUNT_REFUSAL_REASON
+    assert "login agent --url https://accounts.google.com/" in reason
+
+    # Policy classify refuses navigate, new_tab, and link clicks before any request.
+    for action, resolved in (
+        ({"kind": "navigate", "url": url}, {}),
+        ({"kind": "new_tab", "url": url}, {}),
+        ({"kind": "click", "id": 1}, {"url": "https://calendar.google.com/calendar/u/0/r", "target": {"name": "Account", "href": url}}),
+    ):
+        dec = pol.classify(action, resolved)
+        assert dec.kind == "block", (host, action, dec)
+        assert "Google account pages are off-limits" in dec.reason
+        assert "login agent --url https://accounts.google.com/" in dec.reason
+
+    # Subframe documents remain allowed so Google cookie-rotation iframes work.
+    ok_sub, reason_sub = pol.url_allowed(url, is_main_frame=False)
+    assert ok_sub and reason_sub == ""
+
+
+def test_subframes_still_enforce_network_and_deny_rules():
+    pol = Policy(deny_domains=["blocked.example"])
+    assert not pol.url_allowed("http://127.0.0.1:47900/", is_main_frame=False)[0]
+    assert not pol.url_allowed("http://192.168.1.1/", is_main_frame=False)[0]
+    assert not pol.url_allowed("file:///etc/passwd", is_main_frame=False)[0]
+    assert not pol.url_allowed("https://blocked.example/frame", is_main_frame=False)[0]
+
+
+@pytest.mark.parametrize(
+    "allow_gmail,is_main_frame,expected_ok",
+    [
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+        (True, False, True),
+    ],
+)
+def test_gmail_off_by_default_and_persisted(tmp_path: Path, allow_gmail: bool, is_main_frame: bool, expected_ok: bool):
+    url = "https://mail.google.com/mail/u/0/#inbox"
+    pol = Policy(allow_gmail=allow_gmail)
+    ok, reason = pol.url_allowed(url, is_main_frame=is_main_frame)
+    assert ok is expected_ok, (allow_gmail, is_main_frame, ok, reason)
+    if not expected_ok:
+        assert "allow_gmail" in reason
+
+    if is_main_frame:
+        for kind in ("navigate", "new_tab"):
+            dec = pol.classify({"kind": kind, "url": url}, {})
+            assert dec.kind == ("allow" if expected_ok else "block")
+
+    # Persistence round-trip in policy.json.
+    pol_path = tmp_path / f"policy_{allow_gmail}_{is_main_frame}.json"
+    pol.save(pol_path)
+    reloaded = Policy.load(pol_path, create=False)
+    assert reloaded.allow_gmail is allow_gmail
+
+
+def test_policy_default_allow_gmail_false(tmp_path: Path):
+    pol_path = tmp_path / "policy.json"
+    pol = Policy.load(pol_path, create=True)
+    assert pol.allow_gmail is False
+
+
+CAL_URL = "https://calendar.google.com/calendar/u/0/r/week"
+CAL_SETTINGS_URL = "https://calendar.google.com/calendar/u/0/r/settings"
+
+
+@pytest.mark.parametrize("word", GOOGLE_CALENDAR_ASK_WORDS)
+def test_google_calendar_click_and_enter_words_ask(word: str):
+    # Test name, text, aria-label and mixed case.
+    for field_name in ("name", "text", "aria-label"):
+        res = {"url": CAL_URL, "domain": "calendar.google.com", "target": {field_name: f"Click {word.lower()} now", "tag": "button"}}
+        dec = classify({"kind": "click", "id": 1}, res)
+        assert dec.kind == "ask", (word, field_name, dec)
+        assert "Google Calendar" in dec.reason and word.lower() in dec.reason.lower()
+
+    # Enter on a target with the Calendar word asks with the word reason.
+    res_enter = {"url": CAL_URL, "domain": "calendar.google.com", "target": {"name": word, "tag": "button"}}
+    dec_enter = classify({"kind": "press", "keys": "Enter"}, res_enter)
+    assert dec_enter.kind == "ask", (word, dec_enter)
+    assert "Google Calendar" in dec_enter.reason and word.lower() in dec_enter.reason.lower()
+
+
+CALENDAR_POLICY_CASES = [
+    # Drag moves or resizes events -> ask
+    ({"kind": "drag", "from_x": 100, "from_y": 200, "to_x": 100, "to_y": 300}, {"url": CAL_URL}, "ask"),
+    # Press Enter, Delete, Backspace -> ask (even inside a text field)
+    ({"kind": "press", "keys": "Enter"}, {"url": CAL_URL, "target": {"tag": "input", "type": "text"}}, "ask"),
+    ({"kind": "press", "keys": "Return"}, {"url": CAL_URL, "target": {}}, "ask"),
+    ({"kind": "press", "keys": "Delete"}, {"url": CAL_URL, "target": {"tag": "div"}}, "ask"),
+    ({"kind": "press", "keys": "Backspace"}, {"url": CAL_URL, "target": {"tag": "input", "type": "text"}}, "ask"),
+    # Single letter/digit shortcuts outside text fields -> ask
+    ({"kind": "press", "keys": "c"}, {"url": CAL_URL, "target": None}, "ask"),
+    ({"kind": "press", "keys": "e"}, {"url": CAL_URL, "target": {"tag": "div", "role": "gridcell"}}, "ask"),
+    ({"kind": "press", "keys": "d"}, {"url": CAL_URL, "target": {"tag": "button", "name": "Today"}}, "ask"),
+    ({"kind": "press", "keys": "C"}, {"url": CAL_URL, "target": {"tag": "input", "type": "checkbox"}}, "ask"),
+    ({"kind": "press", "keys": "1"}, {"url": CAL_URL, "target": None}, "ask"),
+    ({"kind": "press", "keys": "4"}, {"url": CAL_URL, "target": {"tag": "div"}}, "ask"),
+    # Single letter/digit inside text fields -> allow
+    ({"kind": "press", "keys": "c"}, {"url": CAL_URL, "target": {"tag": "input", "type": "text"}}, "allow"),
+    ({"kind": "press", "keys": "e"}, {"url": CAL_URL, "target": {"tag": "input", "type": "search"}}, "allow"),
+    ({"kind": "press", "keys": "1"}, {"url": CAL_URL, "target": {"tag": "textarea"}}, "allow"),
+    ({"kind": "press", "keys": "d"}, {"url": CAL_URL, "target": {"tag": "div", "role": "textbox"}}, "allow"),
+    # type with submit=True -> ask; type with submit=False -> allow
+    ({"kind": "type", "text": "Dentist 3pm", "submit": True}, {"url": CAL_URL, "target": {"tag": "input", "type": "text"}}, "ask"),
+    ({"kind": "type", "text": "standup", "submit": False}, {"url": CAL_URL, "target": {"tag": "input", "type": "search"}}, "allow"),
+    # Settings pages: every click, press, and type asks
+    ({"kind": "click", "id": 1}, {"url": CAL_SETTINGS_URL, "target": {"name": "General", "tag": "button"}}, "ask"),
+    ({"kind": "press", "keys": "Escape"}, {"url": CAL_SETTINGS_URL, "target": None}, "ask"),
+    ({"kind": "press", "keys": "Tab"}, {"url": CAL_SETTINGS_URL, "target": None}, "ask"),
+    ({"kind": "press", "keys": "ArrowDown"}, {"url": CAL_SETTINGS_URL, "target": None}, "ask"),
+    ({"kind": "type", "text": "UTC", "submit": False}, {"url": f"{CAL_SETTINGS_URL}/calendar/abc", "target": {"tag": "input", "type": "text"}}, "ask"),
+    # Settings pages: reading (scroll, hover) stays free
+    ({"kind": "scroll", "dx": 0, "dy": 400}, {"url": CAL_SETTINGS_URL}, "allow"),
+    ({"kind": "hover", "id": 1}, {"url": CAL_SETTINGS_URL, "target": {"name": "Share", "tag": "button"}}, "allow"),
+    # Free reading cases on calendar.google.com
+    ({"kind": "navigate", "url": CAL_URL}, {}, "allow"),
+    ({"kind": "navigate", "url": "https://calendar.google.com/calendar/u/0/r/day/2026/12/28"}, {}, "allow"),
+    ({"kind": "click", "id": 1}, {"url": CAL_URL, "target": {"name": "Next week", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 2}, {"url": CAL_URL, "target": {"name": "Previous week", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 3}, {"url": CAL_URL, "target": {"name": "Today", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 4}, {"url": CAL_URL, "target": {"name": "November 2026", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 5}, {"url": CAL_URL, "target": {"name": "Team standup, 10:00am", "tag": "div"}}, "allow"),
+    ({"kind": "click", "id": 6}, {"url": CAL_URL, "target": {"name": "Notes and Notebook", "tag": "div"}}, "allow"),
+    ({"kind": "scroll", "dx": 0, "dy": 400}, {"url": CAL_URL}, "allow"),
+    ({"kind": "hover", "id": 7}, {"url": CAL_URL, "target": {"name": "Save", "tag": "button"}}, "allow"),
+    ({"kind": "press", "keys": "Escape"}, {"url": CAL_URL, "target": None}, "allow"),
+    ({"kind": "press", "keys": "Tab"}, {"url": CAL_URL, "target": None}, "allow"),
+    ({"kind": "press", "keys": "Shift+Tab"}, {"url": CAL_URL, "target": None}, "allow"),
+    ({"kind": "press", "keys": "ArrowLeft"}, {"url": CAL_URL, "target": None}, "allow"),
+    ({"kind": "press", "keys": "ArrowRight"}, {"url": CAL_URL, "target": None}, "allow"),
+    ({"kind": "press", "keys": "ArrowUp"}, {"url": CAL_URL, "target": None}, "allow"),
+    ({"kind": "press", "keys": "ArrowDown"}, {"url": CAL_URL, "target": None}, "allow"),
+    # Non-Google sites are unaffected by Calendar rules
+    ({"kind": "click", "id": 1}, {"url": "https://example.com/", "target": {"name": "Save", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 2}, {"url": "https://example.com/", "target": {"name": "Yes", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 3}, {"url": "https://example.com/", "target": {"name": "No", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 4}, {"url": "https://example.com/", "target": {"name": "Maybe", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 5}, {"url": "https://example.com/", "target": {"name": "Book", "tag": "button"}}, "allow"),
+    ({"kind": "click", "id": 6}, {"url": "https://example.com/", "target": {"name": "Duplicate", "tag": "button"}}, "allow"),
+    ({"kind": "drag", "from_x": 10, "from_y": 10, "to_x": 50, "to_y": 50}, {"url": "https://example.com/"}, "allow"),
+    ({"kind": "press", "keys": "c"}, {"url": "https://example.com/", "target": None}, "allow"),
+    ({"kind": "press", "keys": "Delete"}, {"url": "https://example.com/", "target": None}, "allow"),
+    ({"kind": "press", "keys": "Backspace"}, {"url": "https://example.com/", "target": None}, "allow"),
+    ({"kind": "type", "text": "search term", "submit": True}, {"url": "https://example.com/", "target": {"tag": "input", "type": "text"}}, "allow"),
+    ({"kind": "click", "id": 7}, {"url": "https://example.com/settings", "target": {"name": "General", "tag": "button"}}, "allow"),
+    ({"kind": "press", "keys": "Escape"}, {"url": "https://example.com/settings", "target": None}, "allow"),
+    ({"kind": "type", "text": "hello", "submit": False}, {"url": "https://example.com/settings", "target": {"tag": "input", "type": "text"}}, "allow"),
+]
+
+
+@pytest.mark.parametrize("action,resolved,expected_kind", CALENDAR_POLICY_CASES)
+def test_google_calendar_and_non_google_matrix(action, resolved, expected_kind):
+    dec = classify(action, resolved)
+    assert dec.kind == expected_kind, f"action={action} resolved={resolved} -> {dec}"
+    if expected_kind == "ask":
+        assert "Google Calendar" in dec.reason and dec.reason != ""

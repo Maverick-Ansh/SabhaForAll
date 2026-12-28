@@ -92,6 +92,9 @@ class Rig:
         cfg.set_key_hex(KEY_HEX)
         cfg.hub_url_override = self.hub_base
         cfg.accept_ui_tasks = self.accept_ui_tasks
+        cfg.settle_quiet_s = 0.05
+        cfg.settle_cap_s = 0.5
+        cfg.min_action_gap_s = 0.0
         cfg.save()
         self.daemon = HandsDaemon(cfg, allow_origins={self.page_base}, allow_http_loopback=True, use_watcher=False,
                                   backoff_base_s=0.05, backoff_max_s=0.3)

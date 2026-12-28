@@ -35,6 +35,34 @@ from sabha.skydive.hands.cdp import (
 from sabha.skydive.hands.chrome import ChromeProcess
 from sabha.skydive.hands.policy import EXECUTABLE_EXTENSIONS, Policy, _executable_ext
 
+try:  # optional: scales window-mode screenshots from device pixels down to CSS pixels
+    from PIL import Image as _PILImage
+except ImportError:  # pragma: no cover - the screenshot is then sent at device pixels (coordinates still work)
+    _PILImage = None
+
+
+def _fit_jpeg_b64(b64: str, w: int, h: int, quality: int = 70) -> str:
+    """Scale a base64 JPEG down to w x h CSS pixels (a 150% display captures 1.5x that).
+
+    The model points in [0, 1000] of the image, so the size only changes how many image tokens the model
+    reads, never where a click lands. Returns the input unchanged when it already fits or Pillow is missing.
+    """
+    if _PILImage is None or w <= 0 or h <= 0:
+        return b64
+    import base64
+    import io
+
+    try:
+        with _PILImage.open(io.BytesIO(base64.b64decode(b64))) as img:
+            if img.width <= w * 1.05 and img.height <= h * 1.05:
+                return b64
+            small = img.convert("RGB").resize((int(w), int(h)), _PILImage.BILINEAR)
+        out = io.BytesIO()
+        small.save(out, format="JPEG", quality=quality)
+        return base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:  # a screenshot that cannot be scaled is still a screenshot
+        return b64
+
 log = logging.getLogger(__name__)
 
 _OBSERVER_JS_PATH = Path(__file__).with_name("observer.js")
@@ -45,7 +73,10 @@ DUPLICATE_CLICK_RADIUS_PX = 2.0
 SCREENSHOT_TIMEOUT_S = 3.0
 PIXEL_HASH_TIMEOUT_S = 1.5
 NAV_LOAD_TIMEOUT_S = 8.0
-SETTLE_DELAY_S = 0.28
+DEFAULT_SETTLE_QUIET_S = 0.6
+DEFAULT_SETTLE_CAP_S = 4.0
+SETTLE_POLL_INTERVAL_S = 0.05
+SCROLL_MAX_SCREENS = 2.0
 WAIT_MAX_S = 10.0
 
 TYPE_CHAR_DELAY_S = 0.028
@@ -302,6 +333,7 @@ def _fail(error: str, detail: str = "", changed: dict[str, Any] | None = None) -
 class _TabState:
     id: str
     target_id: str
+    main_frame_id: str = ""
     session: CDPSession | None = None
     url: str = "about:blank"
     title: str = ""
@@ -336,6 +368,8 @@ class AgentBrowser:
         show_actions: bool = True,
         download_max_mb: int | float = DEFAULT_DOWNLOAD_MAX_MB,
         on_download_event: Callable[[str, dict[str, Any]], None] | None = None,
+        settle_quiet_s: float = DEFAULT_SETTLE_QUIET_S,
+        settle_cap_s: float = DEFAULT_SETTLE_CAP_S,
     ) -> None:
         if not profile_dir:
             raise ValueError("profile_dir is required so the user's own Chrome profile is never touched")
@@ -348,6 +382,8 @@ class AgentBrowser:
         self.viewport = (int(viewport[0]), int(viewport[1]))
         self.show_actions = bool(show_actions)
         self.download_max_mb = float(download_max_mb)
+        self.settle_quiet_s = max(0.0, float(settle_quiet_s))
+        self.settle_cap_s = max(0.0, float(settle_cap_s))
         self._on_download_event = on_download_event
         self._type_char_delay_s = TYPE_CHAR_DELAY_S
         self._cursor_move_wait_s = CURSOR_MOVE_WAIT_S
@@ -370,6 +406,7 @@ class AgentBrowser:
         self._tabs: dict[str, _TabState] = {}
         self._target_to_tab: dict[str, str] = {}
         self._frame_to_tab: dict[str, str] = {}
+        self._subframe_ids: set[str] = set()
         self._active_tab: str | None = None
         self._next_tab_num = 1
         self._browser_unsubs: list[Callable[[], None]] = []
@@ -418,8 +455,12 @@ class AgentBrowser:
     def clear_blocked_requests(self) -> None:
         self._blocked_requests.clear()
 
-    def _check_url(self, url: str) -> tuple[bool, str]:
-        return self._policy.url_allowed(url, allow_origins=self._allow_origins)
+    def _check_url(self, url: str, *, is_main_frame: bool = True) -> tuple[bool, str]:
+        return self._policy.url_allowed(
+            url,
+            allow_origins=self._allow_origins,
+            is_main_frame=is_main_frame,
+        )
 
     @property
     def is_running(self) -> bool:
@@ -1004,6 +1045,7 @@ class AgentBrowser:
         self._tabs.clear()
         self._target_to_tab.clear()
         self._frame_to_tab.clear()
+        self._subframe_ids.clear()
         self._active_tab = None
 
         for task in list(self._suppressed_tasks):
@@ -1074,11 +1116,12 @@ class AgentBrowser:
         ready_ev: asyncio.Event,
     ) -> None:
         documents = target_type in ("page", "iframe")
+        is_iframe_target = target_type == "iframe"
         guarded = not documents  # workers and the like load no documents: nothing to guard
         cancelled = False
         try:
             if documents:
-                await self._install_fetch_guard(session, target_id)
+                await self._install_fetch_guard(session, target_id, is_iframe_target=is_iframe_target)
                 guarded = True
                 try:
                     await session.send(
@@ -1117,14 +1160,25 @@ class AgentBrowser:
                 except CDPError:
                     pass
 
-    async def _install_fetch_guard(self, session: CDPSession, target_id: str) -> None:
+    async def _install_fetch_guard(
+        self,
+        session: CDPSession,
+        target_id: str,
+        *,
+        is_iframe_target: bool = False,
+    ) -> None:
         """Install CDP Fetch Document request interception on `session` (idempotent)."""
         sid = session.session_id
         if sid in self._guarded_sessions:
             return
         unsub = session.on(
             "Fetch.requestPaused",
-            lambda p: self._on_fetch_request_paused(session, target_id, p),
+            lambda p: self._on_fetch_request_paused(
+                session,
+                target_id,
+                p,
+                is_iframe_target=is_iframe_target,
+            ),
         )
         try:
             await session.send(
@@ -1138,11 +1192,34 @@ class AgentBrowser:
         self._session_unsubs.setdefault(sid, []).append(unsub)
         self._guarded_sessions.add(sid)  # only once interception is really on
 
+    def _is_main_frame_fetch(
+        self,
+        target_id: str,
+        params: dict[str, Any],
+        *,
+        is_iframe_target: bool = False,
+    ) -> bool:
+        """Distinguish top-level main-frame Document fetches from subframe documents."""
+        if is_iframe_target:
+            return False
+        frame_id = str(params.get("frameId") or "")
+        if not frame_id:
+            # Fail closed on a page target when Chrome omits frameId.
+            return True
+        if frame_id in self._subframe_ids:
+            return False
+        tab_id = self._target_to_tab.get(target_id)
+        tab = self._tabs.get(tab_id) if tab_id else None
+        main_fid = tab.main_frame_id if tab is not None and tab.main_frame_id else target_id
+        return frame_id == main_fid or frame_id == target_id
+
     async def _on_fetch_request_paused(
         self,
         session: CDPSession,
         target_id: str,
         params: dict[str, Any],
+        *,
+        is_iframe_target: bool = False,
     ) -> None:
         request_id = str(params.get("requestId") or "")
         req = params.get("request") or {}
@@ -1150,7 +1227,8 @@ class AgentBrowser:
         if not request_id:
             return
 
-        ok, reason = self._check_url(url)
+        is_main_frame = self._is_main_frame_fetch(target_id, params, is_iframe_target=is_iframe_target)
+        ok, reason = self._check_url(url, is_main_frame=is_main_frame)
         try:
             if ok:
                 await session.send("Fetch.continueRequest", {"requestId": request_id}, timeout=5.0)
@@ -1178,7 +1256,7 @@ class AgentBrowser:
             return self._tabs[existing_id]
         tab_id = f"T{self._next_tab_num}"
         self._next_tab_num += 1
-        tab = _TabState(id=tab_id, target_id=target_id, url=url, title=title)
+        tab = _TabState(id=tab_id, target_id=target_id, main_frame_id=target_id, url=url, title=title)
         self._tabs[tab_id] = tab
         self._target_to_tab[target_id] = tab_id
         return tab
@@ -1233,19 +1311,22 @@ class AgentBrowser:
             session.on("Page.fileChooserOpened", lambda _p: log.info("Intercepted and suppressed file chooser dialog"))
         )
 
-        if self.mode == "window":
-            metrics = {"width": 0, "height": 0, "deviceScaleFactor": 1, "mobile": False}
-        else:
-            vw, vh = self.viewport
-            metrics = {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False}
         await session.send("Page.enable", timeout=10.0)
         await session.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=10.0)
         await session.send("Runtime.enable", timeout=10.0)
-        await session.send(
-            "Emulation.setDeviceMetricsOverride",
-            metrics,
-            timeout=10.0,
-        )
+        if self.mode == "window":
+            # No emulation in a visible window: the page uses the window's real size and the display's real
+            # scale. Forcing deviceScaleFactor 1 on a 150% display drew the page at 1x into the top-left corner
+            # of the window (the rest white) and real mouse input missed its targets. Screenshots then come at
+            # device pixels and are scaled down to CSS size in _capture_screenshot.
+            await session.send("Emulation.clearDeviceMetricsOverride", timeout=10.0)
+        else:
+            vw, vh = self.viewport
+            await session.send(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
+                timeout=10.0,
+            )
         await session.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=10.0)
         await session.send("Page.addScriptToEvaluateOnNewDocument", {"source": OBSERVER_JS}, timeout=10.0)
         # Also inject into the current document in case it already loaded before we attached.
@@ -1310,6 +1391,7 @@ class AgentBrowser:
                 self._cdp.clear_session_listeners(tab.session.session_id)
         for fid in [k for k, v in self._frame_to_tab.items() if v == tab_id]:
             del self._frame_to_tab[fid]
+            self._subframe_ids.discard(fid)
         if self._active_tab == tab_id:
             self._active_tab = next(iter(self._tabs), None)
 
@@ -1340,7 +1422,7 @@ class AgentBrowser:
 
     def _on_frame_started(self, tab: _TabState, params: dict[str, Any]) -> None:
         # Track top-level navigation start so click-induced navigations wait for loadEventFired.
-        if params.get("frameId") == tab.target_id:
+        if params.get("frameId") in (tab.target_id, tab.main_frame_id):
             tab.nav_started_event.set()
             tab.load_event.clear()
 
@@ -1349,7 +1431,13 @@ class AgentBrowser:
         frame_id = str(frame.get("id") or "")
         if frame_id:
             self._frame_to_tab[frame_id] = tab.id
-        if not frame.get("parentId"):
+        if frame.get("parentId"):
+            if frame_id:
+                self._subframe_ids.add(frame_id)
+        else:
+            if frame_id:
+                tab.main_frame_id = frame_id
+                self._subframe_ids.discard(frame_id)
             url = str(frame.get("url") or "")
             if url:
                 tab.url = url
@@ -1358,7 +1446,7 @@ class AgentBrowser:
             tab.navigated_event.set()
 
     def _on_navigated_within_doc(self, tab: _TabState, params: dict[str, Any]) -> None:
-        if params.get("frameId") == tab.target_id:
+        if params.get("frameId") in (tab.target_id, tab.main_frame_id):
             url = str(params.get("url") or "")
             if url:
                 tab.url = url
@@ -1650,11 +1738,12 @@ class AgentBrowser:
 
         # Settle so post-action DOM/pixel/navigation/new-tab changes are observable.
         if kind not in ("navigate", "back", "forward", "reload", "wait"):
-            if tab.dialog is None:
-                if tab.nav_started_event.is_set() and not tab.load_event.is_set():
-                    await self._wait_load_or_dialog(tab, timeout=NAV_LOAD_TIMEOUT_S)
-                else:
-                    await asyncio.sleep(SETTLE_DELAY_S)
+            if tab.dialog is None and tab.nav_started_event.is_set() and not tab.load_event.is_set():
+                await self._wait_load_or_dialog(tab, timeout=NAV_LOAD_TIMEOUT_S)
+
+        settle_ms = 0
+        if kind != "wait":
+            settle_ms = await self._wait_for_settle(tab)
 
         # If a new tab was opened (e.g. target=_blank), ensure it is attached before returning.
         new_tab_ids = [tid for tid in self._tabs if tid not in tabs_before]
@@ -1678,6 +1767,7 @@ class AgentBrowser:
             "status": "done",
             "detail": detail,
             "changed": changed,
+            "settle_ms": settle_ms,
             "error": "",
         }
 
@@ -2067,9 +2157,11 @@ class AgentBrowser:
         if "dx" in action or "dy" in action:
             dx = float(action.get("dx") or 0.0)
             dy = float(action.get("dy") or 0.0)
+            if not (math.isfinite(dx) and math.isfinite(dy)):
+                return "failed", "", "scroll dx/dy must be finite numbers"
         elif "direction" in action:
             direction = str(action["direction"]).lower()
-            amount = max(0.25, min(5.0, float(action.get("amount", 0.8))))
+            amount = max(0.25, min(SCROLL_MAX_SCREENS, float(action.get("amount", 0.8))))
             dx, dy = 0.0, 0.0
             if direction == "down":
                 dy = vh * amount
@@ -2083,6 +2175,12 @@ class AgentBrowser:
                 return "failed", "", f"invalid scroll direction: {direction!r}"
         else:
             return "failed", "", "scroll requires dx/dy or direction"
+
+        # Defence in depth: never move more than 2 viewport widths/heights in one scroll action.
+        max_dx = float(vw) * SCROLL_MAX_SCREENS
+        max_dy = float(vh) * SCROLL_MAX_SCREENS
+        dx = max(-max_dx, min(max_dx, dx))
+        dy = max(-max_dy, min(max_dy, dy))
 
         if not has_coords:
             await self._cursor_move(tab, x, y, "scroll")
@@ -2269,6 +2367,9 @@ class AgentBrowser:
             tid = await self.new_tab(url)
         except (ValueError, CDPError) as exc:
             return _fail(str(exc))
+        settle_ms = 0
+        if url.lower() != "about:blank" and tid in self._tabs:
+            settle_ms = await self._wait_for_settle(self._tabs[tid])
         changed = _empty_changed()
         changed["new_tab"] = tid
         changed["url"] = True
@@ -2278,6 +2379,7 @@ class AgentBrowser:
             "status": "done",
             "detail": f"opened tab {tid} at {url}",
             "changed": changed,
+            "settle_ms": settle_ms,
             "error": "",
         }
 
@@ -2443,6 +2545,93 @@ class AgentBrowser:
                     pass
         if tab.dialog is None:
             await asyncio.sleep(0.12)
+
+    async def _poll_mutation_count(self, tab: _TabState, *, timeout: float) -> int | None:
+        """Read observer.mutationCount(), racing against dialog opening and swallowing CDP errors."""
+        if tab.dialog is not None or tab.dialog_event.is_set():
+            return None
+        obs_task = asyncio.create_task(self._call_observer(tab, "mutationCount()", timeout=timeout))
+        dlg_task = asyncio.create_task(tab.dialog_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {obs_task, dlg_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if dlg_task in done:
+                self._suppress_task(obs_task)
+                return None
+            dlg_task.cancel()
+            try:
+                await dlg_task
+            except asyncio.CancelledError:
+                pass
+            val = await obs_task
+            return val if isinstance(val, int) else None
+        except asyncio.CancelledError:
+            obs_task.cancel()
+            dlg_task.cancel()
+            raise
+        except CDPError:
+            return None
+
+    async def _wait_for_settle(self, tab: _TabState) -> int:
+        """Wait until observer.mutationCount() stays unchanged for settle_quiet_s, capped at settle_cap_s.
+
+        A JS dialog opening or a CDP error ends the wait quietly. Returns elapsed settle time in ms.
+        """
+        if (
+            tab.dialog is not None
+            or tab.dialog_event.is_set()
+            or self.settle_quiet_s <= 0.0
+            or self.settle_cap_s <= 0.0
+        ):
+            return 0
+
+        start = time.monotonic()
+        cap_deadline = start + self.settle_cap_s
+        poll_s = min(SETTLE_POLL_INTERVAL_S, max(0.01, self.settle_quiet_s / 3.0))
+
+        last_count = await self._poll_mutation_count(
+            tab, timeout=min(2.0, max(0.05, cap_deadline - time.monotonic()))
+        )
+        if last_count is None:
+            return round((time.monotonic() - start) * 1000)
+
+        quiet_since = time.monotonic()
+        while True:
+            if tab.dialog is not None or tab.dialog_event.is_set():
+                break
+            now = time.monotonic()
+            if now >= cap_deadline:
+                break
+            quiet_elapsed = now - quiet_since
+            if quiet_elapsed >= self.settle_quiet_s:
+                break
+            sleep_for = min(poll_s, cap_deadline - now, self.settle_quiet_s - quiet_elapsed)
+            if sleep_for > 0:
+                try:
+                    await asyncio.wait_for(tab.dialog_event.wait(), timeout=sleep_for)
+                    break
+                except TimeoutError:
+                    pass
+            if tab.dialog is not None or tab.dialog_event.is_set():
+                break
+            now = time.monotonic()
+            if now >= cap_deadline:
+                break
+            count = await self._poll_mutation_count(
+                tab, timeout=min(2.0, max(0.05, cap_deadline - now))
+            )
+            if count is None:
+                break
+            now = time.monotonic()
+            if count != last_count:
+                last_count = count
+                quiet_since = now
+            elif (now - quiet_since) >= self.settle_quiet_s:
+                break
+
+        return round((time.monotonic() - start) * 1000)
 
     async def _send_dialog_safe(
         self,
@@ -2652,6 +2841,8 @@ class AgentBrowser:
             b64 = res.get("data")
             if not isinstance(b64, str) or not b64:
                 return None, "empty screenshot data"
+            if self.mode == "window":
+                b64 = await asyncio.to_thread(_fit_jpeg_b64, b64, vw, vh)
             return {"mime": "image/jpeg", "b64": b64, "w": vw, "h": vh}, None
         except (CDPTimeoutError, CDPCommandError, CDPDisconnected, CDPError) as exc:
             return None, str(exc)

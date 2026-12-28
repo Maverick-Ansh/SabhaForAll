@@ -55,6 +55,8 @@ class _TaskGrant:
     origin: str
     policy_ctx: PolicyContext = field(default_factory=PolicyContext)
     granted_at: float = field(default_factory=time.time)
+    last_action_ended_at: float | None = None
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -225,6 +227,7 @@ class HandsDaemon:
         backoff_max_s: float = 30.0,
         manage_browser: bool = True,
         browser_watchdog_s: float = BROWSER_WATCHDOG_S,
+        min_action_gap_s: float | None = None,
     ) -> None:
         self.config = config
         self.state = state if state is not None else HandsState.load(config.state_path)
@@ -242,6 +245,8 @@ class HandsDaemon:
         self.offer_timeout_s = float(offer_timeout_s)
         self._manage_browser = manage_browser
         self._browser_watchdog_s = float(browser_watchdog_s)
+        gap_val = config.min_action_gap_s if min_action_gap_s is None else min_action_gap_s
+        self.min_action_gap_s = max(0.0, float(gap_val))
 
         if browser is not None:
             self.browser = browser
@@ -255,6 +260,8 @@ class HandsDaemon:
                 show_actions=config.show_actions,
                 download_max_mb=config.download_max_mb,
                 on_download_event=self._on_download_event,
+                settle_quiet_s=config.settle_quiet_s,
+                settle_cap_s=config.settle_cap_s,
             )
 
         self.link: LinkClient | None = None
@@ -307,6 +314,9 @@ class HandsDaemon:
         self._dl_log_max_per_window: int = DOWNLOAD_LOG_MAX_PER_MIN
         self._dl_log_window_s: float = DOWNLOAD_LOG_WINDOW_S
         self._act_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+        if self.state.stopped:
+            self._stop_event.set()
         self._current_act_task: asyncio.Task[Any] | None = None
         self._current_act_task_id: str = ""
         self._worker_tasks: set[asyncio.Task[Any]] = set()
@@ -331,6 +341,9 @@ class HandsDaemon:
     async def stop_daemon(self) -> None:
         """Gracefully shut down the daemon (does NOT alter the STOP latch)."""
         self._started = False
+        self._stop_event.set()
+        for g in list(self._grants.values()):
+            g.stop_event.set()
         self._revoke_exec_download(None)
         if self.launcher is not None and hasattr(self.launcher, "abort"):
             try:
@@ -652,6 +665,9 @@ class HandsDaemon:
             return
         self.state.stopped = True
         self.policy.stopped = True
+        self._stop_event.set()
+        for g in list(self._grants.values()):
+            g.stop_event.set()
         self._revoke_exec_download(None)
         self.state.save()
 
@@ -684,7 +700,9 @@ class HandsDaemon:
         self._broadcast("state", self.public_state())
 
     async def _stop_one_task(self, task_id: str) -> None:
-        self._grants.pop(task_id, None)  # first, so nothing new of this task can start
+        grant = self._grants.pop(task_id, None)  # first, so nothing new of this task can start
+        if grant is not None:
+            grant.stop_event.set()
         self._revoke_exec_download(task_id)
         act_task = self._current_act_task
         if act_task is not None and not act_task.done() and self._current_act_task_id == task_id:
@@ -702,6 +720,7 @@ class HandsDaemon:
         """Clear STOP latch locally (console Resume or CLI `resume` only)."""
         self.state.stopped = False
         self.policy.stopped = False
+        self._stop_event.clear()
         self.state.save()
         self.send_status()
         self._log_action({"event": "resume", "stopped": False})
@@ -892,7 +911,9 @@ class HandsDaemon:
     def _handle_task_end(self, frame: dict[str, Any]) -> None:
         task_id = str(frame.get("task") or "")
         state = str(frame.get("state") or "done")
-        self._grants.pop(task_id, None)
+        grant = self._grants.pop(task_id, None)
+        if grant is not None:
+            grant.stop_event.set()
         self._revoke_exec_download(task_id)
         for off in list(self._pending_offers.values()):
             if off.task_id == task_id and not off.future.done():
@@ -1035,6 +1056,42 @@ class HandsDaemon:
             if req_id:
                 self._cache_result(req_id, result)
             self._send_result(req_id, result)
+
+    async def _wait_action_gap(self, grant: _TaskGrant) -> bool:
+        """Enforce at least `min_action_gap_s` from the end of one action to the start of the next.
+
+        Ends immediately on STOP or per-task stop. Uses monotonic deadlines so short Windows
+        timer ticks never wake early. Returns True if ready to run, False if stopped.
+        """
+        if self.state.stopped or grant.task_id not in self._grants or grant.stop_event.is_set():
+            return False
+        if self.min_action_gap_s <= 0.0 or grant.last_action_ended_at is None:
+            return True
+        deadline = grant.last_action_ended_at + self.min_action_gap_s
+        while True:
+            if self.state.stopped or grant.task_id not in self._grants or grant.stop_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return True
+            stop_global = asyncio.create_task(self._stop_event.wait())
+            stop_task = asyncio.create_task(grant.stop_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {stop_global, stop_task},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                stop_global.cancel()
+                stop_task.cancel()
+                raise
+            if done:
+                return False
 
     async def _execute_act_locked(
         self,
@@ -1272,6 +1329,23 @@ class HandsDaemon:
                 self._broadcast("log", self._recent_logs[-1])
                 return res
 
+            # Wait for any remaining per-task minimum gap before re-resolving so the re-resolve stays fresh.
+            if not await self._wait_action_gap(grant):
+                detail = "STOP is active" if self.state.stopped else "stopped"
+                res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
+                self._log_action(
+                    {
+                        "event": "act",
+                        "req_id": req_id,
+                        "task": task_id,
+                        "url": page_url,
+                        "action": safe_action,
+                        "decision": "stopped",
+                        "status": "stopped",
+                    }
+                )
+                return res
+
             # Re-resolve right before executing the approved action (SKYDIVE.md 5.2).
             try:
                 await self._ensure_browser()
@@ -1337,7 +1411,23 @@ class HandsDaemon:
             if decision.reason.startswith("executable download"):
                 approved_exec_download = True
 
-        # 7. Execute action in browser (cancellation-safe for STOP).
+        # 7. Execute action in browser (enforcing per-task minimum gap; cancellation-safe for STOP).
+        if not await self._wait_action_gap(grant):
+            detail = "STOP is active" if self.state.stopped else "stopped"
+            res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
+            self._log_action(
+                {
+                    "event": "act",
+                    "req_id": req_id,
+                    "task": task_id,
+                    "url": page_url,
+                    "action": safe_action,
+                    "decision": "stopped",
+                    "status": "stopped",
+                }
+            )
+            return res
+
         if self.state.stopped:
             return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
 
@@ -1405,6 +1495,7 @@ class HandsDaemon:
             if self._current_act_task is act_task:
                 self._current_act_task = None
                 self._current_act_task_id = ""
+            grant.last_action_ended_at = time.monotonic()
 
         # Update per-task policy context counters and sensitive-domain visits.
         grant.policy_ctx.record_action(_action_signature(action))
@@ -1432,20 +1523,21 @@ class HandsDaemon:
         if _is_sensitive_type(action, resolved):
             detail_for_log = "typed <redacted>"
 
-        self._log_action(
-            {
-                "event": "act",
-                "req_id": req_id,
-                "task": task_id,
-                "url": page_url,
-                "action": safe_action,
-                "decision": decision.kind,
-                "reason": decision.reason,
-                "status": res.get("status"),
-                "detail": detail_for_log,
-                "error": res.get("error", ""),
-            }
-        )
+        act_log: dict[str, Any] = {
+            "event": "act",
+            "req_id": req_id,
+            "task": task_id,
+            "url": page_url,
+            "action": safe_action,
+            "decision": decision.kind,
+            "reason": decision.reason,
+            "status": res.get("status"),
+            "detail": detail_for_log,
+            "error": res.get("error", ""),
+        }
+        if "settle_ms" in res:
+            act_log["settle_ms"] = res["settle_ms"]
+        self._log_action(act_log)
         self._broadcast("log", self._recent_logs[-1])
         return res
 

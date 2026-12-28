@@ -234,6 +234,7 @@ def _make_daemon(tmp_path: Path, hub_origin: str, *, key_hex: str = KEY_HEX, bro
     cfg.set_key_hex(key_hex)
     cfg.hub_url_override = hub_origin
     cfg.save()
+    kw.setdefault("min_action_gap_s", 0.0)
     return HandsDaemon(
         cfg,
         browser=browser or FakeBrowser(),
@@ -1163,6 +1164,120 @@ def test_browser_down_and_relaunch_lifecycle_logging(tmp_path: Path):
                 relaunch_evs = [e for e in lines2 if e.get("event") == "browser.relaunch"]
                 assert len(relaunch_evs) == idx
                 assert relaunch_evs[-1]["previous"] == down_lc
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_min_action_gap_enforced_observe_not_delayed_and_settle_ms_logged(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Next page"
+        act_times: list[tuple[float, float]] = []
+
+        orig_act = browser.act
+
+        async def _timed_act(action: dict[str, Any]) -> dict[str, Any]:
+            t_start = time.monotonic()
+            res = await orig_act(action)
+            res["settle_ms"] = 123
+            t_end = time.monotonic()
+            act_times.append((t_start, t_end))
+            return res
+
+        browser.act = _timed_act  # type: ignore[method-assign]
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, min_action_gap_s=0.25)
+        daemon.config.accept_ui_tasks = True
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+
+            await hub.send({"t": "task.start", "id": "r1", "task": {"id": "t_gap", "text": "test gap", "origin": "ui"}})
+            grant = await hub.recv_until(lambda f: f.get("t") == "task.grant" and f.get("re") == "r1")
+            assert grant["granted"] is True
+
+            # Action 1
+            await hub.send({"t": "observe", "id": "o1", "task": "t_gap", "shot": False})
+            obs1 = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == "o1")
+            await hub.send({"t": "act", "id": "a1", "task": "t_gap", "obs_id": obs1["obs_id"], "action": {"kind": "click", "id": 1}})
+            res1 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a1")
+            assert res1["status"] == "done"
+            # settle_ms is NOT reported to the model/hub.
+            assert "settle_ms" not in res1
+
+            # Observe right after Action 1 must NOT be delayed by min_action_gap_s.
+            t_obs0 = time.monotonic()
+            await hub.send({"t": "observe", "id": "o2", "task": "t_gap", "shot": False})
+            obs2 = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == "o2")
+            obs_elapsed = time.monotonic() - t_obs0
+            assert obs_elapsed < 0.15, f"observe should not wait for min_action_gap_s, took {obs_elapsed:.3f}s"
+
+            # Action 2 immediately after observe must wait until min_action_gap_s after Action 1 ended.
+            await hub.send({"t": "act", "id": "a2", "task": "t_gap", "obs_id": obs2["obs_id"], "action": {"kind": "scroll", "dx": 0, "dy": 100}})
+            res2 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a2")
+            assert res2["status"] == "done"
+            assert len(act_times) == 2
+            gap = act_times[1][0] - act_times[0][1]
+            assert gap >= 0.24, f"expected gap >= 0.25s, got {gap:.3f}s"
+
+            # settle_ms IS recorded in actions.jsonl.
+            lines = [json.loads(l) for l in daemon.config.actions_log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            act_logs = [e for e in lines if e.get("event") == "act" and e.get("req_id") in ("a1", "a2")]
+            assert len(act_logs) == 2
+            assert all(e.get("settle_ms") == 123 for e in act_logs)
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("per_task_stop", [False, True])
+def test_stop_during_gap_wait_cancels_action_without_dispatching(tmp_path: Path, per_task_stop: bool):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Next page"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, min_action_gap_s=2.0)
+        daemon.config.accept_ui_tasks = True
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+
+            await hub.send({"t": "task.start", "id": "r1", "task": {"id": "t_stopgap", "text": "stop during gap", "origin": "ui"}})
+            grant = await hub.recv_until(lambda f: f.get("t") == "task.grant" and f.get("re") == "r1")
+            assert grant["granted"] is True
+
+            # Action 1 completes immediately.
+            await hub.send({"t": "observe", "id": "o1", "task": "t_stopgap", "shot": False})
+            obs1 = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == "o1")
+            await hub.send({"t": "act", "id": "a1", "task": "t_stopgap", "obs_id": obs1["obs_id"], "action": {"kind": "click", "id": 1}})
+            res1 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a1")
+            assert res1["status"] == "done"
+            assert len(browser.act_calls) == 1
+
+            # Action 2 enters the 2.0s gap wait.
+            await hub.send({"t": "observe", "id": "o2", "task": "t_stopgap", "shot": False})
+            obs2 = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == "o2")
+            t0 = time.monotonic()
+            await hub.send({"t": "act", "id": "a2", "task": "t_stopgap", "obs_id": obs2["obs_id"], "action": {"kind": "scroll", "dx": 0, "dy": 100}})
+            await asyncio.sleep(0.08)
+
+            # Trigger STOP or stop-task mid-gap.
+            await daemon.trigger_stop(task_id="t_stopgap" if per_task_stop else None, notify_hub=False)
+            res2 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a2", timeout=1.5)
+            elapsed = time.monotonic() - t0
+            assert res2["status"] == "stopped", res2
+            assert elapsed < 0.8, f"STOP should wake gap wait immediately, took {elapsed:.2f}s"
+            assert len(browser.act_calls) == 1, "nothing should be dispatched after STOP during gap wait"
+            assert daemon.state.stopped is (not per_task_stop)
         finally:
             await daemon.stop_daemon()
             await hub.close()
