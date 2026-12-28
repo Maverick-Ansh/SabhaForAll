@@ -36,9 +36,14 @@ log = logging.getLogger("sabha.skydive.hands.daemon")
 
 APPROVAL_TIMEOUT_S = 300.0
 OFFER_TIMEOUT_S = 900.0
+BROWSER_WATCHDOG_S = 3.0
 RESULT_CACHE_MAX = 500
 RECENT_LOGS_MAX = 200
 MAX_TASKS_KEPT = 100
+
+
+class _BrowserStartError(RuntimeError):
+    """Raised when on-demand relaunch of the managed agent Chrome fails."""
 
 
 @dataclass
@@ -201,6 +206,7 @@ class HandsDaemon:
         backoff_base_s: float = 1.0,
         backoff_max_s: float = 30.0,
         manage_browser: bool = True,
+        browser_watchdog_s: float = BROWSER_WATCHDOG_S,
     ) -> None:
         self.config = config
         self.state = state if state is not None else HandsState.load(config.state_path)
@@ -217,6 +223,7 @@ class HandsDaemon:
         self.approval_timeout_s = float(approval_timeout_s)
         self.offer_timeout_s = float(offer_timeout_s)
         self._manage_browser = manage_browser
+        self._browser_watchdog_s = float(browser_watchdog_s)
 
         if browser is not None:
             self.browser = browser
@@ -270,6 +277,9 @@ class HandsDaemon:
         self._last_screenshot: bytes | None = None
         self._last_screenshot_ts: float = 0.0
 
+        self._browser_lock = asyncio.Lock()
+        self._browser_restarts: int = 0
+        self._last_chrome_status: str = self._chrome_status()
         self._act_lock = asyncio.Lock()
         self._current_act_task: asyncio.Task[Any] | None = None
         self._current_act_task_id: str = ""
@@ -285,8 +295,11 @@ class HandsDaemon:
         self._started = True
         if self._manage_browser and not getattr(self.browser, "is_running", False):
             await self.browser.start()
+        self._last_chrome_status = self._chrome_status()
         if self.link is not None:
             self.link.start()
+        if self._browser_watchdog_s > 0:
+            self._spawn(self._browser_watchdog_loop(), name="browser-watchdog")
         self._broadcast("state", self.public_state())
 
     async def stop_daemon(self) -> None:
@@ -330,6 +343,65 @@ class HandsDaemon:
         task.add_done_callback(_done)
         return task
 
+    def _clear_browser_session_state(self) -> None:
+        """Drop daemon caches and in-flight act bookkeeping bound to the dead Chrome session."""
+        self._latest_obs.clear()
+        act_task = self._current_act_task
+        if act_task is not None and not act_task.done():
+            act_task.cancel()
+        self._current_act_task = None
+        self._current_act_task_id = ""
+        self._last_screenshot = None
+        self._last_screenshot_ts = 0.0
+
+    async def _ensure_browser(self) -> None:
+        """Ensure the managed agent Chrome is running, relaunching it once on demand if it died."""
+        if not self._manage_browser:
+            return
+        if getattr(self.browser, "is_running", False):
+            return
+        async with self._browser_lock:
+            if getattr(self.browser, "is_running", False):
+                return
+            if self.state.stopped:
+                return
+            try:
+                try:
+                    await self.browser.close()
+                except Exception:
+                    log.debug("ignoring error closing stale browser before relaunch", exc_info=True)
+                self._clear_browser_session_state()
+                await self.browser.start()
+            except Exception as exc:
+                self._last_chrome_status = self._chrome_status()
+                self.send_status()
+                self._broadcast("state", self.public_state())
+                reason = str(exc).strip() or type(exc).__name__
+                raise _BrowserStartError(f"the agent Chrome could not be started: {reason}") from exc
+
+            self._browser_restarts += 1
+            self._last_chrome_status = self._chrome_status()
+            self._log_action({"event": "browser.relaunch", "restarts": self._browser_restarts})
+            self.send_status()
+            self._broadcast("state", self.public_state())
+
+    async def _browser_watchdog_loop(self) -> None:
+        """Periodically notice if agent Chrome died while idle and report status without relaunching."""
+        try:
+            while self._started:
+                await asyncio.sleep(self._browser_watchdog_s)
+                if not self._started:
+                    return
+                if self._browser_lock.locked():
+                    continue
+                cur = self._chrome_status()
+                if cur != self._last_chrome_status:
+                    self._last_chrome_status = cur
+                    self.send_status()
+                    self._broadcast("state", self.public_state())
+        except asyncio.CancelledError:
+            return
+
     # ------------------------------------------------------------------ capabilities & status
 
     def _caps(self) -> dict[str, Any]:
@@ -350,11 +422,13 @@ class HandsDaemon:
     def send_status(self) -> None:
         if self.link is None or not self.link.connected:
             return
+        chrome_status = self._chrome_status()
+        self._last_chrome_status = chrome_status
         self.link.send(
             {
                 "t": "status",
                 "stopped": bool(self.state.stopped),
-                "chrome": self._chrome_status(),
+                "chrome": chrome_status,
                 "tabs": self._tab_count(),
                 "caps": self._caps(),
             }
@@ -401,6 +475,7 @@ class HandsDaemon:
             "topic": protocol.topic(key_bytes) if key_bytes else "",
             "stopped": bool(self.state.stopped),
             "chrome": self._chrome_status(),
+            "browser_restarts": self._browser_restarts,
             "tabs": self._tab_count(),
             "mode": self.config.mode,
             "accept_ui_tasks": bool(self.config.accept_ui_tasks),
@@ -629,57 +704,72 @@ class HandsDaemon:
         self._record_task({"id": task_id, "text": text, "origin": origin, "state": "starting"})
 
         # Console tasks auto-grant ONLY when client_id matches a pending locally-generated client_id.
+        granted = False
+        grant_origin = "ui"
+        reason = ""
+        log_reason: str | None = None
+
         if client_id and client_id in self._pending_client_ids and client_id not in self.state.used_client_ids:
             self._pending_client_ids.discard(client_id)
             self.state.mark_client_id_used(client_id)
-            self._grants[task_id] = _TaskGrant(task_id=task_id, text=text, origin="console")
-            self._record_task({"id": task_id, "text": text, "origin": "console", "state": "running"})
-            self._log_action({"event": "task.grant", "task": task_id, "origin": "console", "granted": True})
-            self._send_grant(req_id, task_id, True, "console task")
+            granted = True
+            grant_origin = "console"
+            reason = "console task"
+        elif self.config.accept_ui_tasks:
+            # UI task: auto-grant only if laptop setting accept_ui_tasks is True.
+            granted = True
+            grant_origin = "ui"
+            reason = "accept_ui_tasks enabled"
+            log_reason = "accept_ui_tasks"
+        else:
+            # Otherwise wait for local user to Accept or Decline in the console.
+            loop = asyncio.get_running_loop()
+            offer_id = "of_" + secrets.token_hex(6)
+            offer = _PendingOffer(
+                id=offer_id,
+                req_id=req_id,
+                task_id=task_id,
+                text=text,
+                created=time.time(),
+                future=loop.create_future(),
+            )
+            self._pending_offers[offer_id] = offer
+            self._broadcast("offer", offer.public())
             self._broadcast("state", self.public_state())
-            return
 
-        # UI task: auto-grant only if laptop setting accept_ui_tasks is True.
-        if self.config.accept_ui_tasks:
-            self._grants[task_id] = _TaskGrant(task_id=task_id, text=text, origin="ui")
-            self._record_task({"id": task_id, "text": text, "origin": "ui", "state": "running"})
-            self._log_action({"event": "task.grant", "task": task_id, "origin": "ui", "granted": True, "reason": "accept_ui_tasks"})
-            self._send_grant(req_id, task_id, True, "accept_ui_tasks enabled")
-            self._broadcast("state", self.public_state())
-            return
-
-        # Otherwise wait for local user to Accept or Decline in the console.
-        loop = asyncio.get_running_loop()
-        offer_id = "of_" + secrets.token_hex(6)
-        offer = _PendingOffer(
-            id=offer_id,
-            req_id=req_id,
-            task_id=task_id,
-            text=text,
-            created=time.time(),
-            future=loop.create_future(),
-        )
-        self._pending_offers[offer_id] = offer
-        self._broadcast("offer", offer.public())
-        self._broadcast("state", self.public_state())
-
-        try:
-            granted, reason = await asyncio.wait_for(offer.future, timeout=self.offer_timeout_s)
-        except TimeoutError:
-            granted, reason = False, "timed out waiting for laptop acceptance"
-        finally:
-            self._pending_offers.pop(offer_id, None)
+            try:
+                granted, reason = await asyncio.wait_for(offer.future, timeout=self.offer_timeout_s)
+            except TimeoutError:
+                granted, reason = False, "timed out waiting for laptop acceptance"
+            finally:
+                self._pending_offers.pop(offer_id, None)
+            log_reason = reason
 
         if granted and self.state.stopped:
             granted, reason = False, "STOP is active"
+            log_reason = reason
 
         if granted:
-            self._grants[task_id] = _TaskGrant(task_id=task_id, text=text, origin="ui")
-            self._record_task({"id": task_id, "text": text, "origin": "ui", "state": "running"})
-        else:
-            self._record_task({"id": task_id, "text": text, "origin": "ui", "state": "declined"})
+            try:
+                await self._ensure_browser()
+            except _BrowserStartError as exc:
+                granted, reason = False, str(exc)
+                log_reason = reason
 
-        self._log_action({"event": "task.grant", "task": task_id, "origin": "ui", "granted": granted, "reason": reason})
+        if granted and self.state.stopped:
+            granted, reason = False, "STOP is active"
+            log_reason = reason
+
+        if granted:
+            self._grants[task_id] = _TaskGrant(task_id=task_id, text=text, origin=grant_origin)
+            self._record_task({"id": task_id, "text": text, "origin": grant_origin, "state": "running"})
+        else:
+            self._record_task({"id": task_id, "text": text, "origin": grant_origin, "state": "declined"})
+
+        log_entry: dict[str, Any] = {"event": "task.grant", "task": task_id, "origin": grant_origin, "granted": granted}
+        if log_reason is not None:
+            log_entry["reason"] = log_reason
+        self._log_action(log_entry)
         self._send_grant(req_id, task_id, granted, reason)
         self._broadcast("state", self.public_state())
 
@@ -764,6 +854,23 @@ class HandsDaemon:
             self._send_error(req_id, "task not granted")
             return
 
+        restarts_before = self._browser_restarts
+        try:
+            await self._ensure_browser()
+        except _BrowserStartError as exc:
+            self._send_error(req_id, str(exc))
+            return
+
+        if self.state.stopped:
+            self._send_error(req_id, "stopped", status="stopped")
+            return
+        if task_id not in self._grants:
+            self._send_error(req_id, "task not granted")
+            return
+
+        if tab is not None and self._browser_restarts != restarts_before:
+            tab = None
+
         try:
             obs = await self.browser.observe(tab=tab, shot=shot, max_elems=max_elems)
         except Exception as exc:
@@ -841,6 +948,38 @@ class HandsDaemon:
 
         if not isinstance(action, dict) or not action.get("kind"):
             return {"status": "failed", "detail": "invalid action", "changed": _empty_changed(), "error": "invalid action"}
+
+        # 2.5. Ensure managed Chrome is running before checking obs_id or resolving targets.
+        # If Chrome died and relaunches here, _latest_obs is cleared so any pre-relaunch obs_id
+        # fails step 3 with "stale observation".
+        try:
+            await self._ensure_browser()
+        except _BrowserStartError as exc:
+            msg = str(exc)
+            res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+            self._log_action(
+                {
+                    "event": "act",
+                    "req_id": req_id,
+                    "task": task_id,
+                    "action": _sanitize_action(action),
+                    "decision": "browser_down",
+                    "status": "failed",
+                    "error": msg,
+                }
+            )
+            return res
+
+        if self.state.stopped:
+            res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+            self._log_action({"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"})
+            return res
+        if task_id not in self._grants:
+            res = {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
+            self._log_action({"event": "act", "req_id": req_id, "task": task_id, "decision": "reject", "status": "failed", "error": "task not granted"})
+            return res
+
+        restarts_at_obs = self._browser_restarts
 
         # 3. Observation freshness & one-act-per-observation check (SKYDIVE.md 3.4).
         kind = str(action.get("kind") or "")
@@ -1024,6 +1163,38 @@ class HandsDaemon:
 
             # Re-resolve right before executing the approved action (SKYDIVE.md 5.2).
             try:
+                await self._ensure_browser()
+            except _BrowserStartError as exc:
+                msg = str(exc)
+                return {
+                    "status": "failed",
+                    "detail": msg,
+                    "changed": _empty_changed(),
+                    "error": msg,
+                }
+            if self.state.stopped:
+                return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+            if task_id not in self._grants:
+                return {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
+            if self._browser_restarts != restarts_at_obs:
+                msg = "the page changed after approval"
+                res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+                self._log_action(
+                    {
+                        "event": "act",
+                        "req_id": req_id,
+                        "task": task_id,
+                        "url": page_url,
+                        "action": safe_action,
+                        "decision": "ask",
+                        "approval": "invalidated_page_changed",
+                        "reason": decision.reason,
+                        "status": "failed",
+                    }
+                )
+                self._broadcast("log", self._recent_logs[-1])
+                return res
+            try:
                 resolved_after = await self.browser.resolve(action)
             except Exception as exc:
                 return {
@@ -1056,20 +1227,51 @@ class HandsDaemon:
         if self.state.stopped:
             return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
 
+        try:
+            await self._ensure_browser()
+        except _BrowserStartError as exc:
+            msg = str(exc)
+            return {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+        if self.state.stopped:
+            return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+        if task_id not in self._grants:
+            return {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
+        if self._browser_restarts != restarts_at_obs:
+            res = {"status": "failed", "detail": "stale observation", "changed": _empty_changed(), "error": "stale observation"}
+            self._log_action(
+                {
+                    "event": "act",
+                    "req_id": req_id,
+                    "task": task_id,
+                    "action": safe_action,
+                    "decision": "stale_obs",
+                    "status": "failed",
+                }
+            )
+            return res
+
         act_task = asyncio.create_task(self.browser.act(action), name=f"browser-act-{req_id}")
         self._current_act_task = act_task
         self._current_act_task_id = task_id
         try:
             res = await act_task
         except asyncio.CancelledError:
-            # STOP (latched) or "stop this task" (grant dropped) cancelled it: answer, so the hub knows. Any other
-            # cancel (the daemon shutting down) propagates.
+            # STOP (latched) or "stop this task" (grant dropped) cancelled it: answer, so the hub knows.
+            # If the browser restarted mid-action, report failure instead of crashing the worker.
+            # Any other cancel (the daemon shutting down) propagates.
             if self.state.stopped or task_id not in self._grants:
                 res = {
                     "status": "stopped",
                     "detail": "stopped during execution",
                     "changed": _empty_changed(),
                     "error": "stopped",
+                }
+            elif self._started and self._current_act_task is not act_task:
+                res = {
+                    "status": "failed",
+                    "detail": "browser restarted during execution",
+                    "changed": _empty_changed(),
+                    "error": "browser restarted",
                 }
             else:
                 raise

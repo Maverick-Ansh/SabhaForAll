@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,8 +46,9 @@ class FakeBrowser:
     def __init__(self) -> None:
         self.is_running = True
         self.chrome_version = "159.0.0.0"
-        self.active_tab = "T1"
-        self._tabs = {"T1": True}
+        self.active_tab: str | None = "T1"
+        self._tabs: dict[str, bool] = {"T1": True}
+        self._next_tab_num = 2
         self.url = "https://example.com/form"
         self.target: dict[str, Any] = {
             "id": 1,
@@ -62,15 +64,41 @@ class FakeBrowser:
         self.slow_act_delay: float = 0.0
         self.slow_act_started = asyncio.Event()
         self.released_on_cancel = False
+        self.start_calls: int = 0
+        self.close_calls: int = 0
+        self.start_delay: float = 0.0
+        self.start_error: Exception | None = None
+
+    def kill(self) -> None:
+        """Simulate the agent Chrome crashing or its window being closed."""
+        self.is_running = False
+        self._tabs = {}
+        self.active_tab = None
 
     async def start(self) -> None:
+        self.start_calls += 1
+        if self.start_delay > 0:
+            await asyncio.sleep(self.start_delay)
+        if self.start_error is not None:
+            raise self.start_error
         self.is_running = True
+        tid = f"T{self._next_tab_num}"
+        self._next_tab_num += 1
+        self.active_tab = tid
+        self._tabs = {tid: True}
 
     async def close(self) -> None:
+        self.close_calls += 1
         self.is_running = False
+        self._tabs = {}
+        self.active_tab = None
 
     async def observe(self, tab: str | None = None, shot: bool = True, max_elems: int = 150) -> dict[str, Any]:
+        if not self.is_running:
+            raise RuntimeError("browser is not running")
         tid = tab or self.active_tab
+        if not tid or tid not in self._tabs:
+            raise KeyError(f"Unknown agent tab: {tid!r}")
         return {
             "tab": tid,
             "url": self.url,
@@ -85,6 +113,8 @@ class FakeBrowser:
         }
 
     async def resolve(self, action: dict[str, Any]) -> dict[str, Any]:
+        if not self.is_running:
+            raise RuntimeError("browser is not running")
         return {
             "url": self.url,
             "domain": "example.com",
@@ -95,6 +125,8 @@ class FakeBrowser:
         }
 
     async def act(self, action: dict[str, Any]) -> dict[str, Any]:
+        if not self.is_running:
+            raise RuntimeError("browser is not running")
         self.act_calls.append(dict(action))
         if self.slow_act_delay > 0:
             self.slow_act_started.set()
@@ -562,6 +594,318 @@ def test_model_state_comes_from_the_hub_not_from_connecting(tmp_path: Path):
             assert daemon.public_state()["connection"]["model"] == "ready"
         finally:
             await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_relaunch_on_observe_and_single_relaunch_for_concurrent_observes(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+            daemon.update_settings(accept_ui_tasks=True)
+
+            await hub.send({"id": "ts", "t": "task.start", "task": {"id": "t_rel", "text": "Browse", "origin": "ui"}})
+            grant = await hub.recv_until(lambda f: f.get("re") == "ts")
+            assert grant["granted"] is True
+            assert daemon.public_state()["browser_restarts"] == 0
+
+            # Initial observe on T1.
+            await hub.send({"id": "o0", "t": "observe", "task": "t_rel", "shot": False})
+            o0 = await hub.recv_until(lambda f: f.get("re") == "o0")
+            assert o0["t"] == "obs" and o0["tab"] == "T1"
+
+            # Kill Chrome; next observe (even referencing old tab T1) relaunches onto the new initial tab.
+            browser.kill()
+            assert daemon.public_state()["chrome"] == "down"
+            await hub.send({"id": "o1", "t": "observe", "task": "t_rel", "tab": "T1", "shot": False})
+            o1 = await hub.recv_until(lambda f: f.get("re") == "o1")
+            assert o1["t"] == "obs" and o1["tab"] == "T2"
+            assert browser.is_running is True
+            assert browser.start_calls == 1
+            assert browser.close_calls == 1
+            assert daemon.public_state()["browser_restarts"] == 1
+            assert daemon.public_state()["chrome"] == "up"
+
+            # Kill Chrome again and fire two concurrent observes: lock must ensure only ONE relaunch.
+            browser.kill()
+            browser.start_delay = 0.08
+            await hub.send({"id": "oc1", "t": "observe", "task": "t_rel", "shot": False})
+            await hub.send({"id": "oc2", "t": "observe", "task": "t_rel", "shot": False})
+
+            seen: dict[str, dict[str, Any]] = {}
+            deadline = time.monotonic() + 5.0
+            while len(seen) < 2:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"timed out waiting for concurrent observes; got {list(seen)}"
+                frame = await asyncio.wait_for(hub.inbox.get(), timeout=remaining)
+                if frame.get("re") in ("oc1", "oc2"):
+                    seen[frame["re"]] = frame
+
+            assert seen["oc1"]["t"] == "obs" and seen["oc1"]["tab"] == "T3"
+            assert seen["oc2"]["t"] == "obs" and seen["oc2"]["tab"] == "T3"
+            assert browser.start_calls == 2
+            assert daemon.public_state()["browser_restarts"] == 2
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_failed_relaunch_returns_clean_error_and_refuses_grant(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Next"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+            daemon.update_settings(accept_ui_tasks=True)
+
+            await hub.send({"id": "ts1", "t": "task.start", "task": {"id": "t_fail", "text": "Work", "origin": "ui"}})
+            g1 = await hub.recv_until(lambda f: f.get("re") == "ts1")
+            assert g1["granted"] is True
+
+            await hub.send({"id": "o_init", "t": "observe", "task": "t_fail", "shot": False})
+            o_init = await hub.recv_until(lambda f: f.get("re") == "o_init")
+            assert o_init["t"] == "obs"
+
+            # Kill Chrome and make relaunch fail.
+            browser.kill()
+            browser.start_error = RuntimeError("chrome binary missing")
+
+            # observe gets clean error frame.
+            await hub.send({"id": "o_fail", "t": "observe", "task": "t_fail", "shot": False})
+            err_obs = await hub.recv_until(lambda f: f.get("re") == "o_fail")
+            assert err_obs["t"] == "error"
+            assert err_obs["error"] == "the agent Chrome could not be started: chrome binary missing"
+
+            # act gets clean failed result frame.
+            await hub.send({
+                "id": "a_fail",
+                "t": "act",
+                "task": "t_fail",
+                "obs_id": o_init["obs_id"],
+                "action": {"kind": "click", "id": 1},
+            })
+            res_act = await hub.recv_until(lambda f: f.get("re") == "a_fail")
+            assert res_act["t"] == "result" and res_act["status"] == "failed"
+            assert res_act["error"] == "the agent Chrome could not be started: chrome binary missing"
+
+            # task.start refuses grant cleanly and does NOT leave task granted.
+            await hub.send({"id": "ts2", "t": "task.start", "task": {"id": "t_fail2", "text": "Work 2", "origin": "ui"}})
+            g2 = await hub.recv_until(lambda f: f.get("re") == "ts2")
+            assert g2["t"] == "task.grant" and g2["granted"] is False
+            assert g2["reason"] == "the agent Chrome could not be started: chrome binary missing"
+            assert "t_fail2" not in daemon._grants
+            assert daemon.public_state()["browser_restarts"] == 0
+
+            # Once start succeeds again, task.start relaunches and grants normally.
+            browser.start_error = None
+            await hub.send({"id": "ts3", "t": "task.start", "task": {"id": "t_ok", "text": "Work 3", "origin": "ui"}})
+            g3 = await hub.recv_until(lambda f: f.get("re") == "ts3")
+            assert g3["t"] == "task.grant" and g3["granted"] is True
+            assert "t_ok" in daemon._grants
+            assert daemon.public_state()["browser_restarts"] == 1
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_watchdog_reports_chrome_down_without_relaunching_while_idle(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.05)
+        ev_q = daemon.subscribe_events()
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            st_up = await hub.recv_until(lambda f: f.get("t") == "status")
+            assert st_up["chrome"] == "up"
+
+            # Drain any startup console events.
+            while not ev_q.empty():
+                ev_q.get_nowait()
+
+            # Simulate user closing the Chrome window while idle.
+            browser.kill()
+
+            # Watchdog must notice and send status chrome="down" to hub and state event to console.
+            st_down = await hub.recv_until(lambda f: f.get("t") == "status" and f.get("chrome") == "down", timeout=3.0)
+            assert st_down["chrome"] == "down" and st_down["tabs"] == 0
+
+            saw_console_down = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                remaining = max(0.03, deadline - time.monotonic())
+                try:
+                    ev = await asyncio.wait_for(ev_q.get(), timeout=min(0.1, remaining))
+                except TimeoutError:
+                    continue
+                if ev.get("type") == "state" and ev.get("data", {}).get("chrome") == "down":
+                    saw_console_down = True
+                    break
+            assert saw_console_down is True
+
+            # Wait across several watchdog intervals while idle: Chrome must NOT be relaunched.
+            idle_until = time.monotonic() + 0.25
+            while time.monotonic() < idle_until:
+                await asyncio.sleep(0.05)
+            assert browser.start_calls == 0
+            assert browser.is_running is False
+            assert daemon.public_state()["browser_restarts"] == 0
+        finally:
+            daemon.unsubscribe_events(ev_q)
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_act_with_pre_relaunch_obs_id_is_refused(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Next"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+            daemon.update_settings(accept_ui_tasks=True)
+
+            await hub.send({"id": "ts", "t": "task.start", "task": {"id": "t_obs", "text": "Click", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts")
+
+            # Observe before Chrome dies.
+            await hub.send({"id": "o1", "t": "observe", "task": "t_obs", "shot": False})
+            o1 = await hub.recv_until(lambda f: f.get("re") == "o1")
+            pre_obs_id = o1["obs_id"]
+
+            # Kill Chrome, then send an act carrying the pre-relaunch obs_id.
+            # Act relaunches Chrome, clears obs_id cache, and refuses with "stale observation".
+            browser.kill()
+            await hub.send({
+                "id": "a_stale",
+                "t": "act",
+                "task": "t_obs",
+                "obs_id": pre_obs_id,
+                "action": {"kind": "click", "id": 1},
+            })
+            r_stale = await hub.recv_until(lambda f: f.get("re") == "a_stale")
+            assert r_stale["t"] == "result" and r_stale["status"] == "failed"
+            assert "stale observation" in r_stale["error"]
+            assert browser.is_running is True
+            assert browser.start_calls == 1
+            assert len(browser.act_calls) == 0
+
+            # A fresh observe on the relaunched Chrome allows the next act to succeed.
+            await hub.send({"id": "o2", "t": "observe", "task": "t_obs", "shot": False})
+            o2 = await hub.recv_until(lambda f: f.get("re") == "o2")
+            assert o2["t"] == "obs" and o2["tab"] == "T2"
+
+            await hub.send({
+                "id": "a_ok",
+                "t": "act",
+                "task": "t_obs",
+                "obs_id": o2["obs_id"],
+                "action": {"kind": "click", "id": 1},
+            })
+            r_ok = await hub.recv_until(lambda f: f.get("re") == "a_ok")
+            assert r_ok["status"] == "done" and len(browser.act_calls) == 1
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_no_relaunch_under_stop_or_unmanaged_browser(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Next"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+            daemon.update_settings(accept_ui_tasks=True)
+
+            await hub.send({"id": "ts", "t": "task.start", "task": {"id": "t_st", "text": "Work", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts")
+            await hub.send({"id": "o1", "t": "observe", "task": "t_st", "shot": False})
+            o1 = await hub.recv_until(lambda f: f.get("re") == "o1")
+
+            # Latch STOP and kill Chrome.
+            await daemon.trigger_stop()
+            browser.kill()
+
+            await hub.send({"id": "o_stop", "t": "observe", "task": "t_st", "shot": False})
+            e_stop = await hub.recv_until(lambda f: f.get("re") == "o_stop")
+            assert e_stop["t"] == "error" and e_stop.get("status") == "stopped"
+
+            await hub.send({
+                "id": "a_stop",
+                "t": "act",
+                "task": "t_st",
+                "obs_id": o1["obs_id"],
+                "action": {"kind": "click", "id": 1},
+            })
+            r_stop = await hub.recv_until(lambda f: f.get("re") == "a_stop")
+            assert r_stop["t"] == "result" and r_stop["status"] == "stopped"
+
+            await hub.send({"id": "ts_stop", "t": "task.start", "task": {"id": "t_st2", "text": "More", "origin": "ui"}})
+            g_stop = await hub.recv_until(lambda f: f.get("re") == "ts_stop")
+            assert g_stop["t"] == "task.grant" and g_stop["granted"] is False
+
+            assert browser.start_calls == 0
+            assert browser.is_running is False
+            assert daemon.public_state()["browser_restarts"] == 0
+        finally:
+            await daemon.stop_daemon()
+
+        # Also verify manage_browser=False never relaunches an injected browser.
+        browser2 = FakeBrowser()
+        daemon2 = _make_daemon(
+            tmp_path / "unmanaged",
+            hub.origin,
+            browser=browser2,
+            manage_browser=False,
+            browser_watchdog_s=0.0,
+        )
+        try:
+            await daemon2.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+            daemon2.update_settings(accept_ui_tasks=True)
+            await hub.send({"id": "ts_u", "t": "task.start", "task": {"id": "t_u", "text": "Work", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts_u")
+
+            browser2.kill()
+            await hub.send({"id": "o_u", "t": "observe", "task": "t_u", "shot": False})
+            e_u = await hub.recv_until(lambda f: f.get("re") == "o_u")
+            assert e_u["t"] == "error"
+            assert browser2.start_calls == 0
+            assert daemon2.public_state()["browser_restarts"] == 0
+        finally:
+            await daemon2.stop_daemon()
             await hub.close()
 
     asyncio.run(run())
