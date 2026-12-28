@@ -184,11 +184,13 @@ Rules:
  "tabs":[{"id":"T1","url":"…","title":"…","active":true}],
  "dialog":null | {"type":"alert|confirm|prompt|beforeunload","message":"…"},
  "frames":{"cross_origin":2},
+ "downloads":[{"name":"report.pdf","bytes":1258291,"total":1258291,"state":"done","reason":""}],
  "ts":1735400000.0}
 ```
 `box` is in CSS pixels of the viewport, the same space as the screenshot (`shot.w == viewport.w`). Password
 fields have `"value":"•••"` and `"type":"password"`. Only elements whose box intersects the viewport are
-listed, in reading order, at most `max_elems`.
+listed, in reading order, at most `max_elems`. `downloads` holds up to the last 10 download records since the
+current task was granted (`state`: `"in progress"`, `"done"`, `"blocked"`, `"canceled"`, `"failed"`).
 
 `result`:
 ```json
@@ -212,7 +214,7 @@ the latest observation only.
 | `click` | `element` (what it is), `x`, `y`, optional `id`, optional `button` (`left`/`right`/`middle`), optional `clicks` (1/2) | `{"kind":"click","id":12?,"x":612,"y":48,"button":"left","clicks":1,"element":"Run all button"}` |
 | `type` | `text`, optional `element`/`x`/`y`/`id` (focus first), optional `clear` (bool), optional `submit` (bool: press Enter after) | `{"kind":"type",...}` |
 | `press` | `keys`: e.g. `"Enter"`, `"Control+A"`, `"Shift+Tab"`, `"Control+Shift+Enter"` | `{"kind":"press","keys":"Control+A"}` |
-| `scroll` | `direction` (`up`/`down`/`left`/`right`), `amount` (screens, 0.25..5, default 0.8), optional `x`,`y` | `{"kind":"scroll","dx":0,"dy":640,"x":640,"y":400}` |
+| `scroll` | `direction` (`up`/`down`/`left`/`right`), `amount` (screens, 0.25..2, default 0.8; more is cut to 2), optional `x`,`y` | `{"kind":"scroll","dx":0,"dy":640,"x":640,"y":400}` |
 | `hover` | `element`, `x`, `y`, optional `id` | `{"kind":"hover",...}` |
 | `drag` | `from_x`,`from_y`,`to_x`,`to_y` | `{"kind":"drag",...}` |
 | `select_option` | `element`, `x`, `y`, optional `id`, `option` (visible text) | `{"kind":"select","id":..,"option":"…"}` |
@@ -231,7 +233,9 @@ Hands execution (CDP, all in the agent tab, no OS input):
   `x,y` only: if an interactive element's box contains the point, keep the point; otherwise snap to the
   nearest interactive element within 12 px, else click the raw point (canvases, iframes).
 - Text: `Input.insertText` (any script, emoji), after focusing; `clear` selects all and deletes first.
-  Read the field back when possible and report a mismatch.
+  Read the field back when possible: without `submit`, a mismatch is noted on a `done` result; when
+  `submit` is requested and the readback mismatches, the action fails with the field's content in the
+  detail and does not press Enter.
 - Keys: `Input.dispatchKeyEvent` `rawKeyDown`/`char`/`keyUp` with `key`, `code`, `windowsVirtualKeyCode`
   and modifiers. `Control` maps to `Meta` on macOS only for the shortcuts `A C V X Z`.
 - Before every pointer action the hands re-read the element under the point
@@ -252,8 +256,25 @@ Hands execution (CDP, all in the agent tab, no OS input):
   CDP `Fetch` before it is sent. Refused: loopback, private, link-local and reserved addresses (IPv4 and IPv6,
   including mapped forms), `localhost` and `*.local`, URLs with credentials, and the user's deny list. So the
   agent cannot open the local console, the CDP port, the router or other machines on your network.
-- No shell, no file system, no clipboard. Downloads, uploads and file pickers are refused; permission prompts
-  (camera, microphone, location, notifications) are denied.
+- No shell, no arbitrary file system access, no clipboard; the agent never opens or runs files. Uploads and
+  file pickers are refused; permission prompts (camera, microphone, location, notifications) are denied.
+  A `navigate` straight to a file ends with `net::ERR_ABORTED` because Chrome turns it into a download; when a
+  download started within 1.5 s it counts as done and the result names the download.
+  Downloads are saved into `<home>/SabhaSkydive/downloads` via CDP `allowAndName` (written under a GUID and
+  renamed on completion to a sanitized, collision-numbered filename up to 150 characters, stripping Unicode
+  bidi controls and zero-width characters first, avoiding Windows reserved names and never overwriting).
+  Allowed download schemes are `http`, `https`, `blob` and `data`; `http(s)` hosts must pass the same network
+  guard as Document requests. Active downloads are tracked in a dedicated registry separate from the 50-record
+  history (history eviction never drops active downloads; browser close/relaunch marks active downloads
+  `"failed"` with `"the agent Chrome closed during the download"`, and events from prior browser generations
+  are ignored). On completion, an async task verifies the GUID file exists for up to 2 s and re-checks its
+  real on-disk size against `download_max_mb` before renaming (deleting it and marking it blocked if over, or
+  marking it failed if the file never appears). Blocked or canceled downloads delete both `<guid>` and
+  `<guid>.crdownload` with retries over ~2 s (and again on late progress events), and browser start removes
+  orphan UUID / `.crdownload` files not owned by an active download. Downloads are cancelled if they exceed
+  `download_max_mb` (default 1024 MiB), if less than 2 GiB is free on the downloads drive at start, if 3
+  downloads are already in progress, or if the original suggested name, URL path, or final sanitized name has
+  an executable/script extension without a live single-use approval token for the current task.
 - Desktop control (outside Chrome) is off unless the user turns it on in the console; v1 offers none.
 - STOP (console button, `python -m sabha.skydive.hands stop`, or STOP in the Sabha UI) takes effect at once:
   the action queue is dropped, input in flight is released (no key or button stays pressed), and every later
@@ -262,7 +283,9 @@ Hands execution (CDP, all in the agent tab, no OS input):
 - "Stop this task" in the Sabha UI (`stop` with a task id) ends only that task on the laptop: its grant is
   dropped and its action in flight, approvals and offer are cancelled (the action answers `stopped`). Nothing
   is latched, because the person stopped one task, not the laptop.
-- Per task: at most 60 actions and 30 minutes (configurable); at most 3 identical actions in a row.
+- Per task: at most 150 actions and 90 minutes, the same limits as the box (`max_actions_per_task` and
+  `max_task_minutes` in `policy.json`); at most 3 identical actions in a row. A `policy.json` that still holds
+  the old defaults (60 and 30) is read as 150 and 90; any other value you set stays.
 
 ### 5.2 Ask first (approval needed)
 
@@ -278,8 +301,16 @@ The hands classify each action before running it:
 - Typing into a password field or a field with `autocomplete` `cc-*` / one-time-code, or text that looks
   like a card number (Luhn) or a key/token.
 - The first navigation to a domain in the sensitive list (banks, payments, government, crypto exchanges;
-  user-editable), and any download of an executable type (`.exe .msi .bat .cmd .ps1 .vbs .js .scr .jar
-  .apk .dmg .pkg`).
+  user-editable), and any download of an executable or script type (`.exe .msi .bat .cmd .ps1 .vbs .js .scr
+  .jar .apk .dmg .pkg .com .lnk .hta .cpl .msc .reg .wsf .wsh .vbe .jse .psm1 .psd1 .msix .msixbundle .appx
+  .appxbundle .appinstaller .iso .img .vhd .vhdx .scf .pif .application .gadget .chm .xll .url .library-ms
+  .settingcontent-ms .sh .run .deb .rpm .appimage .command`, matched case-insensitively by suffix on the
+  original suggested name, URL path, and final sanitized name). When the user approves an action whose policy
+  reason starts with `"executable download"`, the hands daemon grants a single-use, task-scoped approval token
+  lasting 30 s (`allow_executable_download`), valid on any agent tab of that task (including an approved
+  `new_tab`). The first executable download it allows consumes the token, and the daemon revokes it
+  synchronously on STOP latch, per-task stop, grant drop, task end, and browser close or relaunch; without a
+  live token, executable downloads are cancelled.
 - Kaggle/Colab specific: deleting notebooks or datasets, "Stop session", "Factory reset".
 
 A matching action is not run. The hands send `approval.ask`, show it in the console, and wait up to 5
@@ -307,8 +338,13 @@ that talks the model into "click Pay" still needs your approval.
 ### 5.5 Logs
 
 The hands keep `<home>/SabhaSkydive/logs/actions.jsonl`: every action, decision, result and URL (no
-screenshots, typed text into password fields is never logged). The hub keeps the task transcript (with
-screenshot thumbnails) in its data dir like every other Sabha run.
+screenshots, typed text into password fields is never logged). Download events are rate-limited to at most 30
+per minute in `actions.jsonl` and console broadcasts; dropped events are counted and logged as one
+`download.suppressed` summary event (`{"event":"download.suppressed","count":n}`) when the window rolls over.
+When the watchdog notices the agent Chrome went from `up` to `down`, it logs a `browser.down` event with the
+browser's lifecycle info (`pid`, `reused`, `exit_code`, `process_alive`, `cdp_connected`) and a `why`
+explanation; subsequent `browser.relaunch` entries include the pre-close lifecycle info under `"previous"`.
+The hub keeps the task transcript (with screenshot thumbnails) in its data dir like every other Sabha run.
 
 ## 6. The hands daemon (laptop)
 
@@ -316,9 +352,10 @@ screenshot thumbnails) in its data dir like every other Sabha run.
 `aiohttp` and `cryptography` (both already Sabha dependencies). It must not import the hub modules.
 
 - Config: `<home>/.sabha-skydive/config.json` (`key` (DPAPI-protected on Windows), `ntfy_server`,
-  `hub_url_override`, `chrome_path`, `mode`: `headless` (default) | `window`, `console_port` 47900,
-  `console_token`, `accept_ui_tasks` false, `kaggle_notebook_url`), `policy.json` (deny list, sensitive
-  domains, extra risky words), and `state.json` (STOP latch, last good hub URL, used client ids).
+  `hub_url_override`, `chrome_path`, `mode`: `headless` (default) | `window`, `show_actions`: `true`,
+  `download_max_mb`: `1024`, `console_port` 47900, `console_token`, `accept_ui_tasks` false,
+  `kaggle_notebook_url`), `policy.json` (deny list, sensitive domains, extra risky words), and `state.json`
+  (STOP latch, last good hub URL, used client ids).
 - `run`: start Chrome (below), the console, the rendezvous watcher and the link client; reconnect forever.
 - `login launcher` / `login agent [--url https://x.com]`: open that profile's Chrome in a visible window,
   without a debugging port, on kaggle.com (launcher), accounts.google.com and kaggle.com (agent), or the
@@ -333,16 +370,36 @@ screenshot thumbnails) in its data dir like every other Sabha run.
 - Chrome: `<chrome> --user-data-dir=<profile dir> --remote-debugging-port=0
   --no-first-run --no-default-browser-check --disable-background-timer-throttling
   --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-gpu
-  --window-size=1280,900` (+ `--headless=new` in headless mode). The DevTools port is read from
-  `<profile>/DevToolsActivePort`. If Chrome dies it is restarted and the tabs reopened at their last URLs.
-  The agent window stays rendering when covered by other windows; if it is minimised, screenshots time
-  out after 3 s and the observation says so (elements still work).
-- Viewport: `Emulation.setDeviceMetricsOverride` 1280x800, dpr 1, so screenshots and coordinates share one
-  space whatever the window size. `Emulation.setFocusEmulationEnabled` so pages behave as if focused.
+  --deny-permission-prompts --window-size=1280,900` (`+ --headless=new` in headless mode, or
+  `+ --start-maximized` in window mode). Chrome ignores `--start-maximized` when the profile has a saved
+  window placement, so in window mode the hands also send `Browser.setWindowBounds {windowState:"maximized"}`
+  once at start (a refusal is ignored). The DevTools port is read from `<profile>/DevToolsActivePort`. If
+  Chrome dies it is restarted on demand when the next task/observe/act arrives. The agent window stays
+  rendering when covered by other windows; if it is minimised, screenshots time out after 3 s and the
+  observation says so (elements still work).
+- Viewport and visible window mode: in headless mode, `Emulation.setDeviceMetricsOverride` fixes 1280x800,
+  dpr 1. In window mode, it sends `width: 0, height: 0, deviceScaleFactor: 1` so the page fills the real
+  maximized window and follows resizes. At every observation the CSS viewport (`window.innerWidth` /
+  `window.innerHeight`) is measured live and used for `obs.viewport`, `shot.w`/`shot.h`, and scrolling;
+  before pointer actions with coordinates or an element id, the stale-viewport guard fails closed—a >2 px
+  resize since `last_obs` fails with `"stale observation: the window was resized"` and an unmeasurable
+  viewport fails with `"stale observation: could not measure the window"`. Direction-only scroll measures the
+  viewport fresh to compute the scroll amount. `Emulation.setFocusEmulationEnabled` keeps pages behaving as
+  focused. In window mode when `show_actions` is true (default), a page-side cursor overlay (a plain `div`
+  with a closed shadow root, excluded from observations and the MutationObserver strictly by node identity)
+  glides (~180 ms, waited ~200 ms) with an action pill before target resolution and validation so input
+  dispatches immediately after validation with no race, fires its click ripple after dispatch, and is hidden
+  right before every screenshot and pixel hash. Typing into password, `one-time-code`, and `cc-*` fields
+  always uses a single `Input.insertText` (never animated); other fields animate one code point at a time
+  (~28 ms/char, chunked above 80 chars to stay within ~2.5 s), marking the focused target in `observer.js` via
+  `WeakRef` and checking identity (plus dialog/navigation state) before each chunk—aborting cleanly with
+  `"focus moved while typing; typed N of M characters"` and without submitting if focus moves, and stopping at
+  once on STOP.
 - Console: `http://127.0.0.1:47900/#t=<console token>` (token in config; API requests need header
   `X-Skydive-Console: <token>`; Host header must be `127.0.0.1:<port>` or `localhost:<port>`, against
   DNS rebinding). One page: chat, live view of the agent tab (latest screenshot, ~2 fps while a task runs),
-  step log, approvals, STOP / Resume, connection state, "Start a GPU box".
+  recent Downloads (with folder path, size and state), step log, approvals, STOP / Resume, connection state,
+  "Start a GPU box".
 - Launcher ("Start a GPU box"): opens the user's Sabha notebook on Kaggle in the launcher Chrome (URL from the
   config, e.g. `https://www.kaggle.com/code/<user>/<notebook>/edit`), waits for the editor, checks the
   accelerator is "GPU T4 x2" and internet is on (fixes them through the session options panel when it can),
@@ -359,6 +416,11 @@ screenshot thumbnails) in its data dir like every other Sabha run.
 - Loop per task:
   1. `observe` → build the observation message (screenshot + compact element list + tabs + dialog +
      URL/title), trim older images to the last 3 and older element lists to a one-line summary.
+     Long tasks: the last `SKYDIVE_KEEP_TURNS` steps (default 10) stay whole; older steps are folded into one
+     message of short receipts (step number, place, the call and its result, each cut to a fixed length).
+     A correction from the person is never folded: it stays word for word, in order. The cut moves in
+     jumps, so the start of the conversation stays the same for several steps and the model server can reuse
+     its cache.
   2. Call the model with the tools (section 4), `parallel_tool_calls: false`. Only the first tool call of a
      reply runs; any others get a "skipped, look again" tool result (every call id gets an answer).
      Invalid arguments become a tool result explaining the error.
@@ -368,7 +430,12 @@ screenshot thumbnails) in its data dir like every other Sabha run.
      `"[user, now] …"` and the current plan is dropped.
   5. `answer`: accepted only if an observation was taken after the last action; otherwise the hub observes
      once more and asks the model to confirm. `ask_user`: the task waits for the next `user.message`.
-  6. The model's health: the hub checks `GET /health` on the model server (llama-server answers 503 while it
+  6. Limits: at most `SKYDIVE_MAX_ACTIONS` actions (default 150) and `SKYDIVE_MAX_TASK_S` seconds (default
+     5400, 90 minutes), counted from the grant, so the time a task waits in the queue or for the laptop does
+     not count. At the action limit the hub observes once more and asks for an answer with what the model has;
+     an action in that round is refused ("this task has no actions left"), and the task then fails with the
+     step limit.
+  7. The model's health: the hub checks `GET /health` on the model server (llama-server answers 503 while it
      loads the weights). A task sent while the model is loading waits for it (up to `SKYDIVE_MODEL_WAIT_S`,
      20 min) before the laptop is asked, with the question "Waiting for the model to finish loading on the box".
      A model error mid-task while the server is down or loading (the supervisor restarting it) waits the same

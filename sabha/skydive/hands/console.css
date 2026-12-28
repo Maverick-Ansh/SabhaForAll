@@ -273,6 +273,33 @@ input[type="url"] {
   font-size: 13px;
 }
 
+.downloads-list {
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12px;
+}
+
+.download-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 0;
+  border-bottom: 1px solid #1e2835;
+}
+
+.download-name {
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.download-meta {
+  color: #9cb0c9;
+  font-size: 11px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
 .log-list {
   max-height: 360px;
   overflow-y: auto;

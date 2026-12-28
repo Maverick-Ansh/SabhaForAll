@@ -40,6 +40,8 @@ BROWSER_WATCHDOG_S = 3.0
 RESULT_CACHE_MAX = 500
 RECENT_LOGS_MAX = 200
 MAX_TASKS_KEPT = 100
+DOWNLOAD_LOG_MAX_PER_MIN = 30
+DOWNLOAD_LOG_WINDOW_S = 60.0
 
 
 class _BrowserStartError(RuntimeError):
@@ -52,6 +54,7 @@ class _TaskGrant:
     text: str
     origin: str
     policy_ctx: PolicyContext = field(default_factory=PolicyContext)
+    granted_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -184,6 +187,21 @@ def _empty_changed() -> dict[str, Any]:
     }
 
 
+def _describe_browser_down(info: dict[str, Any] | None) -> str:
+    if not isinstance(info, dict):
+        return "browser is not running"
+    code = info.get("exit_code")
+    if code == 0:
+        return "Chrome exited normally (its last window was closed or it was told to quit)"
+    if code is not None:
+        return f"Chrome exited with code {code}"
+    if info.get("process_alive") is True and info.get("cdp_connected") is False:
+        return "the DevTools connection dropped while Chrome kept running"
+    if info.get("reused") and info.get("cdp_connected") is False:
+        return "the DevTools connection dropped while attached to a reused Chrome"
+    return "browser is not running"
+
+
 class HandsDaemon:
     """Core daemon orchestrating browser, policy, link, approvals, launcher, and console."""
 
@@ -234,6 +252,9 @@ class HandsDaemon:
                 mode=config.mode,
                 policy=self.policy,
                 allow_origins=self._allow_origins,
+                show_actions=config.show_actions,
+                download_max_mb=config.download_max_mb,
+                on_download_event=self._on_download_event,
             )
 
         self.link: LinkClient | None = None
@@ -280,6 +301,11 @@ class HandsDaemon:
         self._browser_lock = asyncio.Lock()
         self._browser_restarts: int = 0
         self._last_chrome_status: str = self._chrome_status()
+        self._dl_log_window_start: float = 0.0
+        self._dl_log_count: int = 0
+        self._dl_log_suppressed: int = 0
+        self._dl_log_max_per_window: int = DOWNLOAD_LOG_MAX_PER_MIN
+        self._dl_log_window_s: float = DOWNLOAD_LOG_WINDOW_S
         self._act_lock = asyncio.Lock()
         self._current_act_task: asyncio.Task[Any] | None = None
         self._current_act_task_id: str = ""
@@ -305,6 +331,7 @@ class HandsDaemon:
     async def stop_daemon(self) -> None:
         """Gracefully shut down the daemon (does NOT alter the STOP latch)."""
         self._started = False
+        self._revoke_exec_download(None)
         if self.launcher is not None and hasattr(self.launcher, "abort"):
             try:
                 await self.launcher.abort()
@@ -343,8 +370,24 @@ class HandsDaemon:
         task.add_done_callback(_done)
         return task
 
+    def _revoke_exec_download(self, task_id: str | None = None) -> None:
+        revoke_fn = getattr(self.browser, "revoke_executable_download", None)
+        if callable(revoke_fn):
+            revoke_fn(task_id)
+
+    def _browser_lifecycle_info(self) -> dict[str, Any] | None:
+        fn = getattr(self.browser, "lifecycle_info", None)
+        if not callable(fn):
+            return None
+        try:
+            info = fn()
+        except Exception:
+            return None
+        return dict(info) if isinstance(info, dict) else None
+
     def _clear_browser_session_state(self) -> None:
         """Drop daemon caches and in-flight act bookkeeping bound to the dead Chrome session."""
+        self._revoke_exec_download(None)
         self._latest_obs.clear()
         act_task = self._current_act_task
         if act_task is not None and not act_task.done():
@@ -365,6 +408,8 @@ class HandsDaemon:
                 return
             if self.state.stopped:
                 return
+            self._revoke_exec_download(None)
+            previous_lifecycle = self._browser_lifecycle_info()
             try:
                 try:
                     await self.browser.close()
@@ -381,7 +426,10 @@ class HandsDaemon:
 
             self._browser_restarts += 1
             self._last_chrome_status = self._chrome_status()
-            self._log_action({"event": "browser.relaunch", "restarts": self._browser_restarts})
+            relaunch_entry: dict[str, Any] = {"event": "browser.relaunch", "restarts": self._browser_restarts}
+            if previous_lifecycle is not None:
+                relaunch_entry["previous"] = previous_lifecycle
+            self._log_action(relaunch_entry)
             self.send_status()
             self._broadcast("state", self.public_state())
 
@@ -392,11 +440,21 @@ class HandsDaemon:
                 await asyncio.sleep(self._browser_watchdog_s)
                 if not self._started:
                     return
+                self._roll_download_log_window(time.monotonic())
                 if self._browser_lock.locked():
                     continue
                 cur = self._chrome_status()
                 if cur != self._last_chrome_status:
+                    prev = self._last_chrome_status
                     self._last_chrome_status = cur
+                    if prev == "up" and cur == "down":
+                        info = self._browser_lifecycle_info()
+                        down_entry: dict[str, Any] = {"event": "browser.down"}
+                        if info is not None:
+                            down_entry.update(info)
+                        down_entry["why"] = _describe_browser_down(info)
+                        self._log_action(down_entry)
+                        self._broadcast("log", self._recent_logs[-1])
                     self.send_status()
                     self._broadcast("state", self.public_state())
         except asyncio.CancelledError:
@@ -470,6 +528,9 @@ class HandsDaemon:
 
     def public_state(self) -> dict[str, Any]:
         key_bytes = self.config.get_key_bytes()
+        downloads_dir = str(getattr(self.browser, "downloads_dir", (self.config.data_dir / "downloads").resolve()))
+        recent_dl_fn = getattr(self.browser, "recent_downloads", None)
+        downloads = recent_dl_fn(limit=20) if callable(recent_dl_fn) else []
         return {
             "paired": self.config.paired,
             "topic": protocol.topic(key_bytes) if key_bytes else "",
@@ -487,8 +548,48 @@ class HandsDaemon:
             "pending_offers": [off.public() for off in self._pending_offers.values()],
             "launcher": self.launcher.public_state() if self.launcher is not None else {"state": "idle"},
             "has_live_shot": self._last_screenshot is not None,
+            "downloads_dir": downloads_dir,
+            "downloads": downloads,
             "log": list(self._recent_logs[-80:]),
         }
+
+    def _roll_download_log_window(self, now: float) -> None:
+        if self._dl_log_window_start == 0.0:
+            return
+        if (now - self._dl_log_window_start) < self._dl_log_window_s:
+            return
+        if self._dl_log_suppressed > 0:
+            count = self._dl_log_suppressed
+            self._dl_log_suppressed = 0
+            self._log_action({"event": "download.suppressed", "count": count})
+            self._broadcast("log", self._recent_logs[-1])
+        self._dl_log_window_start = 0.0
+        self._dl_log_count = 0
+
+    def _on_download_event(self, event_name: str, record: dict[str, Any]) -> None:
+        now = time.monotonic()
+        self._roll_download_log_window(now)
+        if self._dl_log_window_start == 0.0:
+            self._dl_log_window_start = now
+        if event_name in ("download.done", "download.blocked", "download.canceled", "download.failed"):
+            if self._dl_log_count < self._dl_log_max_per_window:
+                self._dl_log_count += 1
+                self._log_action(
+                    {
+                        "event": event_name,
+                        "name": str(record.get("name") or ""),
+                        "bytes": int(record.get("bytes") or 0),
+                        "reason": str(record.get("reason") or ""),
+                        "url": str(record.get("url") or ""),
+                    }
+                )
+                self._broadcast("log", self._recent_logs[-1])
+                self._broadcast("state", self.public_state())
+            else:
+                self._dl_log_suppressed += 1
+            return
+        if self._dl_log_count < self._dl_log_max_per_window and self._dl_log_suppressed == 0:
+            self._broadcast("state", self.public_state())
 
     # ------------------------------------------------------------------ console event bus
 
@@ -551,6 +652,7 @@ class HandsDaemon:
             return
         self.state.stopped = True
         self.policy.stopped = True
+        self._revoke_exec_download(None)
         self.state.save()
 
         # Cancel running action immediately (AgentBrowser.act releases pressed buttons/keys).
@@ -583,6 +685,7 @@ class HandsDaemon:
 
     async def _stop_one_task(self, task_id: str) -> None:
         self._grants.pop(task_id, None)  # first, so nothing new of this task can start
+        self._revoke_exec_download(task_id)
         act_task = self._current_act_task
         if act_task is not None and not act_task.done() and self._current_act_task_id == task_id:
             act_task.cancel()
@@ -790,6 +893,7 @@ class HandsDaemon:
         task_id = str(frame.get("task") or "")
         state = str(frame.get("state") or "done")
         self._grants.pop(task_id, None)
+        self._revoke_exec_download(task_id)
         for off in list(self._pending_offers.values()):
             if off.task_id == task_id and not off.future.done():
                 off.future.set_result((False, "task ended"))
@@ -880,6 +984,12 @@ class HandsDaemon:
         if self.state.stopped:
             self._send_error(req_id, "stopped", status="stopped")
             return
+
+        grant = self._grants.get(task_id)
+        if grant is not None:
+            dl_since_fn = getattr(self.browser, "downloads_since", None)
+            if callable(dl_since_fn):
+                obs["downloads"] = dl_since_fn(grant.granted_at, limit=10)
 
         obs_id = "o_" + secrets.token_hex(8)
         tab_id = str(obs.get("tab") or tab or "T1")
@@ -1058,6 +1168,7 @@ class HandsDaemon:
             return res
 
         # 6. Local approval flow when decision == "ask".
+        approved_exec_download = False
         if decision.kind == "ask":
             before_ident = _target_identity(resolved)
             ap_id = "ap_" + secrets.token_hex(6)
@@ -1223,6 +1334,9 @@ class HandsDaemon:
                 self._broadcast("log", self._recent_logs[-1])
                 return res
 
+            if decision.reason.startswith("executable download"):
+                approved_exec_download = True
+
         # 7. Execute action in browser (cancellation-safe for STOP).
         if self.state.stopped:
             return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
@@ -1249,6 +1363,11 @@ class HandsDaemon:
                 }
             )
             return res
+
+        if approved_exec_download:
+            allow_fn = getattr(self.browser, "allow_executable_download", None)
+            if callable(allow_fn):
+                allow_fn(task_id, seconds=30.0)
 
         act_task = asyncio.create_task(self.browser.act(action), name=f"browser-act-{req_id}")
         self._current_act_task = act_task

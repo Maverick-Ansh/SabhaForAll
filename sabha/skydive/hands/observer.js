@@ -26,6 +26,14 @@
   let elemToId = new WeakMap();
   let nextId = 1;
 
+  // Closure reference to our own overlay host node (plain <div> with closed shadow root).
+  let cursorHost = null;
+  let typingTargetRef = null;
+
+  function isCursorHost(node) {
+    return Boolean(cursorHost && node === cursorHost);
+  }
+
   // Mutation counter incremented once per MutationObserver batch across document, open shadow roots,
   // and same-origin iframes.
   let mutations = 0;
@@ -35,8 +43,23 @@
     if (!root || observedRoots.has(root)) return;
     observedRoots.add(root);
     try {
-      const mo = new MutationObserver(() => {
-        mutations += 1;
+      const mo = new MutationObserver((records) => {
+        for (const r of records) {
+          if (isCursorHost(r.target)) continue;
+          if (r.type === "childList") {
+            const added = Array.from(r.addedNodes || []);
+            const removed = Array.from(r.removedNodes || []);
+            if (
+              (added.length > 0 || removed.length > 0) &&
+              added.every(isCursorHost) &&
+              removed.every(isCursorHost)
+            ) {
+              continue;
+            }
+          }
+          mutations += 1;
+          break;
+        }
       });
       mo.observe(root, {
         subtree: true,
@@ -480,8 +503,8 @@
   }
 
   function observe(maxElems = 150) {
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
+    const vw = Math.round(window.innerWidth) || 1280;
+    const vh = Math.round(window.innerHeight) || 800;
     const collected = [];
     let crossOriginFrames = 0;
     let domOrder = 0;
@@ -494,6 +517,7 @@
       for (const node of children) {
         if (node.nodeType !== 1) continue;
         const el = node;
+        if (isCursorHost(el)) continue;
         const cs = getStyle(el);
         if (!cs || cs.display === "none" || parseFloat(cs.opacity) === 0) {
           continue;
@@ -851,8 +875,209 @@
     return searchRoot(document.body || document.documentElement);
   }
 
+  function markTypingTarget() {
+    const el = getDeepActiveElement();
+    typingTargetRef = el ? new WeakRef(el) : null;
+    return Boolean(el);
+  }
+
+  function typingTargetFocused() {
+    if (!typingTargetRef) return false;
+    const expected = typingTargetRef.deref();
+    if (!expected || !expected.isConnected) return false;
+    return getDeepActiveElement() === expected;
+  }
+
   function mutationCount() {
     return mutations;
+  }
+
+  // ------------------------------------------------------------------ visible cursor overlay (window mode)
+
+  let cursorWrap = null;
+  let cursorPill = null;
+  let cursorRipple = null;
+  let cursorLastX = null;
+  let cursorLastY = null;
+  let cursorVisible = false;
+
+  function ensureCursor() {
+    try {
+      const docEl = document.documentElement;
+      if (!docEl) return false;
+      if (cursorHost && cursorHost.isConnected && cursorWrap && cursorPill && cursorRipple) {
+        return true;
+      }
+      const host = document.createElement("div");
+      host.setAttribute("aria-hidden", "true");
+      host.style.position = "fixed";
+      host.style.top = "0";
+      host.style.left = "0";
+      host.style.width = "0";
+      host.style.height = "0";
+      host.style.overflow = "visible";
+      host.style.pointerEvents = "none";
+      host.style.zIndex = "2147483647";
+      host.style.margin = "0";
+      host.style.padding = "0";
+      host.style.border = "0";
+      host.style.display = "none";
+
+      const shadow = host.attachShadow({ mode: "closed" });
+
+      const wrap = document.createElement("div");
+      wrap.style.position = "fixed";
+      wrap.style.top = "0";
+      wrap.style.left = "0";
+      wrap.style.pointerEvents = "none";
+      wrap.style.willChange = "transform";
+      wrap.style.transform = "translate3d(0px, 0px, 0)";
+      wrap.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("width", "22");
+      svg.setAttribute("height", "22");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.style.display = "block";
+      svg.style.filter = "drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45))";
+      svg.style.pointerEvents = "none";
+
+      const path = document.createElementNS(svgNS, "path");
+      path.setAttribute("d", "M2 2 L2 19 L7.5 14.2 L11.5 22 L14.5 20.5 L10.5 12.8 L17.5 12.8 Z");
+      path.setAttribute("fill", "#2563eb");
+      path.setAttribute("stroke", "#ffffff");
+      path.setAttribute("stroke-width", "1.8");
+      path.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(path);
+
+      const pill = document.createElement("div");
+      pill.style.position = "absolute";
+      pill.style.left = "18px";
+      pill.style.top = "14px";
+      pill.style.padding = "2px 7px";
+      pill.style.borderRadius = "999px";
+      pill.style.background = "rgba(15, 23, 42, 0.9)";
+      pill.style.color = "#f8fafc";
+      pill.style.fontFamily = "system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+      pill.style.fontSize = "11px";
+      pill.style.fontWeight = "600";
+      pill.style.lineHeight = "1.3";
+      pill.style.whiteSpace = "nowrap";
+      pill.style.boxShadow = "0 1px 4px rgba(0, 0, 0, 0.35)";
+      pill.style.pointerEvents = "none";
+      pill.style.display = "none";
+
+      wrap.appendChild(svg);
+      wrap.appendChild(pill);
+
+      const ripple = document.createElement("div");
+      ripple.style.position = "fixed";
+      ripple.style.top = "0";
+      ripple.style.left = "0";
+      ripple.style.width = "28px";
+      ripple.style.height = "28px";
+      ripple.style.marginLeft = "-14px";
+      ripple.style.marginTop = "-14px";
+      ripple.style.borderRadius = "50%";
+      ripple.style.border = "2px solid #3b82f6";
+      ripple.style.background = "rgba(59, 130, 246, 0.25)";
+      ripple.style.pointerEvents = "none";
+      ripple.style.opacity = "0";
+      ripple.style.transform = "translate3d(-100px, -100px, 0) scale(0.3)";
+
+      shadow.appendChild(ripple);
+      shadow.appendChild(wrap);
+      cursorHost = host;
+      try {
+        docEl.appendChild(host);
+      } catch (appendErr) {
+        cursorHost = null;
+        throw appendErr;
+      }
+
+      cursorWrap = wrap;
+      cursorPill = pill;
+      cursorRipple = ripple;
+      cursorVisible = false;
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function cursorMove(x, y, label = "") {
+    try {
+      if (!ensureCursor()) return false;
+      const nx = Number(x) || 0;
+      const ny = Number(y) || 0;
+      const text = label ? String(label) : "";
+      cursorPill.textContent = text;
+      cursorPill.style.display = text ? "inline-block" : "none";
+
+      if (!cursorVisible) {
+        const startX = cursorLastX != null ? cursorLastX : nx;
+        const startY = cursorLastY != null ? cursorLastY : ny;
+        cursorWrap.style.transition = "none";
+        cursorWrap.style.transform = `translate3d(${startX}px, ${startY}px, 0)`;
+        cursorHost.style.display = "block";
+        void cursorWrap.offsetWidth;
+      }
+      cursorWrap.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+      cursorWrap.style.transform = `translate3d(${nx}px, ${ny}px, 0)`;
+      cursorLastX = nx;
+      cursorLastY = ny;
+      cursorVisible = true;
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function cursorClick(x, y) {
+    try {
+      if (!ensureCursor()) return false;
+      const nx = Number(x) || 0;
+      const ny = Number(y) || 0;
+      if (!cursorVisible) {
+        cursorHost.style.display = "block";
+        cursorVisible = true;
+      }
+      cursorWrap.style.transform = `translate3d(${nx}px, ${ny}px, 0)`;
+      cursorLastX = nx;
+      cursorLastY = ny;
+
+      if (typeof cursorRipple.animate === "function") {
+        cursorRipple.animate(
+          [
+            { transform: `translate3d(${nx}px, ${ny}px, 0) scale(0.3)`, opacity: 0.9 },
+            { transform: `translate3d(${nx}px, ${ny}px, 0) scale(1.8)`, opacity: 0 },
+          ],
+          { duration: 320, easing: "ease-out", fill: "forwards" }
+        );
+      } else {
+        cursorRipple.style.transform = `translate3d(${nx}px, ${ny}px, 0) scale(1)`;
+        cursorRipple.style.opacity = "0.7";
+        setTimeout(() => {
+          if (cursorRipple) cursorRipple.style.opacity = "0";
+        }, 250);
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function cursorHide() {
+    try {
+      if (cursorHost) {
+        cursorHost.style.display = "none";
+      }
+      cursorVisible = false;
+      return true;
+    } catch (_err) {
+      return false;
+    }
   }
 
   window.__skydive = {
@@ -865,6 +1090,13 @@
     setSelect,
     readValue,
     hasText,
+    markTypingTarget,
+    typingTargetFocused,
     mutationCount,
+    cursor: {
+      move: cursorMove,
+      click: cursorClick,
+      hide: cursorHide,
+    },
   };
 })();

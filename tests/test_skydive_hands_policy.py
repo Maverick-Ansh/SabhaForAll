@@ -185,6 +185,14 @@ CLASSIFY_CASES = [
     # Executable downloads
     ({"kind": "navigate", "url": "https://example.com/setup.exe"}, {}, None, "ask"),
     ({"kind": "click", "id": 99}, {"url": "https://example.com", "target": {"name": "Download tool", "href": "https://example.com/tool.msi"}}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/disk.ISO"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/app.msixbundle"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/install.sh"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/shortcut.lnk"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/payload.hta"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/tool.AppImage"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/doc.settingcontent-ms"}, {}, None, "ask"),
+    ({"kind": "navigate", "url": "https://example.com/report.pdf"}, {}, None, "allow"),
     # Hard URL blocks on navigate / new_tab
     ({"kind": "navigate", "url": "http://127.0.0.1:47900/"}, {}, None, "block"),
     ({"kind": "new_tab", "url": "file:///C:/Windows/win.ini"}, {}, None, "block"),
@@ -218,12 +226,14 @@ def test_per_task_limits_and_policy_persistence(tmp_path: Path):
     pol = Policy.load(pol_path, create=True)
     assert pol_path.is_file()
 
-    # Action count limit
-    ctx_count = PolicyContext(action_count=60)
+    # Action count limit (matches the box: 150 actions, 90 minutes)
+    assert pol.classify({"kind": "wait", "seconds": 1}, {}, PolicyContext(action_count=149)).kind == "allow"
+    ctx_count = PolicyContext(action_count=150)
     assert pol.classify({"kind": "wait", "seconds": 1}, {}, ctx_count).kind == "block"
 
     # Time limit
-    ctx_old = PolicyContext(started_at=time.time() - 31 * 60)
+    assert pol.classify({"kind": "wait", "seconds": 1}, {}, PolicyContext(started_at=time.time() - 89 * 60)).kind == "allow"
+    ctx_old = PolicyContext(started_at=time.time() - 91 * 60)
     assert pol.classify({"kind": "wait", "seconds": 1}, {}, ctx_old).kind == "block"
 
     # Identical actions repeat limit (3 in a row -> 4th blocked)
@@ -241,3 +251,18 @@ def test_per_task_limits_and_policy_persistence(tmp_path: Path):
     reloaded = Policy.load(pol_path, create=False)
     assert not reloaded.url_allowed("https://nope.example/")[0]
     assert reloaded.classify({"kind": "click", "id": 1}, {"target": {"name": "Nuke prod"}}).kind == "ask"
+
+
+def test_old_default_limits_in_a_saved_policy_are_lifted(tmp_path: Path):
+    import json
+
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"max_actions_per_task": 60, "max_task_minutes": 30.0}), encoding="utf-8")
+    pol = Policy.load(old, create=False)
+    assert (pol.max_actions_per_task, pol.max_task_minutes) == (150, 90.0)
+
+    # A limit the user chose stays as it is.
+    custom = tmp_path / "custom.json"
+    custom.write_text(json.dumps({"max_actions_per_task": 40, "max_task_minutes": 30.0}), encoding="utf-8")
+    pol = Policy.load(custom, create=False)
+    assert (pol.max_actions_per_task, pol.max_task_minutes) == (40, 30.0)

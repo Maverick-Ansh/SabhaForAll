@@ -909,3 +909,262 @@ def test_no_relaunch_under_stop_or_unmanaged_browser(tmp_path: Path):
             await hub.close()
 
     asyncio.run(run())
+
+
+def test_daemon_grants_exec_download_token_on_approval_and_logs_downloads(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target = {
+            "id": 1,
+            "tag": "a",
+            "role": "link",
+            "name": "Get Tool",
+            "type": "",
+            "href": "https://example.com/tool.exe",
+            "form_submit_text": None,
+            "is_password": False,
+        }
+        exec_grants: list[tuple[str | None, float]] = []
+        browser.allow_executable_download = lambda tab_id, seconds=30.0: exec_grants.append((tab_id, seconds))  # type: ignore[attr-defined]
+        browser.downloads_dir = tmp_path / "data" / "downloads"  # type: ignore[attr-defined]
+        dl_records: list[dict[str, Any]] = []
+        browser.downloads_since = lambda since_ts, limit=10: [  # type: ignore[attr-defined]
+            {"name": r["name"], "bytes": r["bytes"], "total": r["total"], "state": r["state"], "reason": r["reason"]}
+            for r in dl_records
+            if r["ts"] >= since_ts
+        ][-limit:]
+        browser.recent_downloads = lambda limit=20: list(dl_records[-limit:])  # type: ignore[attr-defined]
+
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            daemon.update_settings(accept_ui_tasks=True)
+
+            # Pre-task download must NOT appear in the new task's observation.
+            dl_records.append(
+                {
+                    "guid": "old",
+                    "name": "old.pdf",
+                    "url": "https://example.com/old.pdf",
+                    "bytes": 100,
+                    "total": 100,
+                    "state": "done",
+                    "reason": "",
+                    "ts": time.time() - 60.0,
+                    "tab": "T1",
+                }
+            )
+
+            await hub.send({"id": "ts_dl", "t": "task.start", "task": {"id": "t_dl", "text": "Download tool", "origin": "ui"}})
+            g = await hub.recv_until(lambda f: f.get("re") == "ts_dl")
+            assert g["granted"] is True
+
+            await hub.send({"id": "o_dl", "t": "observe", "task": "t_dl", "shot": False})
+            o_dl = await hub.recv_until(lambda f: f.get("re") == "o_dl")
+            assert o_dl["downloads"] == []
+
+            # Clicking executable link triggers approval; approving grants task-scoped executable download token.
+            await hub.send({"id": "a_dl", "t": "act", "task": "t_dl", "obs_id": o_dl["obs_id"], "action": {"kind": "click", "id": 1}})
+            ask = await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == "a_dl")
+            assert ask["approval"]["reason"].startswith("executable download")
+            assert daemon.decide_approval(ask["approval"]["id"], "approve") is True
+            res = await hub.recv_until(lambda f: f.get("re") == "a_dl")
+            assert res["status"] == "done"
+            assert exec_grants == [("t_dl", 30.0)]
+
+            # Download event during task is logged to actions.jsonl and appears in obs + public_state.
+            rec_now = {
+                "guid": "now",
+                "name": "tool.exe",
+                "url": "https://example.com/tool.exe",
+                "bytes": 4096,
+                "total": 4096,
+                "state": "done",
+                "reason": "",
+                "ts": time.time(),
+                "tab": "T1",
+            }
+            dl_records.append(rec_now)
+            daemon._on_download_event("download.done", rec_now)
+
+            await hub.send({"id": "o_dl2", "t": "observe", "task": "t_dl", "shot": False})
+            o_dl2 = await hub.recv_until(lambda f: f.get("re") == "o_dl2")
+            assert len(o_dl2["downloads"]) == 1 and o_dl2["downloads"][0]["name"] == "tool.exe"
+
+            pub = daemon.public_state()
+            assert pub["downloads_dir"] == str(tmp_path / "data" / "downloads")
+            assert any(d["name"] == "tool.exe" for d in pub["downloads"])
+
+            log_lines = [json.loads(line) for line in daemon.config.actions_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            dl_logs = [e for e in log_lines if e.get("event") == "download.done"]
+            assert len(dl_logs) == 1
+            assert dl_logs[0]["name"] == "tool.exe" and dl_logs[0]["bytes"] == 4096
+            assert dl_logs[0]["url"] == "https://example.com/tool.exe"
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_daemon_revokes_exec_download_token_on_stop_task_stop_end_and_relaunch(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        revocations: list[str | None] = []
+        browser.revoke_executable_download = lambda task_id=None: revocations.append(task_id)  # type: ignore[attr-defined]
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            daemon.update_settings(accept_ui_tasks=True)
+
+            # 1. Per-task stop revokes synchronously for that task.
+            await hub.send({"id": "ts1", "t": "task.start", "task": {"id": "t_one", "text": "One", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts1")
+            revocations.clear()
+            await daemon.trigger_stop(task_id="t_one", notify_hub=False)
+            assert revocations == ["t_one"]
+
+            # 2. task.end revokes synchronously for that task.
+            await hub.send({"id": "ts2", "t": "task.start", "task": {"id": "t_two", "text": "Two", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts2")
+            revocations.clear()
+            daemon._handle_task_end({"t": "task.end", "task": "t_two", "state": "done"})
+            assert revocations == ["t_two"]
+
+            # 3. Global STOP latch revokes all tokens synchronously.
+            await hub.send({"id": "ts3", "t": "task.start", "task": {"id": "t_three", "text": "Three", "origin": "ui"}})
+            await hub.recv_until(lambda f: f.get("re") == "ts3")
+            revocations.clear()
+            await daemon.trigger_stop(task_id=None, notify_hub=False)
+            assert None in revocations
+
+            # 4. Browser relaunch revokes all tokens.
+            daemon.resume()
+            browser.kill()
+            revocations.clear()
+            await daemon._ensure_browser()
+            assert None in revocations
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_daemon_rate_limits_download_logs_and_logs_suppressed_summary(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.0)
+        daemon._dl_log_window_s = 60.0  # the burst must fit in one window even on a loaded machine
+        ev_q = daemon.subscribe_events()
+        try:
+            await daemon.start()
+            while not ev_q.empty():
+                ev_q.get_nowait()
+
+            for i in range(40):
+                daemon._on_download_event(
+                    "download.blocked",
+                    {"guid": f"g{i}", "name": f"f{i}.exe", "bytes": 0, "reason": "blocked", "url": "https://example.com/a.exe"},
+                )
+
+            # Exactly 30 logged to actions.jsonl and 30 log broadcasts.
+            lines = [json.loads(l) for l in daemon.config.actions_log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            dl_lines = [e for e in lines if e.get("event") == "download.blocked"]
+            assert len(dl_lines) == 30
+
+            broadcast_logs = []
+            while not ev_q.empty():
+                ev = ev_q.get_nowait()
+                if ev.get("type") == "log":
+                    broadcast_logs.append(ev["data"])
+            assert len(broadcast_logs) == 30
+
+            # Roll the window over by moving its start into the past, then emit one more event.
+            daemon._dl_log_window_start -= 61.0
+            daemon._on_download_event(
+                "download.blocked",
+                {"guid": "g_after", "name": "after.exe", "bytes": 0, "reason": "blocked", "url": "https://example.com/a.exe"},
+            )
+
+            lines2 = [json.loads(l) for l in daemon.config.actions_log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            suppressed = [e for e in lines2 if e.get("event") == "download.suppressed"]
+            assert len(suppressed) == 1 and suppressed[0]["count"] == 10
+            assert sum(1 for e in lines2 if e.get("event") == "download.blocked") == 31
+        finally:
+            daemon.unsubscribe_events(ev_q)
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_browser_down_and_relaunch_lifecycle_logging(tmp_path: Path):
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        lc_state: dict[str, Any] = {
+            "pid": 1234,
+            "reused": False,
+            "exit_code": None,
+            "process_alive": True,
+            "cdp_connected": True,
+        }
+        browser.lifecycle_info = lambda: dict(lc_state)  # type: ignore[attr-defined]
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, browser_watchdog_s=0.04)
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+
+            cases = [
+                (
+                    {"pid": 1234, "reused": False, "exit_code": 0, "process_alive": False, "cdp_connected": False},
+                    "Chrome exited normally (its last window was closed or it was told to quit)",
+                ),
+                (
+                    {"pid": 2345, "reused": False, "exit_code": None, "process_alive": True, "cdp_connected": False},
+                    "the DevTools connection dropped while Chrome kept running",
+                ),
+                (
+                    {"pid": 3456, "reused": False, "exit_code": 137, "process_alive": False, "cdp_connected": False},
+                    "Chrome exited with code 137",
+                ),
+            ]
+            for idx, (down_lc, expected_why) in enumerate(cases, start=1):
+                lc_state.clear()
+                lc_state.update(down_lc)
+                browser.kill()
+                await hub.recv_until(lambda f: f.get("t") == "status" and f.get("chrome") == "down", timeout=3.0)
+
+                lines = [json.loads(l) for l in daemon.config.actions_log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                down_evs = [e for e in lines if e.get("event") == "browser.down"]
+                assert len(down_evs) == idx
+                ev = down_evs[-1]
+                assert ev["why"] == expected_why
+                assert ev["pid"] == down_lc["pid"]
+                assert ev["exit_code"] == down_lc["exit_code"]
+                assert ev["process_alive"] == down_lc["process_alive"]
+                assert ev["cdp_connected"] == down_lc["cdp_connected"]
+
+                # Relaunch must log "previous" with the pre-close lifecycle_info.
+                await daemon._ensure_browser()
+                lc_state.update({"pid": down_lc["pid"] + 1, "reused": False, "exit_code": None, "process_alive": True, "cdp_connected": True})
+                lines2 = [json.loads(l) for l in daemon.config.actions_log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                relaunch_evs = [e for e in lines2 if e.get("event") == "browser.relaunch"]
+                assert len(relaunch_evs) == idx
+                assert relaunch_evs[-1]["previous"] == down_lc
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())

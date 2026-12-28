@@ -90,6 +90,8 @@ def test_console_security_and_happy_paths(tmp_path: Path):
                     assert {"watcher", "link", "box", "model"} <= set(conn.keys())
                     assert st["stopped"] is False
                     assert st["accept_ui_tasks"] is False
+                    assert "downloads" in st and isinstance(st["downloads"], list)
+                    assert "downloads_dir" in st and st["downloads_dir"]
 
                 # 6. Happy path: live screenshot with token
                 async with http.get(f"{base}/api/live.jpg", headers=good_headers) as r:

@@ -22,8 +22,8 @@ from . import prompt as P
 
 log = logging.getLogger("sabha.skydive.brain")
 
-MAX_ACTIONS = int(os.environ.get("SKYDIVE_MAX_ACTIONS", "60"))
-MAX_TASK_S = float(os.environ.get("SKYDIVE_MAX_TASK_S", str(30 * 60)))
+MAX_ACTIONS = int(os.environ.get("SKYDIVE_MAX_ACTIONS", "150"))
+MAX_TASK_S = float(os.environ.get("SKYDIVE_MAX_TASK_S", str(90 * 60)))  # counted from the laptop's grant
 MAX_CALLS_PER_REPLY = 1  # one action per observation (docs/SKYDIVE.md 3.4); `type` has `submit` for type-then-Enter
 MAX_NUDGES = 3  # replies without a tool call before the task fails
 ACT_TIMEOUT_S = 30.0
@@ -488,7 +488,9 @@ class SkydiveManager:
         if not grant.get("granted"):
             return self._finish(task, "failed", error=f"the laptop refused the task: {grant.get('reason') or 'not accepted'}")
         self._publish(task)
+        budget_start = time.time()  # the time limit starts at the grant, not while the model or laptop was awaited
         history: list[dict] = [{"role": "system", "content": P.SYSTEM_PROMPT}, P.task_message(task.text)]
+        final_round = False  # the action limit was reached: one more look, and only an answer is accepted
         acted_since_look = False
         nudges = 0
         last_key, stuck = "", 0
@@ -497,10 +499,14 @@ class SkydiveManager:
         while True:
             if task.stop_requested:
                 raise asyncio.CancelledError()
-            if time.time() - task.started > MAX_TASK_S:
+            if time.time() - budget_start > MAX_TASK_S:
                 return self._finish(task, "failed", error=f"stopped after {MAX_TASK_S / 60:.0f} minutes (time limit)")
             if task.actions >= MAX_ACTIONS:
-                return self._finish(task, "failed", error=f"stopped after {MAX_ACTIONS} actions (step limit)")
+                if final_round:
+                    return self._finish(task, "failed", error=f"stopped after {MAX_ACTIONS} actions (step limit)")
+                final_round = True
+                note = (f"You have used all {MAX_ACTIONS} actions of this task. Look at this screen and answer now with "
+                        "what you have found (say what is still missing); no further action will run.")
             while task.inbox:
                 history.append(P.user_interjection(task.inbox.pop(0)))
             try:
@@ -586,6 +592,10 @@ class SkydiveManager:
                         return self._finish(task, "failed", error="no answer from the user")
                     tool_result(f"The user answered: {got}")
                     plan_broken = True  # look again before acting on the answer
+                    continue
+                if final_round:
+                    tool_result("Not done: this task has no actions left. Answer with what you have.")
+                    plan_broken = True
                     continue
                 action = parsed.action or {}
                 key = _action_key(action)

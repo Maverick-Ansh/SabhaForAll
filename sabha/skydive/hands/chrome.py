@@ -120,6 +120,8 @@ def build_chrome_args(
     ]
     if mode == "headless":
         args.append("--headless=new")
+    else:
+        args.append("--start-maximized")
     args.append("about:blank")
     return args
 
@@ -232,6 +234,18 @@ class ChromeProcess:
         if self._proc is not None:
             return self._proc.poll() is None
         return self.reused and self.ws_url is not None
+
+    def exit_code(self) -> int | None:
+        """Return the owned subprocess exit code if it has exited, else None."""
+        if self._proc is None:
+            return None
+        return self._proc.poll()
+
+    def process_alive(self) -> bool | None:
+        """Return True/False for an owned subprocess, or None when not owned."""
+        if self._proc is None:
+            return None
+        return self._proc.poll() is None
 
     async def start(self, *, timeout: float = 15.0) -> str:
         """Reuse a live Chrome for `profile_dir` or launch a new one; returns browser WS URL."""

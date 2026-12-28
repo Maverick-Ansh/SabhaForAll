@@ -161,6 +161,42 @@ EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
         ".apk",
         ".dmg",
         ".pkg",
+        ".com",
+        ".lnk",
+        ".hta",
+        ".cpl",
+        ".msc",
+        ".reg",
+        ".wsf",
+        ".wsh",
+        ".vbe",
+        ".jse",
+        ".psm1",
+        ".psd1",
+        ".msix",
+        ".msixbundle",
+        ".appx",
+        ".appxbundle",
+        ".appinstaller",
+        ".iso",
+        ".img",
+        ".vhd",
+        ".vhdx",
+        ".scf",
+        ".pif",
+        ".application",
+        ".gadget",
+        ".chm",
+        ".xll",
+        ".url",
+        ".library-ms",
+        ".settingcontent-ms",
+        ".sh",
+        ".run",
+        ".deb",
+        ".rpm",
+        ".appimage",
+        ".command",
     }
 )
 
@@ -786,8 +822,8 @@ class Policy:
         deny_domains: Iterable[str] = (),
         sensitive_domains: Iterable[str] = DEFAULT_SENSITIVE_DOMAINS,
         extra_risky_words: Iterable[str] = (),
-        max_actions_per_task: int = 60,
-        max_task_minutes: float = 30.0,
+        max_actions_per_task: int = 150,
+        max_task_minutes: float = 90.0,
         max_identical_actions: int = 3,
         stopped: bool = False,
         path: Path | None = None,
@@ -846,12 +882,18 @@ class Policy:
         deny = raw.get("deny_domains")
         sens = raw.get("sensitive_domains")
         extra = raw.get("extra_risky_words")
+        max_actions = int(raw.get("max_actions_per_task", 150))
+        max_minutes = float(raw.get("max_task_minutes", 90.0))
+        # Files written before long tasks hold the old defaults (60 actions, 30 min); lift exactly
+        # that pair to the new ones so the laptop does not stop a task the box still allows.
+        if max_actions == 60 and max_minutes == 30.0:
+            max_actions, max_minutes = 150, 90.0
         pol = cls(
             deny_domains=deny if isinstance(deny, list) else (),
             sensitive_domains=sens if isinstance(sens, list) else DEFAULT_SENSITIVE_DOMAINS,
             extra_risky_words=extra if isinstance(extra, list) else (),
-            max_actions_per_task=int(raw.get("max_actions_per_task", 60)),
-            max_task_minutes=float(raw.get("max_task_minutes", 30.0)),
+            max_actions_per_task=max_actions,
+            max_task_minutes=max_minutes,
             max_identical_actions=int(raw.get("max_identical_actions", 3)),
             stopped=stopped,
             path=target,

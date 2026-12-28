@@ -13,12 +13,15 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
+import sys
 import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from sabha.skydive.hands import keys as key_codec
 from sabha.skydive.hands.cdp import (
@@ -30,7 +33,7 @@ from sabha.skydive.hands.cdp import (
     CDPTimeoutError,
 )
 from sabha.skydive.hands.chrome import ChromeProcess
-from sabha.skydive.hands.policy import Policy
+from sabha.skydive.hands.policy import EXECUTABLE_EXTENSIONS, Policy, _executable_ext
 
 log = logging.getLogger(__name__)
 
@@ -45,11 +48,158 @@ NAV_LOAD_TIMEOUT_S = 8.0
 SETTLE_DELAY_S = 0.28
 WAIT_MAX_S = 10.0
 
+TYPE_CHAR_DELAY_S = 0.028
+TYPE_CHUNK_THRESHOLD = 80
+CURSOR_MOVE_WAIT_S = 0.20
+
+DOWNLOAD_HISTORY_MAX = 50
+DOWNLOAD_MAX_CONCURRENT = 3
+DOWNLOAD_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
+DOWNLOAD_MAX_NAME_LEN = 150
+DEFAULT_DOWNLOAD_MAX_MB = 1024
+DOWNLOAD_FILE_WAIT_S = 2.0
+DOWNLOAD_DELETE_WAIT_S = 2.0
+
+_ALLOWED_DOWNLOAD_SCHEMES = frozenset({"http", "https", "blob", "data"})
+_BIDI_AND_ZW_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+_DOWNLOAD_GUID_FILE_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(\.crdownload)?$"
+)
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
 _BUTTON_MASK = {
     "left": ("left", 1),
     "right": ("right", 2),
     "middle": ("middle", 4),
 }
+
+
+def _split_stem_ext(name: str) -> tuple[str, str]:
+    if "." in name and not name.startswith("."):
+        stem, suffix = name.rsplit(".", 1)
+        if stem and suffix:
+            return stem, "." + suffix
+    return name, ""
+
+
+def sanitize_download_name(raw_name: str, *, max_len: int = DOWNLOAD_MAX_NAME_LEN) -> str:
+    """Sanitize a suggested download filename for safe storage on Windows/macOS/Linux."""
+    stripped = _BIDI_AND_ZW_RE.sub("", str(raw_name or ""))
+    base = re.split(r"[/\\]", stripped)[-1]
+    cleaned = _INVALID_FILENAME_RE.sub("_", base).strip().rstrip(". ")
+    if not cleaned:
+        return "download"
+
+    stem, ext = _split_stem_ext(cleaned)
+    first_part = cleaned.split(".", 1)[0].rstrip(". ").upper()
+    if first_part in _WIN_RESERVED_NAMES or stem.rstrip(". ").upper() in _WIN_RESERVED_NAMES:
+        cleaned = "_" + cleaned
+        stem, ext = _split_stem_ext(cleaned)
+
+    if len(cleaned) > max_len:
+        if ext and len(ext) < max_len:
+            keep = max_len - len(ext)
+            trimmed = stem[:keep].rstrip(". ")
+            if not trimmed:
+                trimmed = "download"[:keep]
+            cleaned = trimmed + ext
+        else:
+            cleaned = cleaned[:max_len].rstrip(". ")
+
+    if not cleaned:
+        return "download"
+
+    first_part = cleaned.split(".", 1)[0].rstrip(". ").upper()
+    if first_part in _WIN_RESERVED_NAMES:
+        cleaned = ("_" + cleaned)[:max_len].rstrip(". ")
+    return cleaned or "download"
+
+
+def _short_download_url(url: str, *, max_len: int = 200) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low.startswith("data:"):
+        return raw.split(",", 1)[0][:max_len]
+    if low.startswith("blob:"):
+        return raw.split("?", 1)[0].split("#", 1)[0][:max_len]
+    try:
+        parts = urlsplit(raw)
+        scheme = (parts.scheme or "").lower()
+        host = parts.hostname or ""
+        if scheme and host:
+            netloc = f"[{host}]" if ":" in host else host
+            if parts.port:
+                netloc = f"{netloc}:{parts.port}"
+            return f"{scheme}://{netloc}{parts.path}"[:max_len]
+    except ValueError:
+        pass
+    return raw.split("?", 1)[0].split("#", 1)[0][:max_len]
+
+
+def _match_executable_suffix(name: str) -> str | None:
+    stripped = _BIDI_AND_ZW_RE.sub("", str(name or ""))
+    base = re.split(r"[/\\]", stripped)[-1].strip().rstrip(". ").lower()
+    if base:
+        for ext in EXECUTABLE_EXTENSIONS:
+            if base.endswith(ext):
+                return ext
+    return None
+
+
+def _download_executable_ext(suggested_name: str, url: str, sanitized_name: str = "") -> str | None:
+    for cand in (suggested_name, sanitized_name):
+        hit = _match_executable_suffix(cand)
+        if hit:
+            return hit
+    return _executable_ext(url)
+
+
+def _is_sensitive_type_target(target: dict[str, Any] | None) -> bool:
+    if not isinstance(target, dict):
+        return False
+    if target.get("is_password") or str(target.get("type") or "").lower() == "password":
+        return True
+    ac_raw = str(target.get("autocomplete") or "").strip().lower()
+    if ac_raw:
+        for tok in ac_raw.split():
+            if tok.startswith("cc-") or tok in ("one-time-code", "current-password", "new-password"):
+                return True
+    return False
+
+
+def _rename_download_no_overwrite(src: Path, downloads_dir: Path, desired_name: str) -> Path:
+    """Rename `src` to a unique filename in `downloads_dir` without ever overwriting an existing file."""
+    stem, ext = _split_stem_ext(desired_name)
+    for n in range(0, 10000):
+        if n == 0:
+            cand_name = desired_name
+        else:
+            tag = f" ({n})"
+            max_stem = max(1, DOWNLOAD_MAX_NAME_LEN - len(ext) - len(tag))
+            cand_stem = stem[:max_stem].rstrip(". ") or "download"
+            cand_name = f"{cand_stem}{tag}{ext}"
+        dest = downloads_dir / cand_name
+        if dest == src:
+            return dest
+        if dest.exists():
+            continue
+        try:
+            if sys.platform == "win32":
+                os.rename(src, dest)
+            else:
+                os.link(src, dest)
+                os.unlink(src)
+            return dest
+        except FileExistsError:
+            continue
+    raise OSError("could not allocate a unique filename for download")
 
 
 def is_allowed_url(url: str) -> tuple[bool, str]:
@@ -162,6 +312,7 @@ class _TabState:
     navigated_event: asyncio.Event = field(default_factory=asyncio.Event)
     nav_started_event: asyncio.Event = field(default_factory=asyncio.Event)
     last_obs: dict[str, Any] | None = None
+    viewport: tuple[int, int] | None = None
     last_click_point: tuple[float, float] | None = None
     last_blocked: tuple[str, str] | None = None
     attach_task: asyncio.Task[None] | None = None
@@ -182,6 +333,9 @@ class AgentBrowser:
         uploads_dir: str | os.PathLike[str] | None = None,
         policy: Policy | None = None,
         allow_origins: Collection[str] | None = None,
+        show_actions: bool = True,
+        download_max_mb: int | float = DEFAULT_DOWNLOAD_MAX_MB,
+        on_download_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         if not profile_dir:
             raise ValueError("profile_dir is required so the user's own Chrome profile is never touched")
@@ -192,6 +346,11 @@ class AgentBrowser:
         self.profile_dir = Path(profile_dir).expanduser().resolve()
         self.mode = mode
         self.viewport = (int(viewport[0]), int(viewport[1]))
+        self.show_actions = bool(show_actions)
+        self.download_max_mb = float(download_max_mb)
+        self._on_download_event = on_download_event
+        self._type_char_delay_s = TYPE_CHAR_DELAY_S
+        self._cursor_move_wait_s = CURSOR_MOVE_WAIT_S
         self.downloads_dir = (
             Path(downloads_dir).expanduser().resolve()
             if downloads_dir is not None
@@ -210,6 +369,7 @@ class AgentBrowser:
         self._cdp: CDPClient | None = None
         self._tabs: dict[str, _TabState] = {}
         self._target_to_tab: dict[str, str] = {}
+        self._frame_to_tab: dict[str, str] = {}
         self._active_tab: str | None = None
         self._next_tab_num = 1
         self._browser_unsubs: list[Callable[[], None]] = []
@@ -218,6 +378,14 @@ class AgentBrowser:
         self._guarded_sessions: set[str] = set()
         self._session_unsubs: dict[str, list[Callable[[], None]]] = {}
         self._blocked_requests: list[tuple[str, str]] = []
+        self._downloads: list[dict[str, Any]] = []
+        self._active_downloads: dict[str, dict[str, Any]] = {}
+        self._downloads_by_guid: dict[str, dict[str, Any]] = {}
+        self._download_seq: int = 0
+        self._download_file_wait_s: float = DOWNLOAD_FILE_WAIT_S
+        self._download_delete_wait_s: float = DOWNLOAD_DELETE_WAIT_S
+        self._browser_generation: int = 0
+        self._exec_download_token: tuple[str, float] | None = None
         self._suppressed_tasks: set[asyncio.Task[Any]] = set()
         self._started = False
 
@@ -257,12 +425,455 @@ class AgentBrowser:
     def is_running(self) -> bool:
         return self._started and self._cdp is not None and self._cdp.connected
 
+    def lifecycle_info(self) -> dict[str, Any]:
+        """Return Chrome process & CDP connection state for lifecycle tracing."""
+        cdp_connected = bool(self._cdp is not None and self._cdp.connected)
+        chrome = self._chrome
+        if chrome is None:
+            return {
+                "pid": None,
+                "reused": False,
+                "exit_code": None,
+                "process_alive": None,
+                "cdp_connected": cdp_connected,
+            }
+        if chrome.reused or chrome._proc is None:
+            return {
+                "pid": chrome.pid,
+                "reused": bool(chrome.reused),
+                "exit_code": None,
+                "process_alive": None,
+                "cdp_connected": cdp_connected,
+            }
+        code = chrome.exit_code()
+        return {
+            "pid": chrome.pid,
+            "reused": False,
+            "exit_code": code,
+            "process_alive": code is None,
+            "cdp_connected": cdp_connected,
+        }
+
+    @property
+    def _animate_actions(self) -> bool:
+        return self.mode == "window" and self.show_actions
+
+    def allow_executable_download(self, task_id: str | None = None, seconds: float = 30.0) -> None:
+        """Grant a single-use, task-scoped approval token valid on any agent tab."""
+        ttl = max(0.0, float(seconds))
+        if ttl <= 0.0:
+            self._exec_download_token = None
+            return
+        self._exec_download_token = (str(task_id or ""), time.monotonic() + ttl)
+
+    def revoke_executable_download(self, task_id: str | None = None) -> None:
+        """Synchronously revoke the active executable-download token (all if task_id is None)."""
+        if task_id is None:
+            self._exec_download_token = None
+            return
+        if self._exec_download_token is not None and self._exec_download_token[0] == str(task_id):
+            self._exec_download_token = None
+
+    def _has_valid_exec_download_token(self, tab_id: str | None) -> bool:
+        if not tab_id or tab_id not in self._tabs:
+            return False
+        tok = self._exec_download_token
+        if tok is None:
+            return False
+        _tid, deadline = tok
+        if time.monotonic() <= deadline:
+            return True
+        self._exec_download_token = None
+        return False
+
+    def _consume_exec_download_token(self, tab_id: str | None) -> bool:
+        if not self._has_valid_exec_download_token(tab_id):
+            return False
+        self._exec_download_token = None
+        return True
+
+    def _lookup_download(self, guid: str) -> dict[str, Any] | None:
+        return self._active_downloads.get(guid) or self._downloads_by_guid.get(guid)
+
+    def _cleanup_orphan_downloads(self) -> None:
+        """Remove leftover Chrome GUID / .crdownload files not owned by an active download."""
+        if not self.downloads_dir.is_dir():
+            return
+        active_lower = {g.lower() for g in self._active_downloads}
+        try:
+            entries = list(self.downloads_dir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if not entry.is_file():
+                    continue
+                name = entry.name
+                if not _DOWNLOAD_GUID_FILE_RE.match(name):
+                    continue
+                base_guid = name[:-11] if name.lower().endswith(".crdownload") else name
+                if base_guid.lower() in active_lower:
+                    continue
+                entry.unlink(missing_ok=True)
+            except OSError:
+                log.debug("could not remove orphan download file %s", entry)
+
+    async def _delete_file_with_retry(self, path: Path, *, timeout: float | None = None) -> None:
+        wait_s = self._download_delete_wait_s if timeout is None else float(timeout)
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            try:
+                path.unlink(missing_ok=True)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    log.debug("could not delete download artifact %s", path)
+                    return
+                await asyncio.sleep(0.1)
+
+    async def _delete_download_files(self, guid: str) -> None:
+        if not guid:
+            return
+        await self._delete_file_with_retry(self.downloads_dir / guid)
+        await self._delete_file_with_retry(self.downloads_dir / f"{guid}.crdownload")
+
+    def _fail_active_downloads_on_close(self) -> None:
+        if not self._active_downloads:
+            return
+        active = list(self._active_downloads.values())
+        self._active_downloads.clear()
+        for rec in active:
+            rec["state"] = "failed"
+            rec["reason"] = "the agent Chrome closed during the download"
+            self._emit_download_event("download.failed", rec)
+
+    def downloads_since(self, since_ts: float = 0.0, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Last `limit` download records since `since_ts`, shaped for observations."""
+        matched = [r for r in self._downloads if r["ts"] >= since_ts]
+        return [
+            {
+                "name": r["name"],
+                "bytes": r["bytes"],
+                "total": r["total"],
+                "state": r["state"],
+                "reason": r["reason"],
+            }
+            for r in matched[-limit:]
+        ]
+
+    def recent_downloads(self, limit: int = DOWNLOAD_HISTORY_MAX) -> list[dict[str, Any]]:
+        """Recent download records for the local console."""
+        return [
+            {
+                "guid": r["guid"],
+                "name": r["name"],
+                "url": r["url"],
+                "bytes": r["bytes"],
+                "total": r["total"],
+                "state": r["state"],
+                "reason": r["reason"],
+                "ts": r["ts"],
+                "tab": r["tab"],
+            }
+            for r in self._downloads[-limit:]
+        ]
+
+    def _downloads_free_bytes(self) -> int:
+        try:
+            self.downloads_dir.mkdir(parents=True, exist_ok=True)
+            return int(shutil.disk_usage(self.downloads_dir).free)
+        except OSError:
+            return 0
+
+    def _emit_download_event(self, event_name: str, rec: dict[str, Any]) -> None:
+        cb = self._on_download_event
+        if cb is None:
+            return
+        try:
+            cb(
+                event_name,
+                {
+                    "guid": rec["guid"],
+                    "name": rec["name"],
+                    "url": rec["url"],
+                    "bytes": rec["bytes"],
+                    "total": rec["total"],
+                    "state": rec["state"],
+                    "reason": rec["reason"],
+                    "ts": rec["ts"],
+                    "tab": rec["tab"],
+                },
+            )
+        except Exception:
+            log.debug("on_download_event callback failed", exc_info=True)
+
+    def _cancel_download_bg(self, guid: str) -> None:
+        if not guid:
+            return
+
+        async def _cancel() -> None:
+            if self._cdp is not None:
+                try:
+                    await self._cdp.send("Browser.cancelDownload", {"guid": guid}, timeout=5.0)
+                except CDPError:
+                    pass
+            await self._delete_download_files(guid)
+
+        self._suppress_task(asyncio.create_task(_cancel()))
+
+    def _on_download_will_begin(
+        self,
+        params: dict[str, Any],
+        *,
+        generation: int | None = None,
+    ) -> None:
+        if generation is not None and generation != self._browser_generation:
+            return
+        guid = str(params.get("guid") or "")
+        if not guid:
+            return
+        url = str(params.get("url") or "")
+        suggested = str(params.get("suggestedFilename") or "")
+        frame_id = str(params.get("frameId") or "")
+        tab_id = self._target_to_tab.get(frame_id) or self._frame_to_tab.get(frame_id)
+
+        raw_name = suggested
+        if not raw_name and url:
+            try:
+                path_part = urlsplit(url.strip()).path or ""
+                if path_part and not path_part.endswith("/"):
+                    raw_name = path_part.rsplit("/", 1)[-1]
+            except ValueError:
+                pass
+        safe_name = sanitize_download_name(raw_name)
+        short_url = _short_download_url(url)
+        try:
+            init_total = max(0, int(params.get("totalBytes") or 0))
+        except (TypeError, ValueError):
+            init_total = 0
+
+        active_count = len(self._active_downloads)
+
+        self._download_seq += 1
+        rec: dict[str, Any] = {
+            "seq": self._download_seq,
+            "guid": guid,
+            "name": safe_name,
+            "url": short_url,
+            "bytes": 0,
+            "total": init_total,
+            "state": "in progress",
+            "reason": "",
+            "ts": time.time(),
+            "tab": tab_id,
+        }
+        self._downloads.append(rec)
+        self._downloads_by_guid[guid] = rec
+        if len(self._downloads) > DOWNLOAD_HISTORY_MAX:
+            dropped = self._downloads[:-DOWNLOAD_HISTORY_MAX]
+            self._downloads = self._downloads[-DOWNLOAD_HISTORY_MAX:]
+            for old in dropped:
+                self._downloads_by_guid.pop(old["guid"], None)
+
+        block_reason = ""
+        try:
+            scheme = (urlsplit(url.strip()).scheme or "").lower()
+        except ValueError:
+            scheme = ""
+
+        if scheme not in _ALLOWED_DOWNLOAD_SCHEMES:
+            block_reason = f"blocked download scheme: {scheme or 'missing'}"
+        elif scheme in ("http", "https"):
+            ok, reason = self._check_url(url)
+            if not ok:
+                block_reason = reason
+        elif scheme == "blob":
+            inner = url.strip()[5:]
+            if inner.lower().startswith(("http://", "https://")):
+                ok, reason = self._check_url(inner)
+                if not ok:
+                    block_reason = reason
+
+        exec_ext = _download_executable_ext(suggested, url, safe_name)
+        if not block_reason and exec_ext:
+            if not self._has_valid_exec_download_token(tab_id):
+                block_reason = "executable download needs the user's approval"
+
+        if not block_reason:
+            max_bytes = int(self.download_max_mb * 1024 * 1024)
+            if max_bytes > 0 and init_total > max_bytes:
+                block_reason = f"exceeds size limit ({self.download_max_mb:g} MB)"
+
+        if not block_reason and self._downloads_free_bytes() < DOWNLOAD_MIN_FREE_BYTES:
+            block_reason = "less than 2 GiB free on downloads drive"
+
+        if not block_reason and active_count >= DOWNLOAD_MAX_CONCURRENT:
+            block_reason = f"too many downloads in progress (max {DOWNLOAD_MAX_CONCURRENT})"
+
+        if block_reason:
+            rec["state"] = "blocked"
+            rec["reason"] = block_reason
+            log.warning("Skydive blocked download %r (%s): %s", safe_name, short_url, block_reason)
+            self._cancel_download_bg(guid)
+            self._emit_download_event("download.blocked", rec)
+        else:
+            if exec_ext:
+                self._consume_exec_download_token(tab_id)
+            self._active_downloads[guid] = rec
+            self._emit_download_event("download.started", rec)
+
+    def _on_download_progress(
+        self,
+        params: dict[str, Any],
+        *,
+        generation: int | None = None,
+    ) -> None:
+        if generation is not None and generation != self._browser_generation:
+            return
+        guid = str(params.get("guid") or "")
+        if not guid:
+            return
+        rec = self._lookup_download(guid)
+        if rec is None:
+            return
+        state = str(params.get("state") or "")
+        if rec["state"] in ("blocked", "canceled"):
+            if state in ("completed", "canceled"):
+                self._suppress_task(asyncio.create_task(self._delete_download_files(guid)))
+            return
+        if rec["state"] in ("done", "failed") or rec.get("_finalizing"):
+            return
+
+        try:
+            received = max(0, int(params.get("receivedBytes") or 0))
+        except (TypeError, ValueError):
+            received = rec["bytes"]
+        try:
+            total = max(0, int(params.get("totalBytes") or 0))
+        except (TypeError, ValueError):
+            total = rec["total"]
+
+        rec["bytes"] = received
+        if total > 0:
+            rec["total"] = total
+
+        max_bytes = int(self.download_max_mb * 1024 * 1024)
+        if max_bytes > 0 and (rec["bytes"] > max_bytes or rec["total"] > max_bytes):
+            self._active_downloads.pop(guid, None)
+            rec["state"] = "blocked"
+            rec["reason"] = f"exceeds size limit ({self.download_max_mb:g} MB)"
+            log.warning("Skydive canceled oversized download %r (%d bytes)", rec["name"], max(rec["bytes"], rec["total"]))
+            self._cancel_download_bg(guid)
+            self._emit_download_event("download.blocked", rec)
+            return
+
+        if state == "completed":
+            rec["_finalizing"] = True
+            cur_gen = self._browser_generation if generation is None else generation
+            self._suppress_task(asyncio.create_task(self._finalize_download(rec, cur_gen)))
+        elif state == "canceled":
+            self._active_downloads.pop(guid, None)
+            rec["state"] = "canceled"
+            self._suppress_task(asyncio.create_task(self._delete_download_files(guid)))
+            self._emit_download_event("download.canceled", rec)
+
+    async def _finalize_download(self, rec: dict[str, Any], generation: int) -> None:
+        guid = rec["guid"]
+        guid_path = self.downloads_dir / guid
+        deadline = time.monotonic() + max(0.0, self._download_file_wait_s)
+        while not guid_path.is_file():
+            if generation != self._browser_generation or rec["state"] != "in progress":
+                return
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+
+        if generation != self._browser_generation or rec["state"] != "in progress":
+            return
+
+        if not guid_path.is_file():
+            self._active_downloads.pop(guid, None)
+            rec["state"] = "failed"
+            rec["reason"] = "downloaded file did not appear on disk"
+            self._emit_download_event("download.failed", rec)
+            return
+
+        try:
+            real_size = int(guid_path.stat().st_size)
+        except OSError as exc:
+            self._active_downloads.pop(guid, None)
+            rec["state"] = "failed"
+            rec["reason"] = f"could not stat downloaded file: {exc}"
+            self._emit_download_event("download.failed", rec)
+            return
+
+        rec["bytes"] = real_size
+        if rec["total"] < real_size:
+            rec["total"] = real_size
+
+        max_bytes = int(self.download_max_mb * 1024 * 1024)
+        if max_bytes > 0 and real_size > max_bytes:
+            self._active_downloads.pop(guid, None)
+            rec["state"] = "blocked"
+            rec["reason"] = f"exceeds size limit ({self.download_max_mb:g} MB)"
+            log.warning("Skydive deleted oversized completed download %r (%d bytes)", rec["name"], real_size)
+            await self._delete_download_files(guid)
+            self._emit_download_event("download.blocked", rec)
+            return
+
+        rename_deadline = time.monotonic() + max(0.0, self._download_delete_wait_s)
+        final_path: Path | None = None
+        last_exc: OSError | None = None
+        while True:
+            try:
+                final_path = _rename_download_no_overwrite(guid_path, self.downloads_dir, rec["name"])
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                if generation != self._browser_generation or rec["state"] != "in progress":
+                    return
+                if time.monotonic() >= rename_deadline:
+                    break
+                await asyncio.sleep(0.1)
+            except OSError as exc:
+                last_exc = exc
+                break
+
+        if generation != self._browser_generation or rec["state"] != "in progress":
+            return
+
+        if final_path is None:
+            self._active_downloads.pop(guid, None)
+            rec["state"] = "failed"
+            rec["reason"] = f"rename failed: {last_exc}"
+            self._emit_download_event("download.failed", rec)
+            return
+
+        rec["name"] = final_path.name
+        if rec["total"] == 0 and real_size > 0:
+            rec["total"] = real_size
+        self._active_downloads.pop(guid, None)
+        rec["state"] = "done"
+        if rec not in self._downloads:
+            self._downloads.append(rec)
+            self._downloads_by_guid[guid] = rec
+            if len(self._downloads) > DOWNLOAD_HISTORY_MAX:
+                dropped = self._downloads[:-DOWNLOAD_HISTORY_MAX]
+                self._downloads = self._downloads[-DOWNLOAD_HISTORY_MAX:]
+                for old in dropped:
+                    self._downloads_by_guid.pop(old["guid"], None)
+        self._emit_download_event("download.done", rec)
+
     # ------------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:
         """Launch (or reuse) the agent Chrome, connect CDP, install Fetch guard, and adopt the initial tab."""
         if self._started:
             return
+        self._fail_active_downloads_on_close()
+        self._browser_generation += 1
+        gen = self._browser_generation
+        self._exec_download_token = None
         self.profile_dir.mkdir(parents=True, exist_ok=True)
 
         win_size = (max(self.viewport[0], 1280), max(self.viewport[1] + 100, 900))
@@ -277,8 +888,23 @@ class AgentBrowser:
             self._cdp = CDPClient(ws_url)
             await self._cdp.connect()
 
-            # Deny all browser downloads (SKYDIVE.md 5.1).
-            await self._cdp.send("Browser.setDownloadBehavior", {"behavior": "deny"})
+            # Allow downloads into the dedicated downloads folder under GUID names (SKYDIVE.md 5.1).
+            self.downloads_dir.mkdir(parents=True, exist_ok=True)
+            self._cleanup_orphan_downloads()
+            self._browser_unsubs.append(
+                self._cdp.on("Browser.downloadWillBegin", lambda p, g=gen: self._on_download_will_begin(p, generation=g))
+            )
+            self._browser_unsubs.append(
+                self._cdp.on("Browser.downloadProgress", lambda p, g=gen: self._on_download_progress(p, generation=g))
+            )
+            await self._cdp.send(
+                "Browser.setDownloadBehavior",
+                {
+                    "behavior": "allowAndName",
+                    "downloadPath": str(self.downloads_dir),
+                    "eventsEnabled": True,
+                },
+            )
 
             # Subscribe to target lifecycle & auto-attach events BEFORE enabling them.
             self._browser_unsubs.append(self._cdp.on("Target.attachedToTarget", self._on_target_attached))
@@ -322,14 +948,41 @@ class AgentBrowser:
 
             await self._configure_tab(tab)
             self._active_tab = tab.id
+            if self.mode == "window":
+                await self._maximize_window(target_id)
             self._started = True
         except BaseException:
             await self.close()
             raise
 
+    async def _maximize_window(self, target_id: str) -> None:
+        """Maximize the agent window once at start.
+
+        --start-maximized is ignored when the profile has a saved window placement, which can leave
+        the window under the taskbar. The viewport follows the window in window mode, so this only
+        changes what the user sees and how much of the page fits.
+        """
+        if self._cdp is None:
+            return
+        try:
+            win = await self._cdp.send("Browser.getWindowForTarget", {"targetId": target_id}, timeout=5.0)
+            window_id = win.get("windowId") if isinstance(win, dict) else None
+            if window_id is None:
+                return
+            await self._cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": window_id, "bounds": {"windowState": "maximized"}},
+                timeout=5.0,
+            )
+        except Exception as exc:  # cosmetic: never fail the start over it
+            log.debug("could not maximize the agent window: %s", exc)
+
     async def close(self) -> None:
         """Close CDP and terminate only the Chrome process tree started by this instance."""
         self._started = False
+        self._browser_generation += 1
+        self._exec_download_token = None
+        self._fail_active_downloads_on_close()
         for unsub in self._browser_unsubs:
             unsub()
         self._browser_unsubs.clear()
@@ -350,6 +1003,7 @@ class AgentBrowser:
                 tab.attach_task.cancel()
         self._tabs.clear()
         self._target_to_tab.clear()
+        self._frame_to_tab.clear()
         self._active_tab = None
 
         for task in list(self._suppressed_tasks):
@@ -579,13 +1233,17 @@ class AgentBrowser:
             session.on("Page.fileChooserOpened", lambda _p: log.info("Intercepted and suppressed file chooser dialog"))
         )
 
-        vw, vh = self.viewport
+        if self.mode == "window":
+            metrics = {"width": 0, "height": 0, "deviceScaleFactor": 1, "mobile": False}
+        else:
+            vw, vh = self.viewport
+            metrics = {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False}
         await session.send("Page.enable", timeout=10.0)
         await session.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=10.0)
         await session.send("Runtime.enable", timeout=10.0)
         await session.send(
             "Emulation.setDeviceMetricsOverride",
-            {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
+            metrics,
             timeout=10.0,
         )
         await session.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=10.0)
@@ -650,6 +1308,8 @@ class AgentBrowser:
             tab.unsubs.clear()
             if tab.session is not None and self._cdp is not None:
                 self._cdp.clear_session_listeners(tab.session.session_id)
+        for fid in [k for k, v in self._frame_to_tab.items() if v == tab_id]:
+            del self._frame_to_tab[fid]
         if self._active_tab == tab_id:
             self._active_tab = next(iter(self._tabs), None)
 
@@ -686,6 +1346,9 @@ class AgentBrowser:
 
     def _on_frame_navigated(self, tab: _TabState, params: dict[str, Any]) -> None:
         frame = params.get("frame") or {}
+        frame_id = str(frame.get("id") or "")
+        if frame_id:
+            self._frame_to_tab[frame_id] = tab.id
         if not frame.get("parentId"):
             url = str(frame.get("url") or "")
             if url:
@@ -787,7 +1450,7 @@ class AgentBrowser:
         """
         t = await self._get_tab(tab)
         tabs_list = await self.tabs()
-        vw, vh = self.viewport
+        vw, vh = self._tab_viewport(t)
 
         elements: list[dict[str, Any]] = []
         viewport: dict[str, Any] = {
@@ -802,24 +1465,38 @@ class AgentBrowser:
 
         if t.dialog is None:
             dom_obs = await self._call_observer(t, f"observe({int(max_elems)})", timeout=10.0)
+            measured: tuple[int, int] | None = None
             if isinstance(dom_obs, dict):
                 elements = dom_obs.get("elements") or []
-                viewport = dom_obs.get("viewport") or viewport
+                if isinstance(dom_obs.get("viewport"), dict):
+                    viewport = dict(dom_obs["viewport"])
+                    dw = int(round(float(viewport.get("w") or 0)))
+                    dh = int(round(float(viewport.get("h") or 0)))
+                    if dw > 0 and dh > 0:
+                        measured = (dw, dh)
                 frames = dom_obs.get("frames") or frames
-            # Read live URL and title directly from the document when unblocked.
+            # Read live URL, title, and CSS viewport directly from the document when unblocked.
             meta = await self._eval_json(
                 t,
-                "({url: String(location.href || ''), title: String(document.title || '')})",
+                "({url: String(location.href || ''), title: String(document.title || ''), "
+                "w: Math.round(Number(window.innerWidth) || 0), h: Math.round(Number(window.innerHeight) || 0)})",
                 timeout=5.0,
             )
             if isinstance(meta, dict):
                 if meta.get("url"):
                     t.url = str(meta["url"])
                 t.title = str(meta.get("title") or "")
+                mw = int(round(float(meta.get("w") or 0)))
+                mh = int(round(float(meta.get("h") or 0)))
+                if mw > 0 and mh > 0:
+                    measured = (mw, mh)
                 for entry in tabs_list:
                     if entry["id"] == t.id:
                         entry["url"] = t.url
                         entry["title"] = t.title
+            if measured is not None:
+                t.viewport = measured
+                viewport["w"], viewport["h"] = measured
 
         shot_obj: dict[str, Any] | None = None
         shot_error: str | None = None
@@ -836,6 +1513,7 @@ class AgentBrowser:
             "tabs": tabs_list,
             "dialog": dict(t.dialog) if t.dialog is not None else None,
             "frames": frames,
+            "downloads": self.downloads_since(0.0, limit=10),
             "ts": time.time(),
         }
         if shot_error:
@@ -931,6 +1609,7 @@ class AgentBrowser:
         # Snapshot pre-action state for change detection.
         before = await self._snapshot_state(tab)
         tabs_before = set(self._tabs.keys())
+        dl_seq_before = self._download_seq
         tab.dialog_event.clear()
         tab.nav_started_event.clear()
 
@@ -989,6 +1668,12 @@ class AgentBrowser:
                     pass
 
         changed = await self._diff_state(tab, before, new_tab_id=new_tab_id)
+        started_dls = [r for r in self._downloads if r["seq"] > dl_seq_before]
+        for dl in started_dls:
+            if dl["state"] == "blocked":
+                detail += f"; download blocked: {dl['name']} ({dl['reason']})"
+            else:
+                detail += f"; download started: {dl['name']}"
         return {
             "status": "done",
             "detail": detail,
@@ -1007,6 +1692,10 @@ class AgentBrowser:
 
         Returns `(tx, ty, target_desc, error_or_None)`.
         """
+        stale_err = await self._check_stale_viewport(tab)
+        if stale_err is not None:
+            return 0.0, 0.0, None, stale_err
+
         obs_elems = (tab.last_obs or {}).get("elements") or []
 
         if action.get("id") is not None:
@@ -1138,6 +1827,21 @@ class AgentBrowser:
                     except Exception:
                         pass
 
+    def _approx_target_point(self, tab: _TabState, action: dict[str, Any]) -> tuple[float, float] | None:
+        """Approximate pointer destination from last_obs or raw x/y for pre-validation cursor glide."""
+        if action.get("id") is not None:
+            elem_id = int(action["id"])
+            obs_elems = (tab.last_obs or {}).get("elements") or []
+            expected = next((e for e in obs_elems if e.get("id") == elem_id), None)
+            if isinstance(expected, dict):
+                box = expected.get("box")
+                if isinstance(box, list) and len(box) == 4 and box[2] > 0 and box[3] > 0:
+                    return float(box[0] + box[2] / 2.0), float(box[1] + box[3] / 2.0)
+            return None
+        if action.get("x") is not None and action.get("y") is not None:
+            return float(action["x"]), float(action["y"])
+        return None
+
     async def _do_click(self, tab: _TabState, action: dict[str, Any]) -> tuple[str, str, str]:
         button = str(action.get("button") or "left").lower()
         if button not in _BUTTON_MASK:
@@ -1145,6 +1849,10 @@ class AgentBrowser:
         clicks = int(action.get("clicks") or 1)
         if clicks not in (1, 2, 3):
             return "failed", "", f"invalid clicks count: {clicks!r}"
+
+        approx = self._approx_target_point(tab, action)
+        if approx is not None:
+            await self._cursor_move(tab, approx[0], approx[1], "click")
 
         tx, ty, target, err = await self._resolve_pointer_target(tab, action)
         if err is not None:
@@ -1159,6 +1867,8 @@ class AgentBrowser:
 
         tab.last_click_point = (tx, ty)
         await self._dispatch_click(tab, tx, ty, button=button, clicks=clicks)
+        if tab.dialog is None:
+            await self._cursor_click(tab, tx, ty)
 
         desc = _format_target(target, action.get("element"))
         detail = f"clicked {desc} at ({round(tx)},{round(ty)})"
@@ -1166,6 +1876,10 @@ class AgentBrowser:
 
     async def _do_hover(self, tab: _TabState, action: dict[str, Any]) -> tuple[str, str, str]:
         assert tab.session is not None
+        approx = self._approx_target_point(tab, action)
+        if approx is not None:
+            await self._cursor_move(tab, approx[0], approx[1], "hover")
+
         tx, ty, target, err = await self._resolve_pointer_target(tab, action)
         if err is not None:
             return "failed", err, err
@@ -1188,17 +1902,27 @@ class AgentBrowser:
 
         if action.get("id") is not None:
             target_id = int(action["id"])
+            approx = self._approx_target_point(tab, action)
+            if approx is not None:
+                await self._cursor_move(tab, approx[0], approx[1], "typing")
             tx, ty, target, err = await self._resolve_pointer_target(tab, action)
             if err is not None:
                 return "failed", err, err
             focused = await self._call_observer(tab, f"focus({target_id})", timeout=5.0)
             if not focused:
                 await self._dispatch_click(tab, tx, ty)
+            if tab.dialog is None:
+                await self._cursor_click(tab, tx, ty)
         elif action.get("x") is not None and action.get("y") is not None:
+            approx = self._approx_target_point(tab, action)
+            if approx is not None:
+                await self._cursor_move(tab, approx[0], approx[1], "typing")
             tx, ty, target, err = await self._resolve_pointer_target(tab, action)
             if err is not None:
                 return "failed", err, err
             await self._dispatch_click(tab, tx, ty)
+            if tab.dialog is None:
+                await self._cursor_click(tab, tx, ty)
             if isinstance(target, dict) and target.get("id") is not None:
                 target_id = int(target["id"])
         else:
@@ -1207,18 +1931,39 @@ class AgentBrowser:
                 target = active
                 if active.get("id") is not None:
                     target_id = int(active["id"])
+                box = active.get("box")
+                if isinstance(box, list) and len(box) == 4 and box[2] > 0 and box[3] > 0:
+                    await self._cursor_move(tab, box[0] + box[2] / 2.0, box[1] + box[3] / 2.0, "typing", wait=False)
 
-        is_password = bool(isinstance(target, dict) and target.get("is_password"))
+        is_sensitive = _is_sensitive_type_target(target)
+        is_password = bool(isinstance(target, dict) and (target.get("is_password") or str(target.get("type") or "").lower() == "password"))
+        if not is_sensitive and isinstance(target, dict) and target.get("tag") == "label":
+            active_now = await self._call_observer(tab, "activeElement()", timeout=5.0)
+            if isinstance(active_now, dict):
+                if _is_sensitive_type_target(active_now):
+                    is_sensitive = True
+                if active_now.get("is_password") or str(active_now.get("type") or "").lower() == "password":
+                    is_password = True
 
         if clear:
             await self._dispatch_key_combo(tab, "Control+A")
             await self._dispatch_key_combo(tab, "Delete")
 
         if text:
-            await tab.session.send("Input.insertText", {"text": text}, timeout=5.0)
+            if self._animate_actions and not is_sensitive:
+                marked = await self._call_observer(tab, "markTypingTarget()", timeout=5.0)
+                if not marked:
+                    msg = f"focus moved while typing; typed 0 of {len(text)} characters"
+                    return "failed", msg, msg
+                abort_err = await self._type_visible(tab, text)
+                if abort_err is not None:
+                    return "failed", abort_err, abort_err
+            else:
+                await tab.session.send("Input.insertText", {"text": text}, timeout=5.0)
 
         # Read field back before submit (submit may clear or navigate the form).
         mismatch_note = ""
+        readback_mismatch = False
         readback = await self._call_observer(
             tab,
             f"readValue({'null' if target_id is None else target_id})",
@@ -1227,10 +1972,18 @@ class AgentBrowser:
         if isinstance(readback, str):
             matched = (readback == text) if clear else (text in readback)
             if not matched:
+                readback_mismatch = True
                 if is_password:
                     mismatch_note = f" (readback length mismatch: expected>={len(text)}, got {len(readback)})"
                 else:
                     mismatch_note = f" (readback mismatch: field has {readback!r})"
+
+        if submit and readback_mismatch:
+            if is_password:
+                msg = f"readback length mismatch before submit: expected>={len(text)}, got {len(readback)}"
+            else:
+                msg = f"readback mismatch before submit: field has {readback!r}"
+            return "failed", msg, msg
 
         if submit and tab.dialog is None:
             await self._dispatch_key_combo(tab, "Enter")
@@ -1290,7 +2043,24 @@ class AgentBrowser:
 
     async def _do_scroll(self, tab: _TabState, action: dict[str, Any]) -> tuple[str, str, str]:
         assert tab.session is not None
-        vw, vh = self.viewport
+        has_coords = action.get("x") is not None or action.get("y") is not None
+        if has_coords:
+            vw0, vh0 = self._tab_viewport(tab)
+            gx = float(action.get("x") if action.get("x") is not None else vw0 / 2.0)
+            gy = float(action.get("y") if action.get("y") is not None else vh0 / 2.0)
+            await self._cursor_move(tab, gx, gy, "scroll")
+            stale_err = await self._check_stale_viewport(tab)
+            if stale_err is not None:
+                return "failed", stale_err, stale_err
+            vw, vh = self._tab_viewport(tab)
+        else:
+            cur = await self._measure_viewport(tab)
+            if cur is not None:
+                tab.viewport = cur
+                vw, vh = cur
+            else:
+                vw, vh = self._tab_viewport(tab)
+
         x = float(action.get("x") if action.get("x") is not None else vw / 2.0)
         y = float(action.get("y") if action.get("y") is not None else vh / 2.0)
 
@@ -1314,6 +2084,8 @@ class AgentBrowser:
         else:
             return "failed", "", "scroll requires dx/dy or direction"
 
+        if not has_coords:
+            await self._cursor_move(tab, x, y, "scroll")
         await tab.session.send(
             "Input.dispatchMouseEvent",
             {"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy},
@@ -1329,6 +2101,11 @@ class AgentBrowser:
         fx, fy = float(action["from_x"]), float(action["from_y"])
         tx, ty = float(action["to_x"]), float(action["to_y"])
         steps = max(2, min(40, int(action.get("steps") or 10)))
+
+        await self._cursor_move(tab, fx, fy, "drag")
+        stale_err = await self._check_stale_viewport(tab)
+        if stale_err is not None:
+            return "failed", stale_err, stale_err
 
         await tab.session.send(
             "Input.dispatchMouseEvent",
@@ -1412,8 +2189,13 @@ class AgentBrowser:
         tab.navigated_event.clear()
         tab.dialog_event.clear()
         tab.last_blocked = None
+        dl_seq_before = self._download_seq
         res = await tab.session.send("Page.navigate", {"url": url}, timeout=10.0)
         if res.get("errorText"):
+            # Navigating straight to a file ends the navigation with ERR_ABORTED and starts a
+            # download instead; that is a success, and act() reports the download.
+            if "ERR_ABORTED" in str(res["errorText"]) and await self._download_started_since(dl_seq_before):
+                return None
             if tab.last_blocked is not None:
                 b_url, b_reason = tab.last_blocked
                 return f"blocked navigation to {b_url}: {b_reason} ({res['errorText']})"
@@ -1423,6 +2205,15 @@ class AgentBrowser:
             b_url, b_reason = tab.last_blocked
             return f"blocked navigation to {b_url}: {b_reason}"
         return None
+
+    async def _download_started_since(self, seq: int, *, timeout: float = 1.5) -> bool:
+        """True once a download newer than `seq` was seen (its event can trail the navigate reply)."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self._download_seq <= seq:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
 
     async def _do_navigate(self, tab: _TabState, action: dict[str, Any]) -> tuple[str, str, str]:
         url = str(action.get("url") or "").strip()
@@ -1716,6 +2507,133 @@ class AgentBrowser:
             val = await self._eval_json(tab, f"window.__skydive.{call_expr}", timeout=timeout)
         return val
 
+    def _tab_viewport(self, tab: _TabState) -> tuple[int, int]:
+        return tab.viewport if tab.viewport is not None else self.viewport
+
+    async def _measure_viewport(self, tab: _TabState, *, timeout: float = 3.0) -> tuple[int, int] | None:
+        if tab.dialog is not None or tab.session is None:
+            return None
+        try:
+            dims = await self._eval_json(
+                tab,
+                "({w: Math.round(Number(window.innerWidth) || 0), h: Math.round(Number(window.innerHeight) || 0)})",
+                timeout=timeout,
+            )
+        except CDPError:
+            return None
+        if isinstance(dims, dict):
+            w = int(round(float(dims.get("w") or 0)))
+            h = int(round(float(dims.get("h") or 0)))
+            if w > 0 and h > 0:
+                return (w, h)
+        return None
+
+    async def _check_stale_viewport(self, tab: _TabState) -> str | None:
+        if tab.dialog is not None:
+            return None
+        cur = await self._measure_viewport(tab)
+        if cur is None:
+            return "stale observation: could not measure the window"
+        if tab.last_obs is not None:
+            obs_vp = tab.last_obs.get("viewport")
+            if isinstance(obs_vp, dict):
+                obs_w = obs_vp.get("w")
+                obs_h = obs_vp.get("h")
+                if obs_w and obs_h:
+                    if abs(cur[0] - int(round(float(obs_w)))) > 2 or abs(cur[1] - int(round(float(obs_h)))) > 2:
+                        tab.viewport = cur
+                        return "stale observation: the window was resized"
+        tab.viewport = cur
+        return None
+
+    async def _check_typing_target_focused(self, tab: _TabState) -> bool:
+        if tab.dialog is not None or tab.session is None:
+            return False
+        try:
+            val = await self._eval_json(
+                tab,
+                "(typeof window.__skydive === 'object' && window.__skydive && "
+                "typeof window.__skydive.typingTargetFocused === 'function' "
+                "? Boolean(window.__skydive.typingTargetFocused()) : false)",
+                timeout=3.0,
+            )
+            return bool(val)
+        except CDPError:
+            return False
+
+    async def _type_visible(self, tab: _TabState, text: str) -> str | None:
+        """Type text visibly in window mode: 1 code point at a time (~28 ms), chunked above 80 chars.
+
+        Verifies focus/document/dialog before every chunk and aborts cleanly if focus moves.
+        """
+        assert tab.session is not None
+        if len(text) <= TYPE_CHUNK_THRESHOLD:
+            chunk_size = 1
+        else:
+            chunk_size = max(1, math.ceil(len(text) / TYPE_CHUNK_THRESHOLD))
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        last_idx = len(chunks) - 1
+        total_chars = len(text)
+        typed_chars = 0
+        url_before = tab.url
+        for idx, chunk in enumerate(chunks):
+            if tab.dialog is not None or tab.nav_started_event.is_set() or tab.url != url_before:
+                return f"focus moved while typing; typed {typed_chars} of {total_chars} characters"
+            if not await self._check_typing_target_focused(tab):
+                return f"focus moved while typing; typed {typed_chars} of {total_chars} characters"
+            await tab.session.send("Input.insertText", {"text": chunk}, timeout=5.0)
+            typed_chars += len(chunk)
+            if idx < last_idx and tab.dialog is None:
+                await asyncio.sleep(self._type_char_delay_s)
+        return None
+
+    async def _cursor_move(
+        self,
+        tab: _TabState,
+        x: float,
+        y: float,
+        label: str = "",
+        *,
+        wait: bool = True,
+    ) -> None:
+        if not self._animate_actions or tab.dialog is not None:
+            return
+        try:
+            await self._call_observer(
+                tab,
+                f"cursor.move({json.dumps(float(x))}, {json.dumps(float(y))}, {json.dumps(label)})",
+                timeout=2.0,
+            )
+        except Exception as exc:
+            log.debug("cursor.move failed: %s", exc)
+            return
+        if wait and self._cursor_move_wait_s > 0:
+            await asyncio.sleep(self._cursor_move_wait_s)
+
+    async def _cursor_click(self, tab: _TabState, x: float, y: float) -> None:
+        if not self._animate_actions or tab.dialog is not None:
+            return
+        try:
+            await self._call_observer(
+                tab,
+                f"cursor.click({json.dumps(float(x))}, {json.dumps(float(y))})",
+                timeout=2.0,
+            )
+        except Exception as exc:
+            log.debug("cursor.click failed: %s", exc)
+
+    async def _cursor_hide(self, tab: _TabState) -> None:
+        if not self._animate_actions or tab.dialog is not None or tab.session is None:
+            return
+        try:
+            await self._eval_json(
+                tab,
+                "(window.__skydive && window.__skydive.cursor ? (window.__skydive.cursor.hide(), true) : false)",
+                timeout=1.0,
+            )
+        except Exception as exc:
+            log.debug("cursor.hide failed: %s", exc)
+
     async def _capture_screenshot(
         self,
         tab: _TabState,
@@ -1723,7 +2641,8 @@ class AgentBrowser:
         timeout: float = SCREENSHOT_TIMEOUT_S,
     ) -> tuple[dict[str, Any] | None, str | None]:
         assert tab.session is not None
-        vw, vh = self.viewport
+        vw, vh = self._tab_viewport(tab)
+        await self._cursor_hide(tab)
         try:
             res = await tab.session.send(
                 "Page.captureScreenshot",
@@ -1738,22 +2657,16 @@ class AgentBrowser:
             return None, str(exc)
 
     async def _pixel_hash(self, tab: _TabState, scroll_x: float = 0.0, scroll_y: float = 0.0) -> str | None:
-        """Hash a tiny (0.1x scale) JPEG of the current viewport for fast pixel-change detection."""
+        """Hash a plain low-quality JPEG of the current viewport for pixel-change detection."""
         assert tab.session is not None
-        vw, vh = self.viewport
+        del scroll_x, scroll_y
+        await self._cursor_hide(tab)
         try:
             res = await tab.session.send(
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
                     "quality": 30,
-                    "clip": {
-                        "x": float(scroll_x),
-                        "y": float(scroll_y),
-                        "width": float(vw),
-                        "height": float(vh),
-                        "scale": 0.1,
-                    },
                     "fromSurface": True,
                 },
                 timeout=PIXEL_HASH_TIMEOUT_S,

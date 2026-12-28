@@ -33,6 +33,7 @@ DPAPI_PREFIX = "dpapi:"
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 DEFAULT_CONSOLE_PORT = 47900
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
+DEFAULT_DOWNLOAD_MAX_MB = 1024
 MAX_USED_CLIENT_IDS = 500
 
 
@@ -200,6 +201,8 @@ class HandsConfig:
     console_token: str = ""
     accept_ui_tasks: bool = False
     kaggle_notebook_url: str = ""
+    show_actions: bool = True
+    download_max_mb: int | float = DEFAULT_DOWNLOAD_MAX_MB
 
     @property
     def config_path(self) -> Path:
@@ -251,6 +254,8 @@ class HandsConfig:
             "console_token": self.console_token,
             "accept_ui_tasks": self.accept_ui_tasks,
             "kaggle_notebook_url": self.kaggle_notebook_url,
+            "show_actions": self.show_actions,
+            "download_max_mb": self.download_max_mb,
         }
 
     def save(self) -> None:
@@ -288,6 +293,15 @@ class HandsConfig:
             token = secrets.token_hex(24)
             need_save = True
 
+        dl_max_raw = raw.get("download_max_mb", DEFAULT_DOWNLOAD_MAX_MB)
+        try:
+            dl_max_f = float(dl_max_raw)
+            if dl_max_f <= 0:
+                dl_max_f = float(DEFAULT_DOWNLOAD_MAX_MB)
+        except (TypeError, ValueError):
+            dl_max_f = float(DEFAULT_DOWNLOAD_MAX_MB)
+        download_max_mb: int | float = int(dl_max_f) if dl_max_f.is_integer() else dl_max_f
+
         cfg = cls(
             config_dir=cdir,
             data_dir=ddir,
@@ -300,6 +314,8 @@ class HandsConfig:
             console_token=token,
             accept_ui_tasks=bool(raw.get("accept_ui_tasks", False)),
             kaggle_notebook_url=str(raw.get("kaggle_notebook_url") or "").strip(),
+            show_actions=bool(raw.get("show_actions", True)),
+            download_max_mb=download_max_mb,
         )
         if create and need_save:
             cfg.save()

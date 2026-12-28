@@ -221,6 +221,43 @@
     }
   }
 
+  function formatBytes(n) {
+    const num = Math.max(0, Number(n) || 0);
+    if (num < 1024) return `${num} B`;
+    if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+    if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(num / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+
+  function renderDownloads(entries, folder) {
+    const dirEl = $("downloads-dir");
+    if (dirEl) dirEl.textContent = folder || "";
+    const container = $("downloads-list");
+    if (!container) return;
+    clearNode(container);
+    if (!entries || entries.length === 0) {
+      container.appendChild(makeEl("div", "muted small", "No downloads yet."));
+      return;
+    }
+    const items = entries.slice(-20).reverse();
+    for (const d of items) {
+      const row = makeEl("div", "download-row");
+      const sizeStr =
+        d.state === "in progress" && d.total > 0
+          ? `${formatBytes(d.bytes)} / ${formatBytes(d.total)}`
+          : d.bytes > 0
+            ? formatBytes(d.bytes)
+            : d.total > 0
+              ? formatBytes(d.total)
+              : "";
+      const stateStr = d.reason ? `${d.state} (${d.reason})` : String(d.state || "");
+      row.appendChild(makeEl("span", "download-name", d.name || "download"));
+      const meta = [sizeStr, stateStr].filter(Boolean).join(" · ");
+      row.appendChild(makeEl("span", "download-meta", meta));
+      container.appendChild(row);
+    }
+  }
+
   function renderLogs(entries) {
     const container = $("log-list");
     clearNode(container);
@@ -235,7 +272,7 @@
       const summary = [
         ts,
         e.event || "act",
-        e.action?.kind || "",
+        e.action?.kind || e.name || "",
         e.decision || "",
         e.status || "",
         e.detail || e.reason || e.error || "",
@@ -330,6 +367,7 @@
     renderApprovals(st.pending_approvals);
     renderOffers(st.pending_offers);
     renderTasks(st.tasks);
+    renderDownloads(st.downloads, st.downloads_dir);
     renderLogs(st.log);
     renderLauncher(st.launcher);
     updateLivePolling(st.tasks);

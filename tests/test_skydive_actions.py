@@ -146,10 +146,37 @@ def test_shotless_observation_says_so():
 def test_trim_hysteresis_moves_the_cut_in_jumps():
     def kept(n):
         history = [P.task_message("t")] + [P.observation_message(OBS) for _ in range(n)]
-        out = P.trim(history)
+        out = P.trim(history, keep_turns=0)  # screenshots only; folding of old steps is tested in test_skydive_long_tasks
         return [i for i, m in enumerate(out[1:]) if m["content"][1].get("type") == "image_url"]
     assert kept(3) == [0, 1, 2] and kept(5) == [0, 1, 2, 3, 4]
     assert kept(6) == [3, 4, 5] and kept(8) == [3, 4, 5, 6, 7] and kept(9) == [6, 7, 8]
     for n in range(1, 30):  # never fewer than 3, never more than 5, and only the newest
         k = kept(n)
         assert min(n, 3) <= len(k) <= 5 and k == list(range(n - len(k), n))
+
+
+def test_observation_renders_downloads_and_stays_compatible_without_them():
+    # Old hands without a downloads key work without adding a Downloads line.
+    assert "Downloads (" not in P.observation_text(OBS)
+    assert "Downloads (" not in P.observation_text(dict(OBS, downloads=[]))
+
+    obs_dl = dict(
+        OBS,
+        downloads=[
+            {"name": "report.pdf", "bytes": 1258291, "total": 1258291, "state": "done", "reason": ""},
+            {
+                "name": "setup.exe",
+                "bytes": 0,
+                "total": 0,
+                "state": "blocked",
+                "reason": "executable download needs the user's approval",
+            },
+        ],
+    )
+    rendered = P.observation_text(obs_dl)
+    assert (
+        "Downloads (saved on the laptop in the agent's downloads folder; you cannot open them): "
+        "report.pdf 1.2 MB done; setup.exe blocked (executable download needs the user's approval)"
+    ) in rendered
+    assert "downloads" in P.SYSTEM_PROMPT.lower()
+    assert "cannot open" in P.SYSTEM_PROMPT.lower()

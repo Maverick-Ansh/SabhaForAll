@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 COORD_MAX = 1000
 MAX_TEXT = 4000  # characters one `type` call may enter
-SCROLL_MIN, SCROLL_MAX, SCROLL_DEFAULT = 0.25, 5.0, 0.8  # in screens
+SCROLL_MIN, SCROLL_MAX, SCROLL_DEFAULT = 0.25, 2.0, 0.8  # in screens; big jumps made the model lose its place
 WAIT_MIN, WAIT_MAX = 0.2, 10.0  # seconds
 _KEY_PART = re.compile(r"^(?:[A-Za-z]+[0-9]*|[0-9]|F[0-9]{1,2}|.)$")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$", re.I)
@@ -275,7 +275,9 @@ def _action(name: str, args: dict, shot: Shot) -> dict:
         direction = args.get("direction")
         if direction not in ("up", "down", "left", "right"):
             raise ToolError("'direction' must be up, down, left or right")
-        amount = _num(args, "amount", SCROLL_MIN, SCROLL_MAX, default=SCROLL_DEFAULT)
+        # The schema says at most SCROLL_MAX screens; a bigger ask is cut down to it rather than refused (a refusal
+        # costs a whole step).
+        amount = min(_num(args, "amount", SCROLL_MIN, 50.0, default=SCROLL_DEFAULT), SCROLL_MAX)
         span = shot.h if direction in ("up", "down") else shot.w
         d = round(amount * span) * (-1 if direction in ("up", "left") else 1)
         a = {"kind": "scroll", "dx": d if direction in ("left", "right") else 0, "dy": d if direction in ("up", "down") else 0}
