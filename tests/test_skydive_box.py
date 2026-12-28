@@ -606,6 +606,7 @@ def _release(monkeypatch, tmp_path, *, devices="  CUDA0: Tesla T4 (14911 MiB)\n 
     monkeypatch.setattr(box.subprocess, "run", run)
     monkeypatch.setattr(box, "llama_server_usable", lambda p: False)  # nothing built here before
     monkeypatch.setattr(box.subprocess, "Popen", lambda *a, **k: pytest.fail("must not build from source"))
+    monkeypatch.setattr(box, "PREBUILT_RETRY_S", 0)
     return fetched, runs
 
 
@@ -641,6 +642,28 @@ def test_release_that_cannot_see_the_gpu_is_not_used(monkeypatch, tmp_path):
     _release(monkeypatch, tmp_path, devices="Available devices:\n  (none)\n")
     assert box.prebuilt_llama(None, root) is None
     assert box.llama_cuda_devices("x", {}) == 0
+
+
+def test_release_slow_during_the_model_download_gets_a_second_look(monkeypatch, tmp_path):
+    # 2026-12-28, a fresh Kaggle box: the check ran while 20 GB of weights were downloading and fell back to an
+    # hour-long source build, yet the release saw both T4s a few minutes later.
+    root = str(tmp_path / "skydive")
+    os.makedirs(root)
+    _release(monkeypatch, tmp_path)
+    real_run = box.subprocess.run
+    seen: list = []
+
+    def slow_first(args, **kw):
+        seen.append((list(args), kw.get("timeout")))
+        if "--version" in args and sum(1 for a, _ in seen if "--version" in a) == 1:
+            raise box.subprocess.TimeoutExpired(args, kw.get("timeout"))
+        return real_run(args, **kw)
+
+    monkeypatch.setattr(box.subprocess, "run", slow_first)
+    lib, _cudart = box.prebuilt_dirs(root)
+    assert box.prebuilt_llama(None, root) == os.path.join(lib, "llama-server")
+    assert [t for a, t in seen if "--version" in a] == [box.PREBUILT_VERSION_TIMEOUT_S] * 2
+    assert box.PREBUILT_VERSION_TIMEOUT_S >= 120 and box.LIST_DEVICES_TIMEOUT_S >= 120
 
 
 def test_archive_escaping_its_folder_is_refused(monkeypatch, tmp_path):

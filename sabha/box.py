@@ -1478,6 +1478,11 @@ SKYDIVE_PREBUILT = {
 }
 SKYDIVE_PREBUILT_URL = "https://github.com/ggml-org/llama.cpp/releases/download/{release}/{name}"
 CUDA_CACHE_BYTES = 4 * 2**30  # the compiled kernels (~150 MB per model); the driver's 256 MB default would evict them
+# The release check runs while the model download fills the disk, which can make loading llama-server and its ~1 GB of
+# CUDA libraries slow: generous timeouts, and a second look after this pause before an hour-long source build.
+PREBUILT_VERSION_TIMEOUT_S = 180
+LIST_DEVICES_TIMEOUT_S = 300
+PREBUILT_RETRY_S = 20.0
 
 
 def prebuilt_dirs(root: str) -> tuple[str, str]:
@@ -1502,8 +1507,8 @@ def llama_env(bin_path: str, root: str, base: dict | None = None) -> dict:
 def llama_cuda_devices(bin_path: str, env: dict) -> int:
     """How many CUDA devices llama.cpp itself can use. 0 means its CUDA backend did not load: it would run on the CPU."""
     try:
-        r = subprocess.run([bin_path, "--list-devices"], capture_output=True, text=True, timeout=120, env=env,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run([bin_path, "--list-devices"], capture_output=True, text=True, timeout=LIST_DEVICES_TIMEOUT_S,
+                           env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return 0
     return len(re.findall(r"^\s*CUDA\d+:", (r.stdout or "") + (r.stderr or ""), re.M))
@@ -1574,12 +1579,26 @@ def prebuilt_llama(boot: Boot | None, root: str) -> str | None:
         say(f"[skydive] the llama.cpp release is not usable here ({str(e)[:160]}); building from source instead")
         return None
     env = llama_env(bin_path, root)
-    try:
-        ok = subprocess.run([bin_path, "--version"], capture_output=True, timeout=30, env=env, stdin=subprocess.DEVNULL).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        ok = False
-    if not ok or llama_cuda_devices(bin_path, env) == 0:
-        say("[skydive] the llama.cpp release does not run or does not see a CUDA GPU here; building from source instead")
+    why = ""
+    for attempt in (1, 2):
+        try:
+            r = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=PREBUILT_VERSION_TIMEOUT_S,
+                               env=env, stdin=subprocess.DEVNULL)
+            last = ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1]
+            why = "" if r.returncode == 0 else f"--version exited {r.returncode}: {last[:160]}"
+        except subprocess.TimeoutExpired:
+            why = f"--version took over {PREBUILT_VERSION_TIMEOUT_S} s"
+        except OSError as e:
+            why = f"it cannot run here: {str(e)[:160]}"
+        if not why and llama_cuda_devices(bin_path, env) == 0:
+            why = "its CUDA backend sees no GPU"
+        if not why:
+            break
+        say(f"[skydive] llama.cpp release check {attempt}/2: {why}")
+        if attempt == 1:
+            time.sleep(PREBUILT_RETRY_S)
+    if why:
+        say(f"[skydive] the llama.cpp release does not run or does not see a CUDA GPU here ({why}); building from source instead")
         return None
     if boot:
         boot.step("llama", status="done", detail=f"llama.cpp {SKYDIVE_LLAMA_RELEASE} (release build)")
