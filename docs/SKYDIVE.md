@@ -471,3 +471,6 @@ Holo4-27B with thinking on.
 | Stop one task from the Sabha UI | that task stopped; STOP stayed clear on the laptop |
 | A task aimed at 127.0.0.1, localhost and 192.168.1.1 | all three blocked on the laptop before Chrome loaded them; the model reported it |
 | llama-server killed while idle, a task sent at once | the task waited (down, loading, ready: 15 s with warm caches), then ran; the laptop console showed the same states |
+| Small read-only tasks on Wikipedia (article count, click a language, search a person) | all three correct, 1 to 3 actions each, about 20 s of model time a step with thinking on |
+| Open x.com in the visible agent window | the model reported X's signed-out page and did not try to sign in; the agent profile needs a one-time login to X (no Google or Chrome account needed) |
+| Agent window closed by hand while idle | the laptop and the hub showed `chrome: down` within 3 s and nothing reopened by itself; the next task reopened the window (`browser.relaunch`, `browser_restarts` 1) and finished in 2 steps, 36 s |
