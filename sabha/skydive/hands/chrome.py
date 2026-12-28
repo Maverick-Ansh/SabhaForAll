@@ -172,6 +172,30 @@ async def probe_devtools(port: int, expected_ws_path: str, *, timeout: float = 2
     return None
 
 
+def is_headless(info: dict[str, Any]) -> bool:
+    """True when a /json/version answer comes from a headless Chrome.
+
+    --headless=new reports "Browser": "Chrome/159..." like a window does; only its default User-Agent says
+    "HeadlessChrome/159...".
+    """
+    return "headlesschrome/" in str(info.get("User-Agent") or "").lower()
+
+
+async def close_devtools_browser(ws_url: str, *, timeout: float = 5.0) -> None:
+    """Ask the Chrome behind `ws_url` to quit (CDP Browser.close). Only ever used on the agent's own profile."""
+    try:
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.ws_connect(ws_url, max_msg_size=0) as ws:
+                await ws.send_json({"id": 1, "method": "Browser.close"})
+                try:
+                    await asyncio.wait_for(ws.receive(), timeout=timeout)
+                except (TimeoutError, asyncio.TimeoutError):
+                    pass
+    except Exception:
+        pass
+
+
 class ChromeProcess:
     """Lifecycle manager for the dedicated agent-owned Chrome instance."""
 
@@ -218,6 +242,16 @@ class ChromeProcess:
         if existing is not None:
             port, ws_path = existing
             info = await probe_devtools(port, ws_path, timeout=min(2.0, timeout))
+            if info is not None and is_headless(info) != (self.mode == "headless"):
+                # A leftover agent Chrome in the other mode (say headless, when a window was asked for): reusing it
+                # would leave the user with no window. Close it and launch the mode that was asked for.
+                log.info("Agent Chrome on 127.0.0.1:%d is %s; restarting it as %s", port,
+                         "headless" if is_headless(info) else "a window", self.mode)
+                await close_devtools_browser(f"ws://127.0.0.1:{port}{ws_path}")
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and await probe_devtools(port, ws_path, timeout=1.0) is not None:
+                    await asyncio.sleep(0.25)
+                info = None
             if info is not None:
                 self.port = port
                 self.ws_url = f"ws://127.0.0.1:{port}{ws_path}"

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from sabha.skydive import protocol
-from sabha.skydive.hands.chrome import find_chrome
+from sabha.skydive.hands.chrome import find_chrome, probe_devtools, read_devtools_active_port
 from sabha.skydive.hands.config import HandsConfig, HandsState
 from sabha.skydive.hands.console import TOKEN_HEADER, ConsoleServer
 from sabha.skydive.hands.daemon import HandsDaemon
@@ -73,10 +73,27 @@ def cmd_pair(cfg: HandsConfig) -> int:
     return 0
 
 
-def cmd_login(cfg: HandsConfig, target: str) -> int:
+def _profile_in_use(cfg: HandsConfig, profile_dir: Path) -> str:
+    """Why manual sign-in must not start now, or "" if it may.
+
+    A second Chrome on a profile that is already open hands its window to the running instance. If that instance
+    is the daemon's (debugged) Chrome, you would be typing your password into a browser under automation.
+    """
+    if _console_request(cfg, "GET", "/api/state", timeout=1.5) is not None:
+        return "the hands daemon is running"
+    port_info = read_devtools_active_port(profile_dir)
+    if port_info is not None and asyncio.run(probe_devtools(*port_info, timeout=1.5)) is not None:
+        return "a debugged agent Chrome is still running on this profile"
+    return ""
+
+
+def cmd_login(cfg: HandsConfig, target: str, url: str | None = None) -> int:
     """Open agent or launcher Chrome visibly WITHOUT remote debugging for manual sign-in."""
     if target not in ("agent", "launcher"):
         print(f"Error: login target must be 'agent' or 'launcher', got {target!r}", file=sys.stderr)
+        return 2
+    if url is not None and not url.lower().startswith(("https://", "http://")):
+        print(f"Error: --url must start with https:// (got {url!r})", file=sys.stderr)
         return 2
 
     chrome_exe = find_chrome(cfg.chrome_path)
@@ -86,12 +103,20 @@ def cmd_login(cfg: HandsConfig, target: str) -> int:
 
     profile_dir = cfg.agent_profile_dir if target == "agent" else cfg.launcher_profile_dir
     profile_dir.mkdir(parents=True, exist_ok=True)
+    busy = _profile_in_use(cfg, profile_dir)
+    if busy:
+        print(f"Error: not opening the sign-in window: {busy}.", file=sys.stderr)
+        print("Stop the daemon first (Ctrl+C where `run` is running), then run this again.", file=sys.stderr)
+        return 1
 
-    urls = (
-        ["https://accounts.google.com", "https://www.kaggle.com"]
-        if target == "agent"
-        else ["https://www.kaggle.com/account/login"]
-    )
+    if url:
+        urls = [url]
+    else:
+        urls = (
+            ["https://accounts.google.com", "https://www.kaggle.com"]
+            if target == "agent"
+            else ["https://www.kaggle.com/account/login"]
+        )
     # Explicitly NO --remote-debugging-port so manual login runs as a normal un-debugged window.
     args = [
         str(chrome_exe),
@@ -236,6 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Open Chrome visibly without CDP for manual sign-in")
     p_login.add_argument("target", choices=("agent", "launcher"), help="Which profile to sign into")
+    p_login.add_argument("--url", default=None, help="Site to open for signing in, e.g. https://x.com")
 
     sub.add_parser("stop", help="Latch STOP immediately (persists across restarts)")
     sub.add_parser("resume", help="Clear the STOP latch")
@@ -255,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "pair":
         return cmd_pair(cfg)
     if cmd == "login":
-        return cmd_login(cfg, args.target)
+        return cmd_login(cfg, args.target, getattr(args, "url", None))
     if cmd == "stop":
         return cmd_stop(cfg)
     if cmd == "resume":

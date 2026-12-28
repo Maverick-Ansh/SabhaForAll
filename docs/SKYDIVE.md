@@ -320,9 +320,13 @@ screenshot thumbnails) in its data dir like every other Sabha run.
   `console_token`, `accept_ui_tasks` false, `kaggle_notebook_url`), `policy.json` (deny list, sensitive
   domains, extra risky words), and `state.json` (STOP latch, last good hub URL, used client ids).
 - `run`: start Chrome (below), the console, the rendezvous watcher and the link client; reconnect forever.
-- `login launcher` / `login agent`: open that profile's Chrome in a visible window, without a debugging port,
-  on kaggle.com (launcher) or accounts.google.com and kaggle.com (agent), so you can sign in once; the profile
-  keeps the cookies.
+- `login launcher` / `login agent [--url https://x.com]`: open that profile's Chrome in a visible window,
+  without a debugging port, on kaggle.com (launcher), accounts.google.com and kaggle.com (agent), or the
+  `--url` given, so you can sign in once; the profile keeps the cookies. It refuses while the daemon runs or
+  a debugged Chrome still has the profile open: Chrome would hand the window to that instance, and you would
+  sign in inside a browser under automation. Stop `run` first.
+- A leftover agent Chrome is reused only in the mode asked for: a headless one is closed and relaunched when
+  `--mode window` is asked for (and the other way round), so a visible run always shows a window.
 - Two Chrome profiles, never shared: `<home>/SabhaSkydive/chrome-agent` (where tasks run; what the model sees)
   and `<home>/SabhaSkydive/chrome-launcher` (signed into Kaggle; used only by the launcher's fixed code, never
   observed by the model, never sent to the box). Neither is ever the user's own Chrome profile.
