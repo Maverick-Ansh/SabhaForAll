@@ -449,3 +449,21 @@ its element list (about 4,000 prompt tokens in all; the screenshot and list are 
 - With thinking on, Holo4-27B wrote short thoughts (160-175 characters) before the call.
 - Default stays Holo4-27B: about 3x slower a step than the 35B-A3B but about twice its OSWorld 2.0 score.
   `SKYDIVE_MODEL=holo4-35b-a3b` picks the fast one.
+
+### Live run, laptop to Kaggle (2026-12-28)
+
+The whole path, as a user gets it: the box booted from the `skydive_sabha` branch with `SABHA_PRESET=skydive`,
+hub behind a trycloudflare quick tunnel, the hands daemon on a Windows laptop (headless agent Chrome 159),
+Holo4-27B with thinking on.
+
+| What | Result |
+|---|---|
+| Boot, weights and release build already on the box | hub link in about 1 min, llama-server ready 90 s after start (warm-up included) |
+| Laptop finds the box | the sealed ntfy announcement arrives within seconds; the link is up about 30 s after the hub starts |
+| New tunnel link (hub restarted) | the laptop gets the new URL at once, but the new hostname resolves (on the laptop and on the box) only about 2 minutes after cloudflared prints it; the link retries and connects on its own |
+| Console task: open example.com, report the heading and the link | done in 2 steps, 49 s; correct, and the model noticed the page shows no heading |
+| UI task: fill and submit the httpbin.org pizza form | accepted on the laptop, 5 actions; "Submit order" stopped for an approval on the laptop ("risky word 'submit'"), the Sabha UI showed it pending; after approval the echo had `custname`, `size` and `topping` right; about 20 s a step |
+| STOP from the laptop CLI mid-task | the task ended "stopped by the user"; a console task was refused (409) and a UI task failed with "STOP is active" without reaching the laptop |
+| Stop one task from the Sabha UI | that task stopped; STOP stayed clear on the laptop |
+| A task aimed at 127.0.0.1, localhost and 192.168.1.1 | all three blocked on the laptop before Chrome loaded them; the model reported it |
+| llama-server killed while idle, a task sent at once | the task waited (down, loading, ready: 15 s with warm caches), then ran; the laptop console showed the same states |
