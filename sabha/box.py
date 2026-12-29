@@ -309,6 +309,10 @@ def hub_env() -> dict:
     if is_skydive():
         env.setdefault("SKYDIVE_MODEL_URL", f"http://127.0.0.1:{SKYDIVE_PORT}/v1")
         env.setdefault("SKYDIVE_MODEL_NAME", "holo4")
+        # The fast path (docs/SKYDIVE.md 3.5, 4.1): command lines streamed and run as they come. Measured on a Colab
+        # L4 with Holo4-35B-A3B (docs/SKYDIVE_FAST_LOG.md): lines give two actions in ~1.2 s warm, tool calls one.
+        env.setdefault("SKYDIVE_WIRE_FORMAT", "lines")
+        env.setdefault("SKYDIVE_CLOCKS_LOG", os.path.join(os.environ.get("SKYDIVE_ROOT", "/tmp/skydive"), "logs", "clocks.jsonl"))
         key = secret("SKYDIVE_KEY")
         if key:
             env["SKYDIVE_KEY"] = key

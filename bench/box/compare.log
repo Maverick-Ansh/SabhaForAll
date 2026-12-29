@@ -1,0 +1,17 @@
+Tue Dec 29 05:04:09 PM UTC 2026 nine-live
+15 /tmp/skydive/logs/nine-live.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 11798 MiB, 99 %
+{"status":"ok"}Tue Dec 29 05:04:58 PM UTC 2026 dense
+20 /tmp/skydive/logs/dense.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 20018 MiB, 99 %
+Tue Dec 29 05:06:25 PM UTC 2026 dense-think
+5 /tmp/skydive/logs/dense-think.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 20018 MiB, 99 %
+{"status":"ok"}Tue Dec 29 05:08:14 PM UTC 2026 moe
+20 /tmp/skydive/logs/moe.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 21688 MiB, 97 %
+finished

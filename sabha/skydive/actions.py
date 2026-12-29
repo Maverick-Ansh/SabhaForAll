@@ -313,3 +313,251 @@ def _action(name: str, args: dict, shot: Shot) -> dict:
             a["until_text"] = _str(args, "until_text", max_len=200)
         return a
     raise ToolError(f"there is no tool named '{name}'")  # pragma: no cover - TOOL_NAMES guards this
+
+
+# ---- Line format (docs/SKYDIVE.md 4.1): one command per line, parsed as the model streams it ----------------
+
+LINE_VERBS = {
+    "click": "click", "type": "type", "press": "press", "scroll": "scroll", "hover": "hover", "drag": "drag",
+    "select": "select_option", "select_option": "select_option", "navigate": "navigate", "goto": "navigate",
+    "new_tab": "new_tab", "back": "back", "forward": "forward", "reload": "reload", "switch_tab": "switch_tab",
+    "close_tab": "close_tab", "dialog": "dialog", "wait": "wait", "ask": "ask_user", "ask_user": "ask_user",
+    "answer": "answer",
+}
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\S+')
+_LEAD = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*•])\s+")
+_ID = re.compile(r"^#(\d{1,6})$")
+_NUM = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _unquote(tok: str) -> str:
+    try:
+        return json.loads(tok)
+    except ValueError:
+        return tok[1:-1]
+
+
+def _open_quote(text: str) -> bool:
+    """True when `text` has a JSON string that was opened and not closed (a quoted answer running over lines)."""
+    in_str = esc = False
+    for ch in text:
+        if esc:
+            esc = False
+        elif ch == "\\" and in_str:
+            esc = True
+        elif ch == '"':
+            in_str = not in_str
+    return in_str
+
+
+def line_to_call(line: str, elements: dict[int, tuple[str, int, int]] | None = None) -> tuple[str, dict] | None:
+    """One command line -> (tool name, arguments), or None if the line has no command word (prose).
+
+    `elements` maps an element id of the latest observation to (label, x, y), its centre in 0-1000: `click #12`
+    then carries the same element, x and y as the tool call would. Raises ToolError for a command word with
+    arguments that do not fit, so the model is told what was wrong.
+    """
+    text = _LEAD.sub("", line.strip(), count=1)
+    toks = _TOKEN.findall(text)
+    if not toks:
+        return None
+    verb = toks[0].lower().rstrip(":")
+    name = LINE_VERBS.get(verb)
+    if name is None:
+        return None
+    rest = toks[1:]
+    after_verb = text[len(toks[0]):].strip()
+    args: dict = {}
+
+    def take_target(required: bool) -> None:
+        if rest and _ID.match(rest[0]):
+            args["id"] = int(_ID.match(rest.pop(0)).group(1))
+            if elements and args["id"] in elements:
+                label, cx, cy = elements[args["id"]]
+                args["element"], args["x"], args["y"] = label, cx, cy
+        if len(rest) >= 2 and _NUM.match(rest[0]) and _NUM.match(rest[1]):
+            args["x"], args["y"] = round(float(rest.pop(0))), round(float(rest.pop(0)))
+        if required and "id" not in args and "x" not in args:
+            raise ToolError("give an element as #N or a position as X Y (0-1000)")
+
+    def take_string(what: str, required: bool = True) -> str | None:
+        for i, tok in enumerate(rest):
+            if tok.startswith('"'):
+                rest.pop(i)
+                return _unquote(tok)
+        if required:
+            raise ToolError(f'put the {what} in double quotes, like "{what}"')
+        return None
+
+    if name in ("click", "hover"):
+        take_target(required=True)
+        for word in (w.lower() for w in rest):
+            if name == "click" and word in ("right", "middle", "left"):
+                args["button"] = word
+            elif name == "click" and word in ("double", "twice", "x2"):
+                args["clicks"] = 2
+            else:
+                raise ToolError(f"unexpected '{word}'")
+    elif name == "type":
+        take_target(required=False)
+        args["text"] = take_string("text")
+        for word in (w.lower() for w in rest):
+            if word in ("clear", "submit", "enter"):
+                args["submit" if word == "enter" else word] = True
+            else:
+                raise ToolError(f"unexpected '{word}' (only 'clear' and 'submit' may follow the text)")
+    elif name == "press":
+        if not after_verb:
+            raise ToolError("say which key, like 'press Enter'")
+        args["keys"] = after_verb.strip('"')
+    elif name == "scroll":
+        if not rest:
+            raise ToolError("say a direction: up, down, left or right")
+        args["direction"] = rest.pop(0).lower()
+        if rest and _NUM.match(rest[0]):
+            args["amount"] = float(rest.pop(0))
+        if rest and rest[0].lower() == "at":
+            rest.pop(0)
+        if rest:
+            take_target(required=False)
+            args.pop("id", None)
+            args.pop("element", None)
+        if rest:
+            raise ToolError(f"unexpected '{rest[0]}'")
+    elif name == "drag":
+        if len(rest) != 4 or not all(_NUM.match(t) for t in rest):
+            raise ToolError("drag needs four numbers: X1 Y1 X2 Y2")
+        args.update(zip(("from_x", "from_y", "to_x", "to_y"), (round(float(t)) for t in rest)))
+    elif name == "select_option":
+        take_target(required=True)
+        args["option"] = take_string("option text")
+    elif name in ("navigate", "new_tab"):
+        if not rest:
+            raise ToolError("give the address")
+        args["url"] = _unquote(rest[0]) if rest[0].startswith('"') else rest[0]
+    elif name in ("switch_tab", "close_tab"):
+        if not rest:
+            raise ToolError("give the tab id, like T2")
+        args["tab"] = rest[0].strip('"')
+    elif name == "dialog":
+        if not rest or rest[0].lower() not in ("accept", "dismiss", "ok", "cancel"):
+            raise ToolError("say 'dialog accept' or 'dialog dismiss'")
+        args["accept"] = rest.pop(0).lower() in ("accept", "ok")
+        text_arg = take_string("text", required=False)
+        if text_arg is not None:
+            args["text"] = text_arg
+    elif name == "wait":
+        if not rest or not _NUM.match(rest[0]):
+            raise ToolError("say how many seconds, like 'wait 1.5'")
+        args["seconds"] = float(rest.pop(0))
+        until = take_string("text", required=False)
+        if until:
+            args["until_text"] = until
+    elif name in ("ask_user", "answer"):
+        key = "question" if name == "ask_user" else "content"
+        args[key] = _unquote(after_verb) if after_verb.startswith('"') and after_verb.endswith('"') and len(after_verb) > 1 \
+            else after_verb
+        if not args[key].strip():
+            raise ToolError(f"{verb} needs its text")
+    elif rest:
+        raise ToolError(f"'{verb}' takes no arguments")
+    return name, args
+
+
+def element_index(obs: dict) -> dict[int, tuple[str, int, int]]:
+    """id -> (label, centre x, centre y in 0-1000) for the elements of an observation (for LineParser)."""
+    shot, vp = obs.get("shot") or {}, obs.get("viewport") or {}
+    w, h = int(shot.get("w") or vp.get("w") or 0), int(shot.get("h") or vp.get("h") or 0)
+    out: dict[int, tuple[str, int, int]] = {}
+    if not (w and h):
+        return out
+    for el in obs.get("elements") or []:
+        if not isinstance(el.get("id"), int):
+            continue
+        x, y, bw, bh = (list(el.get("box") or []) + [0, 0, 0, 0])[:4]
+        cx = min(COORD_MAX, max(0, to_norm(x + bw / 2, w)))
+        cy = min(COORD_MAX, max(0, to_norm(y + bh / 2, h)))
+        label = " ".join(str(el.get("name") or "").split())[:80]
+        role = el.get("role") or el.get("tag") or "element"
+        out[el["id"]] = (f"{label} {role}".strip() if label else str(role), cx, cy)
+    return out
+
+
+@dataclass
+class Line:
+    """One complete line of a streamed reply: a command ("call", with its parse), or prose to report."""
+    raw: str
+    kind: str  # "call" | "prose"
+    name: str = ""
+    arguments: str = ""
+    parsed: Parsed | None = None
+
+
+class LineParser:
+    """Feed streamed text; get each complete line back the moment its newline arrives (Freefall's LineParser).
+
+    Thinking blocks and fences are skipped, a quoted ask/answer may span lines, and flush() reads the last line
+    only when the reply ended normally (a reply cut at the token limit does not run its half line).
+    """
+
+    def __init__(self, shot: Shot | None, elements: dict[int, tuple[str, int, int]] | None = None):
+        self.shot, self.elements = shot, elements or {}
+        self.buffer = ""
+        self.pending = ""  # an ask/answer whose quoted text is still open
+        self.thinking = False
+
+    def feed(self, chunk: str) -> list[Line]:
+        self.buffer += chunk
+        out: list[Line] = []
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            out.extend(self._line(line))
+        return out
+
+    def flush(self) -> list[Line]:
+        line, self.buffer = self.buffer, ""
+        out = self._line(line) if line.strip() else []
+        if self.pending:  # the quote never closed: take the text as it is
+            text, self.pending = self.pending, ""
+            out.extend(self._command(text + '"'))
+        return out
+
+    def _line(self, line: str) -> list[Line]:
+        if self.pending:
+            self.pending += "\n" + line
+            if _open_quote(self.pending):
+                return []
+            text, self.pending = self.pending, ""
+            return self._command(text)
+        s = line.strip()
+        if self.thinking:
+            if "</think>" in s:
+                self.thinking = False
+                s = s.split("</think>", 1)[1].strip()
+            else:
+                return []
+        if s.startswith("<think>"):
+            if "</think>" in s:
+                s = s.split("</think>", 1)[1].strip()
+            else:
+                self.thinking = True
+                return []
+        if not s or s.startswith("```") or s.startswith("# ") or s == "#" or s.startswith("//"):
+            return []
+        first = _LEAD.sub("", s, count=1).split(" ", 1)[0].lower().rstrip(":")
+        if first in ("ask", "ask_user", "answer") and _open_quote(s):
+            self.pending = s
+            return []
+        return self._command(s)
+
+    def _command(self, s: str) -> list[Line]:
+        try:
+            got = line_to_call(s, self.elements)
+        except ToolError as e:
+            verb = _LEAD.sub("", s, count=1).split(" ", 1)[0].lower()
+            return [Line(raw=s, kind="call", name=LINE_VERBS.get(verb, verb), parsed=Parsed("error", text=f"`{s[:120]}`: {e}"))]
+        if got is None:
+            return [Line(raw=s, kind="prose")]
+        name, args = got
+        arguments = json.dumps(args, ensure_ascii=False)
+        return [Line(raw=s, kind="call", name=name, arguments=arguments, parsed=parse_call(name, args, self.shot))]

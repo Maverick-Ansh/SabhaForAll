@@ -96,8 +96,14 @@ class HandsLink:
             return {"status": "stopped" if _is_stopped(reply) else "refused", "error": str(reply.get("error") or "")}
         return reply
 
-    async def act(self, task_id: str, obs_id: str, action: dict, why: str = "", timeout: float = ACT_TIMEOUT_S) -> dict:
-        reply = await self.request("act", {"task": task_id, "obs_id": obs_id, "action": action, "why": why[:200]}, timeout)
+    async def act(self, task_id: str, obs_id: str, action: dict, why: str = "", timeout: float = ACT_TIMEOUT_S,
+                  chain: int = 0, observe: dict | None = None) -> dict:
+        body = {"task": task_id, "obs_id": obs_id, "action": action, "why": why[:200]}
+        if chain:  # docs/SKYDIVE.md 3.5: sent only when used, so an older hands daemon sees the act it knows
+            body["chain"] = int(chain)
+        if observe:
+            body["observe"] = observe
+        reply = await self.request("act", body, timeout)
         if reply.get("t") == "error":
             return {"status": "stopped" if _is_stopped(reply) else "failed", "detail": "", "changed": {},
                     "error": str(reply.get("error") or "the laptop refused this action")}

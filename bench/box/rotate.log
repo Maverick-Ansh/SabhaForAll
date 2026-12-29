@@ -1,0 +1,13 @@
+{"status":"ok"}Tue Dec 29 05:12:20 PM UTC 2026 nine-grammar
+10 /tmp/skydive/logs/nine-grammar.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 10726 MiB, 99 %
+{"status":"ok"}Tue Dec 29 05:12:59 PM UTC 2026 dense-grammar
+10 /tmp/skydive/logs/dense-grammar.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 18948 MiB, 99 %
+{"status":"ok"}Tue Dec 29 05:14:09 PM UTC 2026 moe-16k
+15 /tmp/skydive/logs/moe-16k.jsonl
+name, memory.used [MiB], utilization.gpu [%]
+NVIDIA L4, 21856 MiB, 83 %
+finished

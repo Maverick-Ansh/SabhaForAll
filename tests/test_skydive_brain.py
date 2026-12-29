@@ -65,6 +65,9 @@ class FakeHands:
         self.observes = 0
         self.grant = grant or {"granted": True, "reason": ""}
         self.started, self.ended, self.stops = [], [], []
+        self.chains, self.observe_asks = [], []
+        self.look_in_result = False
+        self.observes_in_result = 0
 
     async def start_task(self, task, timeout=900):
         await asyncio.sleep(0.001)
@@ -85,11 +88,19 @@ class FakeHands:
         obs["obs_id"] = f"o_{self.observes}"
         return obs
 
-    async def act(self, task_id, obs_id, action, why="", timeout=30):
+    async def act(self, task_id, obs_id, action, why="", timeout=30, chain=0, observe=None):
         await asyncio.sleep(0.002)
         self.acts.append(action)
         self.obs_ids.append(obs_id)
-        return self.results.pop(0) if self.results else DONE
+        self.chains.append(chain)
+        self.observe_asks.append(bool(observe))
+        res = dict(self.results.pop(0) if self.results else DONE)
+        if observe and self.look_in_result:
+            self.observes_in_result += 1
+            obs = json.loads(json.dumps(self.obs))
+            obs["obs_id"] = f"r_{self.observes_in_result}"
+            res["obs"] = obs
+        return res
 
     async def notify(self, t, body):
         self.notes.append((t, body))
@@ -130,7 +141,7 @@ def test_answer_right_after_acting_needs_a_fresh_look():
                                          [call("answer", content="now")]], hands))
     assert task.state == "done" and task.answer == "now"
     refused = [m["content"] for m in model.seen[1] if m["role"] == "tool"]
-    assert any(c.startswith("Skipped") for c in refused)  # the answer never counts in the same turn as an act
+    assert any(c.startswith("Not accepted yet") for c in refused)  # the answer never counts in the same turn as an act
 
 
 def test_invalid_call_is_explained_to_the_model():
@@ -140,12 +151,62 @@ def test_invalid_call_is_explained_to_the_model():
                for m in model.seen[1] if m["role"] == "tool")
 
 
-def test_only_one_action_per_observation():
+def test_chain_max_one_keeps_one_action_per_observation():
+    async def one(mgr, task):
+        mgr.chain_max = 1
+
     hands = FakeHands()
     task, _, model, _ = asyncio.run(run([[call("click", element="a", x=1, y=1), call("type", text="hi")],
-                                         [call("answer", content="ok")]], hands))
+                                         [call("answer", content="ok")]], hands, setup=one))
     assert len(hands.acts) == 1 and task.state == "done"
     assert any(m["content"].startswith("Skipped") for m in model.seen[1] if m["role"] == "tool")
+
+
+def test_chain_runs_several_actions_on_one_observation():
+    hands = FakeHands()
+    task, _, model, _ = asyncio.run(run([[call("click", element="a", x=1, y=1), call("type", text="hi"),
+                                          call("press", keys="Enter")],
+                                         [call("answer", content="ok")]], hands))
+    assert task.state == "done" and len(hands.acts) == 3
+    assert hands.obs_ids == ["o_1"] * 3 and hands.chains == [0, 1, 2]
+    assert hands.observe_asks == [False, False, True]  # only the last act asks for the look in its result
+    check_tool_pairs(model.seen[1])
+
+
+def test_chain_stops_when_the_address_changes():
+    moved = {**DONE, "changed": {**DONE["changed"], "url": True}}
+    hands = FakeHands(results=[moved])
+    task, _, model, _ = asyncio.run(run([[call("click", element="a", x=1, y=1), call("type", text="hi"),
+                                          call("press", keys="Enter")],
+                                         [call("answer", content="ok")]], hands))
+    assert task.state == "done" and len(hands.acts) == 1
+    skipped = [m["content"] for m in model.seen[1] if m["role"] == "tool" and m["content"].startswith("Skipped")]
+    assert len(skipped) == 2
+
+
+def test_older_hands_without_chains_fall_back_to_one_act_per_look():
+    stale = {"status": "failed", "detail": "stale observation", "changed": {}, "error": "stale observation"}
+    hands = FakeHands(results=[DONE, stale])
+    task, mgr, model, _ = asyncio.run(run([[call("click", element="a", x=1, y=1), call("type", text="hi")],
+                                           [call("click", element="a", x=1, y=1), call("type", text="hi")],
+                                           [call("answer", content="ok")]], hands))
+    assert task.state == "done"
+    assert hands.chains == [0, 1, 0]  # after the refusal, the next reply runs one act only
+    assert mgr._chains_ok is False and task.actions == 2
+
+
+def test_look_inside_the_result_saves_an_observe():
+    hands = FakeHands()
+    hands.look_in_result = True
+    task, _, _, events = asyncio.run(run([[call("click", element="a", x=1, y=1)],
+                                          [call("click", element="a", x=2, y=2)],
+                                          [call("answer", content="ok")]], hands))
+    assert task.state == "done"
+    assert hands.observes == 1 and hands.observes_in_result == 2  # one observe, then each result carried the look
+    assert hands.obs_ids == ["o_1", "r_1"]
+    steps = [d for t, d in events if t == "skydive.step"]
+    assert [s["clocks"]["obs_src"] for s in steps] == ["observe", "result", "result"]
+    assert all("ttft_ms" in s["clocks"] for s in steps)
 
 
 def test_refused_grant_fails_the_task_without_acting():
@@ -156,7 +217,7 @@ def test_refused_grant_fails_the_task_without_acting():
 
 def test_lost_result_is_reported_as_uncertain():
     class Flaky(FakeHands):
-        async def act(self, task_id, obs_id, action, why="", timeout=30):
+        async def act(self, task_id, obs_id, action, why="", timeout=30, chain=0, observe=None):
             self.acts.append(action)
             raise B.HandsGone("socket closed")
 
@@ -400,3 +461,112 @@ def test_stop_while_waiting_for_the_model(monkeypatch):
 
     task = asyncio.run(main())
     assert task.state == "stopped" and task.error == "stopped by the user"
+
+
+# ---- line format (docs/SKYDIVE.md 4.1) and the streamed reply (3.5) ----------------------------------------
+
+class LinesModel(FakeModel):
+    """A scripted model that writes command lines (as content) instead of tool calls."""
+
+    async def chat(self, messages, tools):
+        await asyncio.sleep(0.002)
+        self.seen.append(messages)
+        assert not tools, "the line format sends no tool schemas"
+        step = self.script.pop(0) if self.script else 'answer "out of script"'
+        return B.Reply(content=step, reasoning="", tool_calls=[], usage={}, seconds=0.01)
+
+
+async def run_lines(script, hands=None):
+    events = []
+    model = LinesModel(script)
+    mgr = B.SkydiveManager(lambda t, d: events.append((t, d)), model=model)
+    mgr.wire = "lines"
+    mgr.set_hands(hands or FakeHands())
+    task = mgr.submit("search for skydive")
+    for _ in range(400):
+        if task.state in ("done", "failed", "stopped"):
+            break
+        await asyncio.sleep(0.01)
+    await mgr.close()
+    return task, mgr, model, events
+
+
+def test_lines_run_in_order_and_are_reported():
+    hands = FakeHands()
+    task, _, model, _ = asyncio.run(run_lines(['```\nclick #1\ntype #1 "skydive" submit\n```',
+                                               'answer "searched"'], hands))
+    assert task.state == "done" and task.answer == "searched"
+    assert [a["kind"] for a in hands.acts] == ["click", "type"]
+    assert hands.acts[0]["id"] == 1 and (hands.acts[0]["x"], hands.acts[0]["y"]) == (100, 50)  # #1 centre, CSS px
+    assert hands.acts[1]["submit"] is True and hands.chains == [0, 1]
+    system = model.seen[0][0]["content"]
+    assert "one per line" in system and "click #N" in system
+    results = [m for m in model.seen[1] if m["role"] == "user" and "What your lines did" in str(m["content"])]
+    assert results and "1. `click #1`: Done" in results[0]["content"]
+
+
+def test_a_bad_line_stops_the_rest_of_the_reply():
+    hands = FakeHands()
+    task, _, model, _ = asyncio.run(run_lines(['click #1\nclick 5000 5\ntype "x"', 'answer "ok"'], hands))
+    assert task.state == "done" and len(hands.acts) == 1
+    text = next(m["content"] for m in model.seen[1] if m["role"] == "user" and "What your lines did" in str(m["content"]))
+    assert "invalid call" in text and "Skipped" in text
+
+
+def test_prose_only_reply_is_nudged():
+    task, _, model, _ = asyncio.run(run_lines(["I think I should click the button.", 'answer "ok"']))
+    assert task.state == "done"
+    assert any("no command lines" in str(m.get("content")) for m in model.seen[1] if m["role"] == "user")
+
+
+def test_stream_yields_each_tool_call_as_soon_as_the_next_starts():
+    """ModelClient.stream against a real SSE server: the first call comes before the reply ends."""
+    from aiohttp import web
+
+    chunks = [
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "click", "arguments": '{"x":'}}]}}]},
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '1,"y":2,"element":"a"}'}}]}}]},
+        {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "b", "function": {"name": "press", "arguments": '{"keys":"Enter"}'}}]}}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "timings": {"cache_n": 7, "prompt_ms": 12.5}},
+    ]
+    gate = asyncio.Event()
+
+    async def handler(request):
+        body = await request.json()
+        assert body["stream"] is True and body["parallel_tool_calls"] is True
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        for i, c in enumerate(chunks):
+            if i == 3:
+                await gate.wait()  # the reply does not end until the test has seen the first call
+            await resp.write(f"data: {json.dumps(c)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    async def main():
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        m = B.ModelClient(base_url=f"http://127.0.0.1:{port}/v1", model="t", think="off")
+        seen = []
+        try:
+            async for ev in m.stream([{"role": "user", "content": "go"}], [{"type": "function"}]):
+                seen.append(ev)
+                if ev.kind == "call" and ev.call["name"] == "click":
+                    assert not gate.is_set()
+                    gate.set()
+        finally:
+            await m.aclose()
+            await runner.cleanup()
+        return seen
+
+    seen = asyncio.run(main())
+    calls = [e.call for e in seen if e.kind == "call"]
+    assert [c["name"] for c in calls] == ["click", "press"]
+    assert json.loads(calls[0]["arguments"]) == {"x": 1, "y": 2, "element": "a"}
+    end = seen[-1]
+    assert end.kind == "end" and end.finish == "tool_calls" and end.timings["cache_n"] == 7

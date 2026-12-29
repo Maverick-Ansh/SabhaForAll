@@ -752,7 +752,11 @@ export function createSkydive() {
         result: null,
       };
       const existing = list.findIndex((x) => x.n === entry.n);
-      if (existing >= 0) list[existing] = Object.assign(list[existing], entry);
+      // With chained actions (docs/SKYDIVE.md 3.5) a step's actions arrive before the step itself: keep them.
+      if (existing >= 0) {
+        const prev = list[existing];
+        list[existing] = Object.assign(prev, entry, { action: prev.action || entry.action, result: prev.result || entry.result });
+      }
       else list.push(entry);
       if (list.length > 200) list.splice(0, list.length - 200);
       if (entry.shot_id) {

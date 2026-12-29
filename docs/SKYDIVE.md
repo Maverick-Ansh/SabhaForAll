@@ -168,7 +168,8 @@ Rules:
   after you accept it there, unless you turned on "Accept tasks from the Sabha UI" in the console (a laptop
   setting the box cannot change).
 - `act` must carry the `obs_id` of the latest observation of that tab; otherwise `result` is `failed` with
-  "stale observation". One action per observation: after an act the next act needs a new observation.
+  "stale observation". One action per observation: after an act the next act needs a new observation, except
+  for a chain (section 3.5).
 - Every `act` gets exactly one `result`. While a person is asked (`approval.ask` with `re`), the hub suspends
   that request's 30 s timer for up to 300 s more. The link reader never waits on a person or on Chrome.
 - Results are cached by request id on the hands. After a reconnect the hub never resends an `act`; an act whose
@@ -201,6 +202,64 @@ current task was granted (`state`: `"in progress"`, `"done"`, `"blocked"`, `"can
 ```
 `status: "blocked"` means the policy refused it (detail says why, the model may try another way);
 `"denied"` means the user said no; `"stopped"` means STOP is on.
+
+### 3.5 Fast path: chains, a look inside the result, pace (added 2026-12-29)
+
+This is the continuous-control design taken from Freefall (docs/FREEFALL_PORT.md). The model plans several
+actions on one observation, the brain sends each one the moment its line (or tool call) is complete while the
+model is still writing the next, and the hands return the next observation inside the last result. Every
+action still goes through the laptop's policy, approvals, the pointer re-check and STOP: only the round trips
+and the waits get shorter.
+
+New optional fields on `act` (hands that do not know them treat the act as before):
+
+| Field | Meaning |
+|---|---|
+| `"chain": k` | Integer 0..5, default 0. The action's position in the model reply planned on `obs_id`. `0` is the first action and follows the old rule. |
+| `"observe": {"shot":true,"max_elems":150}` | After this action and the settle, take a new observation of the active tab and put it in the result as `"obs"`. |
+
+Rules for `chain: k` with k ≥ 1. The hands accept it only if all of these hold:
+- `obs_id` is still the latest observation of that tab, with no `observe` in between;
+- the last act run on this observation was its `chain: k-1`, and its result was `done`;
+- that act did not change the URL, open a new tab, or open a dialog;
+- no relaunch of the agent Chrome, STOP, or task end came in between.
+
+Otherwise the result is `failed`, with `error` set to "chain broken: <why>". Nothing runs, and the hub must
+look again. A chained act skips `min_action_gap_s`, and in every other respect it is an ordinary act: the
+policy, approvals, the before-pointer `elementFromPoint` re-check, and the double-click guard all apply. At
+most 6 actions run on one observation (k ≤ 5). Element ids still refer to that observation's list. A target
+that moved or changed is refused by the re-check, not clicked.
+
+`observe` in an act: when the task is still granted and STOP is off, the result carries `"obs"`. Its body is
+the same as an `obs` message without `t`/`re`, and it becomes the latest observation of its tab, with a new
+`obs_id`. The hands attach it whatever the action's status (done, blocked, denied or failed), but not when
+`stopped`. An old hands daemon sends no `"obs"`; the hub then sends a plain `observe`.
+
+New optional field on `result`, `"clocks"`, hands-side times in ms:
+`{"gap_ms","check_ms","approval_ms","run_ms","settle_ms","observe_ms","total_ms"}`.
+
+Pace is a hands setting (`pace` in the hands config), so the box cannot change it:
+
+| `pace` | settle quiet | settle cap | `min_action_gap_s` |
+|---|---|---|---|
+| `fast` (default since 2026-12-29) | 0.2 s | 1.5 s | 0.15 s, and 0 inside a chain |
+| `careful` (the 2026-12-28 setting) | 0.6 s | 4.0 s | 1.2 s |
+
+Explicit `settle_quiet_s`, `settle_cap_s` and `min_action_gap_s` in the config override the preset.
+
+Brain side:
+- The planner reply is streamed (`stream: true`). Each complete line, or tool call, is parsed and checked, then
+  queued, and the queue runs strictly in order.
+- When a result is not `done`, or it changed the URL or opened a new tab or a dialog, the brain:
+  - sends nothing more from that reply;
+  - closes the model stream;
+  - tells the model which lines ran and which were skipped.
+- When the stream has ended and the queue is empty, the brain adds `observe` to the act it is about to send.
+  The next turn then plans on that result's `obs`, with no separate `observe` round trip.
+- `answer` is accepted only from a reply in which no action ran (the done-check in section 7).
+- `SKYDIVE_WIRE_FORMAT` chooses the format: `lines` (section 4.1, no tool schemas in the prompt) or `tools`
+  (JSON function calls, `parallel_tool_calls: true`). `SKYDIVE_CHAIN_MAX` (default 6) caps the actions taken
+  from one reply. `SKYDIVE_CHAIN_MAX=1` brings back one action per look.
 
 ## 4. Actions
 
@@ -242,6 +301,40 @@ Hands execution (CDP, all in the agent tab, no OS input):
   (`document.elementFromPoint`) and refuse a click whose target changed from what the observation said
   (report `failed`, "page changed"), so a moved list does not get a wrong click.
 - Two clicks at the same point with no observation in between are refused (closes menus it just opened).
+
+### 4.1 Line format (`SKYDIVE_WIRE_FORMAT=lines`)
+
+The model replies with commands only, one per line, with no prose and no markdown. Each line becomes the same
+tool call as in the table above, and is checked and run the same way. `#N` is an element id from the latest
+observation. `X Y` are in [0,1000] of the last screenshot. Strings are JSON strings in double quotes.
+
+| Line | Same as |
+|---|---|
+| `click #N` / `click X Y` / `click #N right` / `click #N double` | `click` (`id` or `x`,`y`; `button`; `clicks: 2`) |
+| `type #N "text"` / `type X Y "text"` / `type "text"`, then optional words `clear`, `submit` | `type` (the bare form types into the focused field) |
+| `press Enter` / `press Control+A` | `press` |
+| `scroll down` / `scroll up 1.5` / `scroll down 0.5 at X Y` | `scroll` (amount in screens, default 0.8) |
+| `hover #N` / `hover X Y` | `hover` |
+| `drag X1 Y1 X2 Y2` | `drag` |
+| `select #N "option text"` | `select_option` |
+| `navigate https://…` / `new_tab https://…` | `navigate` / `new_tab` |
+| `back` / `forward` / `reload` | the same tools |
+| `switch_tab T2` / `close_tab T2` | the same tools |
+| `dialog accept` / `dialog dismiss` / `dialog accept "text"` | `dialog` |
+| `wait 1.5` / `wait 3 "text to wait for"` | `wait` |
+| `ask "question"` | `ask_user` |
+| `answer "content"` | `answer` |
+
+A line that starts with a command word but does not parse is not run. The model is told which line it was, and
+the lines after it are skipped, as for a failed action. The parser ignores:
+- empty lines and ```` ``` ```` fence lines (the lines inside a fence are read);
+- `# ` and `//` comment lines;
+- a leading `1.` or `-` before a command;
+- anything inside `<think>…</think>`.
+
+Prose lines (no command word) are ignored and reported to the model. A quoted `ask`/`answer` text may run
+over several lines until its closing quote. A reply cut off at the token limit does not run its unfinished last
+line.
 
 ## 5. Safety
 

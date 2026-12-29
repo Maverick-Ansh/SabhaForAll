@@ -1,0 +1,11 @@
+{"trial": 0, "probe": "cancel", "idle_ms": 20.499, "polls": 8}
+{"trial": 1, "probe": "cancel", "idle_ms": 20.216, "polls": 8}
+{"trial": 2, "probe": "cancel", "idle_ms": 20.62, "polls": 8}
+{"trial": 3, "probe": "cancel", "idle_ms": 20.498, "polls": 8}
+{"trial": 4, "probe": "cancel", "idle_ms": 20.708, "polls": 8}
+{"trial": 5, "probe": "cancel", "idle_ms": 20.578, "polls": 8}
+{"trial": 6, "probe": "cancel", "idle_ms": 20.648, "polls": 8}
+{"trial": 7, "probe": "cancel", "idle_ms": 20.843, "polls": 8}
+{"trial": 0, "probe": "parallel", "calls": {"0": {"first_ms": 365.874, "fragments": 10, "args": "{\"url\":\"https://example.org/alpha\"}", "last_ms": 591.45, "valid_ms": 591.457}, "1": {"first_ms": 688.199, "fragments": 10, "args": "{\"url\":\"https://example.com/beta\"}", "last_ms": 915.112, "valid_ms": 915.12}}, "done_ms": 937.027}
+{"trial": 1, "probe": "parallel", "calls": {"0": {"first_ms": 135.987, "fragments": 10, "args": "{\"url\":\"https://example.org/alpha\"}", "last_ms": 362.476, "valid_ms": 362.482}, "1": {"first_ms": 460.087, "fragments": 10, "args": "{\"url\":\"https://example.com/beta\"}", "last_ms": 687.177, "valid_ms": 687.185}}, "done_ms": 708.769}
+{"trial": 2, "probe": "parallel", "calls": {"0": {"first_ms": 134.925, "fragments": 10, "args": "{\"url\":\"https://example.org/alpha\"}", "last_ms": 362.319, "valid_ms": 362.327}, "1": {"first_ms": 459.177, "fragments": 10, "args": "{\"url\":\"https://example.com/beta\"}", "last_ms": 685.089, "valid_ms": 685.096}}, "done_ms": 706.58}

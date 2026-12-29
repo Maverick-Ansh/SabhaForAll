@@ -24,7 +24,13 @@ log = logging.getLogger("sabha.skydive.brain")
 
 MAX_ACTIONS = int(os.environ.get("SKYDIVE_MAX_ACTIONS", "150"))
 MAX_TASK_S = float(os.environ.get("SKYDIVE_MAX_TASK_S", str(90 * 60)))  # counted from the laptop's grant
-MAX_CALLS_PER_REPLY = 1  # one action per observation (docs/SKYDIVE.md 3.4); `type` has `submit` for type-then-Enter
+# Actions taken from one model reply, all planned on one observation (docs/SKYDIVE.md 3.5). 1 = one per look.
+CHAIN_MAX = max(1, min(6, int(os.environ.get("SKYDIVE_CHAIN_MAX", "6"))))
+MAX_CALLS_PER_REPLY = CHAIN_MAX
+WIRE_FORMAT = os.environ.get("SKYDIVE_WIRE_FORMAT", "tools").strip().lower()  # tools | lines (docs/SKYDIVE.md 4.1)
+CLOCKS_LOG = os.environ.get("SKYDIVE_CLOCKS_LOG", "")  # a JSONL file for the per-step clocks (empty: events only)
+# Actions after which the next look is needed anyway: their act asks the hands for the observation in its result.
+LOOK_AFTER = frozenset({"navigate", "new_tab", "back", "forward", "reload", "switch_tab", "close_tab", "dialog", "wait"})
 MAX_NUDGES = 3  # replies without a tool call before the task fails
 ACT_TIMEOUT_S = 30.0
 OBSERVE_TIMEOUT_S = 20.0
@@ -57,8 +63,10 @@ class Hands(Protocol):
     async def observe(self, task_id: str, tab: str | None = None, shot: bool = True, max_elems: int = 150,
                       timeout: float = OBSERVE_TIMEOUT_S) -> dict: ...
 
-    async def act(self, task_id: str, obs_id: str, action: dict, why: str = "", timeout: float = ACT_TIMEOUT_S) -> dict:
-        """One action; the link extends `timeout` while a person is being asked to approve it."""
+    async def act(self, task_id: str, obs_id: str, action: dict, why: str = "", timeout: float = ACT_TIMEOUT_S,
+                  chain: int = 0, observe: dict | None = None) -> dict:
+        """One action; the link extends `timeout` while a person is being asked to approve it. `chain` and
+        `observe` are the fast path of docs/SKYDIVE.md 3.5."""
         ...
 
     async def stop(self, task_id: str | None) -> None: ...
@@ -77,6 +85,17 @@ class Reply:
 
 class ModelError(Exception):
     pass
+
+
+@dataclass
+class StreamEvent:
+    """One piece of a streamed reply: text as it comes, a tool call once it is complete, then the end."""
+    kind: str  # "content" | "reasoning" | "call" | "end"
+    text: str = ""
+    call: dict | None = None
+    finish: str = ""
+    usage: dict | None = None
+    timings: dict | None = None
 
 
 class ModelClient:
@@ -104,6 +123,113 @@ class ModelClient:
                     return "down" if r.status >= 500 else "ready"  # a server without /health (404) is taken as ready
         except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, OSError):
             return "down"
+
+    async def _session(self) -> aiohttp.ClientSession:
+        sess = getattr(self, "_sess", None)
+        if sess is None or sess.closed:
+            # One pooled connection per box: no new TCP (and TLS) handshake for each step.
+            sess = self._sess = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=4, keepalive_timeout=60))
+        return sess
+
+    async def aclose(self) -> None:
+        sess = getattr(self, "_sess", None)
+        if sess is not None and not sess.closed:
+            await sess.close()
+
+    async def stream(self, messages: list[dict], tools: list[dict] | None):
+        """The reply as it is written (`stream: true`), as StreamEvents. A tool call is yielded the moment the next
+        one starts (or the reply ends), so the brain can run it while the model writes the rest. Closing the
+        generator early (the brain stops a reply whose plan broke) closes the HTTP stream, which makes
+        llama-server stop generating and free its slot."""
+        body = {"model": self.model, "messages": messages, "temperature": self.temperature, "max_tokens": 3072,
+                "stream": True, "stream_options": {"include_usage": True},
+                "chat_template_kwargs": {"enable_thinking": self.think != "off"}}
+        if tools:
+            body.update(tools=tools, parallel_tool_calls=True, tool_choice="required" if self._required_ok else "auto")
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        sess = await self._session()
+        timeout = aiohttp.ClientTimeout(total=self.timeout_s, sock_read=self.timeout_s)
+        resp = None
+        last_err = ""
+        for attempt in range(3):
+            try:
+                resp = await sess.post(f"{self.base_url}/chat/completions", json=body, headers=headers, timeout=timeout)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
+                resp = None
+                last_err = f"{type(e).__name__}: {e}"
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            if resp.status == 200:
+                break
+            status, text = resp.status, await resp.text()
+            resp.release()
+            resp = None
+            if status == 400 and tools and self._required_ok and "tool_choice" in text:
+                self._required_ok = False
+                body["tool_choice"] = "auto"
+                continue
+            if status >= 500 or status == 429:
+                last_err = f"HTTP {status}: {text[:300]}"
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            raise ModelError(f"model server said HTTP {status}: {text[:500]}")
+        if resp is None:
+            raise ModelError(f"model server unreachable at {self.base_url} ({last_err})")
+        calls: dict[int, dict] = {}
+        sent: set[int] = set()
+        finish, usage, timings = "", None, None
+
+        def done_call(i: int) -> StreamEvent:
+            sent.add(i)
+            c = calls[i]
+            return StreamEvent("call", call={"id": c["id"] or f"call_{i}", "name": c["name"], "arguments": c["arguments"] or "{}"})
+
+        try:
+            async for raw in resp.content:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    doc = json.loads(data)
+                except ValueError:
+                    continue
+                if doc.get("error"):
+                    raise ModelError(f"model server error mid-reply: {str(doc['error'])[:300]}")
+                usage = doc.get("usage") or usage
+                timings = doc.get("timings") or timings
+                for ch in doc.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    think = delta.get("reasoning_content") or delta.get("reasoning")
+                    if think:
+                        yield StreamEvent("reasoning", text=think)
+                    if delta.get("content"):
+                        yield StreamEvent("content", text=delta["content"])
+                    for tc in delta.get("tool_calls") or []:
+                        i = int(tc.get("index", len(calls)))
+                        for j in sorted(k for k in calls if k < i and k not in sent):
+                            yield done_call(j)  # a new call started: the ones before it are complete
+                        c = calls.setdefault(i, {"id": "", "name": "", "arguments": ""})
+                        c["id"] = c["id"] or tc.get("id") or ""
+                        fn = tc.get("function") or {}
+                        if fn.get("name") and not c["name"]:
+                            c["name"] = fn["name"]
+                        args = fn.get("arguments")
+                        if args:
+                            c["arguments"] += args if isinstance(args, str) else json.dumps(args)
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+            for j in sorted(k for k in calls if k not in sent):
+                yield done_call(j)
+            yield StreamEvent("end", finish=finish, usage=usage or {}, timings=timings or {})
+        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
+            raise ModelError(f"the model stream broke: {type(e).__name__}: {e}") from None
+        finally:
+            resp.close()
 
     async def chat(self, messages: list[dict], tools: list[dict]) -> Reply:
         body = {"model": self.model, "messages": messages, "tools": tools, "parallel_tool_calls": False,
@@ -227,6 +353,10 @@ class SkydiveManager:
         self.model_wait_s = MODEL_WAIT_S
         self.model_state = "unknown"  # ready | loading | down, from the model server's /health (watch_model)
         self._model_watch: asyncio.Task | None = None
+        self.wire = WIRE_FORMAT if WIRE_FORMAT in ("tools", "lines") else "tools"
+        self.chain_max = CHAIN_MAX
+        self.clocks_log = CLOCKS_LOG
+        self._chains_ok = True  # off when the hands turn down chained acts (an older daemon): one act per look
 
     def _seq_id(self, prefix: str) -> str:
         self._n += 1
@@ -248,6 +378,12 @@ class SkydiveManager:
                     await t
                 except (asyncio.CancelledError, Exception):
                     pass
+        aclose = getattr(self.model, "aclose", None)
+        if aclose:
+            try:
+                await aclose()
+            except Exception:
+                pass
 
     def set_hands(self, hands: Hands | None) -> None:
         self.hands = hands
@@ -489,39 +625,43 @@ class SkydiveManager:
             return self._finish(task, "failed", error=f"the laptop refused the task: {grant.get('reason') or 'not accepted'}")
         self._publish(task)
         budget_start = time.time()  # the time limit starts at the grant, not while the model or laptop was awaited
-        history: list[dict] = [{"role": "system", "content": P.SYSTEM_PROMPT}, P.task_message(task.text)]
-        final_round = False  # the action limit was reached: one more look, and only an answer is accepted
-        acted_since_look = False
-        nudges = 0
-        last_key, stuck = "", 0
-        note = ""
-        model_waits = 0
+        history: list[dict] = [{"role": "system", "content": P.system_prompt(self.wire, self.chain_max)},
+                               P.task_message(task.text)]
+        st = _LoopState()
         while True:
             if task.stop_requested:
                 raise asyncio.CancelledError()
             if time.time() - budget_start > MAX_TASK_S:
                 return self._finish(task, "failed", error=f"stopped after {MAX_TASK_S / 60:.0f} minutes (time limit)")
             if task.actions >= MAX_ACTIONS:
-                if final_round:
+                if st.final_round:
                     return self._finish(task, "failed", error=f"stopped after {MAX_ACTIONS} actions (step limit)")
-                final_round = True
-                note = (f"You have used all {MAX_ACTIONS} actions of this task. Look at this screen and answer now with "
-                        "what you have found (say what is still missing); no further action will run.")
+                st.final_round = True
+                st.note = (f"You have used all {MAX_ACTIONS} actions of this task. Look at this screen and answer now with "
+                           "what you have found (say what is still missing); no further action will run.")
+            if task.inbox:
+                st.next_obs = None  # the user may have done something: look again
             while task.inbox:
                 history.append(P.user_interjection(task.inbox.pop(0)))
+            t_look = time.monotonic()
+            obs_src = "observe"
             try:
                 hands = await self._wait_hands(task)
-                obs = await hands.observe(task.id, tab=None, shot=True)
+                if st.next_obs is not None:  # the hands sent this look inside the last result (docs/SKYDIVE.md 3.5)
+                    obs, st.next_obs, obs_src = st.next_obs, None, "result"
+                else:
+                    obs = await hands.observe(task.id, tab=None, shot=True)
             except HandsGone as e:
                 return self._finish(task, "failed", error=str(e))
             except asyncio.TimeoutError:
                 return self._finish(task, "failed", error="the laptop did not send an observation in time")
+            obs_ms = _ms(t_look)
             if obs.get("status") in ("stopped", "refused"):
                 task.stop_requested = obs.get("status") == "stopped"
                 if task.stop_requested:
                     raise asyncio.CancelledError()
                 return self._finish(task, "failed", error=obs.get("error") or "the laptop refused to observe")
-            acted_since_look = False
+            st.acted_since_look = False
             shot = obs.get("shot") or {}
             vp = obs.get("viewport") or {}
             w, h = int(shot.get("w") or vp.get("w") or 0), int(shot.get("h") or vp.get("h") or 0)
@@ -529,104 +669,340 @@ class SkydiveManager:
             tabs = frozenset(str(t.get("id")) for t in obs.get("tabs") or [] if t.get("id"))
             frame = A.Shot(w=w, h=h, element_ids=ids, tab_ids=tabs) if (w and h) else None
             shot_id = self.keep_shot(shot["b64"]) if shot.get("b64") else ""
-            history.append(P.observation_message(obs, note))
-            note = ""
+            history.append(P.observation_message(obs, st.note))
+            st.note = ""
             task.steps += 1
-            try:
-                reply = await self.model.chat(P.trim(history), A.TOOLS)
-            except ModelError as e:
-                if model_waits < MODEL_RETRIES and await self.model_health() != "ready":
-                    # The server is loading or restarting (the box supervisor brings it back): wait for it, then
-                    # look again, since the screen may have changed meanwhile.
-                    model_waits += 1
-                    history.pop()
-                    if await self._wait_model(task):
-                        continue
-                return self._finish(task, "failed", error=str(e))
-            if task.inbox:  # the user corrected the task while the model was thinking: that reply is out of date
-                history.pop()  # drop the observation too; a fresh one follows the correction
-                continue
-            assistant = {"role": "assistant", "content": reply.content or ""}
-            if reply.tool_calls:
-                assistant["tool_calls"] = [{"id": c["id"], "type": "function",
-                                            "function": {"name": c["name"], "arguments": c["arguments"]}}
-                                           for c in reply.tool_calls]
-            history.append(assistant)
-            self._log("skydive.step", {"task": task.id, "n": task.steps, "thought": (reply.reasoning or reply.content)[-1200:],
-                                       "calls": [{"name": c["name"], "arguments": c["arguments"][:500]} for c in reply.tool_calls],
-                                       "shot_id": shot_id, "url": obs.get("url", ""), "title": obs.get("title", ""),
-                                       "model_s": round(reply.seconds, 2), "usage": reply.usage})
-            if not reply.tool_calls:
-                nudges += 1
-                if nudges > MAX_NUDGES:
-                    return self._finish(task, "failed", error="the model stopped calling tools")
-                history.append({"role": "user", "content": "Call a tool to continue (or `answer` if the task is done)."})
-                continue
-            nudges = 0
-            plan_broken = False
-            for i, call in enumerate(reply.tool_calls):
-                def tool_result(text: str, _id: str = call["id"]) -> None:
-                    history.append({"role": "tool", "tool_call_id": _id, "content": text})
+            out = await self._turn(task, hands, obs, frame, history, st, shot_id=shot_id,
+                                   clocks={"obs_ms": obs_ms, "obs_src": obs_src})
+            if out is not None:
+                state, answer, error = out
+                return self._finish(task, state, answer=answer, error=error)
 
-                if plan_broken or i >= MAX_CALLS_PER_REPLY:
-                    tool_result("Skipped: the screen changed or an earlier step did not go as planned. Look at the new observation.")
+    async def _events(self, messages: list[dict], tools: list[dict] | None):
+        """The model's reply as StreamEvents. A model without `stream` (a test fake, a server without SSE) is
+        asked with `chat` and its whole reply is replayed as events."""
+        stream = getattr(self.model, "stream", None)
+        if stream is not None:
+            agen = stream(messages, tools)
+            try:
+                async for ev in agen:
+                    yield ev
+            finally:
+                await agen.aclose()
+            return
+        reply = await self.model.chat(messages, tools if tools is not None else [])
+        if reply.reasoning:
+            yield StreamEvent("reasoning", text=reply.reasoning)
+        if reply.content:
+            yield StreamEvent("content", text=reply.content)
+        for c in reply.tool_calls:
+            yield StreamEvent("call", call=c)
+        yield StreamEvent("end", finish="stop", usage=reply.usage or {})
+
+    async def _act(self, hands: Hands, task_id: str, obs_id: str, action: dict, why: str, chain: int,
+                   observe: dict | None) -> dict:
+        extra: dict = {}
+        if chain:
+            extra["chain"] = chain
+        if observe:
+            extra["observe"] = observe
+        return await hands.act(task_id, obs_id, action, why=why, timeout=ACT_TIMEOUT_S, **extra)
+
+    async def _turn(self, task: Task, hands: Hands, obs: dict, frame: A.Shot | None, history: list[dict],
+                    st: "_LoopState", shot_id: str, clocks: dict) -> tuple[str, str, str] | None:
+        """One model reply on one observation, its actions run while it streams (docs/SKYDIVE.md 3.5).
+
+        Returns None to look again, or (state, answer, error) to end the task. Raises CancelledError on STOP.
+        """
+        lines_mode = self.wire == "lines"
+        limit = self.chain_max if self._chains_ok else 1
+        t0 = time.monotonic()
+        got: dict = {"content": "", "reasoning": "", "calls": [], "finish": "", "usage": {}, "timings": {},
+                     "error": None, "ended": False, "first_ms": None, "first_cmd_ms": None, "end_ms": None, "cut": ""}
+        q: asyncio.Queue = asyncio.Queue()
+        msgs = P.trim(history)
+        tools = None if lines_mode else A.TOOLS
+
+        def put(item: _Item) -> None:
+            if got["first_cmd_ms"] is None and item.kind == "call":
+                got["first_cmd_ms"] = _ms(t0)
+            q.put_nowait(item)
+
+        async def produce() -> None:
+            parser = A.LineParser(frame, A.element_index(obs)) if lines_mode else None
+            try:
+                async for ev in self._events(msgs, tools):
+                    if got["first_ms"] is None and ev.kind in ("content", "reasoning", "call"):
+                        got["first_ms"] = _ms(t0)
+                    if ev.kind == "reasoning":
+                        got["reasoning"] += ev.text
+                    elif ev.kind == "content":
+                        got["content"] += ev.text
+                        if parser:
+                            for ln in parser.feed(ev.text):
+                                put(_Item.from_line(ln))
+                    elif ev.kind == "call" and ev.call and not lines_mode:
+                        c = dict(ev.call)
+                        c["id"] = c.get("id") or f"call_{len(got['calls'])}"
+                        got["calls"].append(c)
+                        put(_Item(kind="call", raw=f"{c['name']}({' '.join(str(c['arguments']).split())[:200]})",
+                                  name=c["name"], arguments=c["arguments"], call_id=c["id"],
+                                  parsed=A.parse_call(c["name"], c["arguments"], frame)))
+                    elif ev.kind == "end":
+                        got.update(finish=ev.finish, usage=ev.usage or {}, timings=ev.timings or {})
+                if parser:
+                    if got["finish"] == "length" and parser.buffer.strip():
+                        got["cut"], parser.buffer = parser.buffer.strip(), ""
+                    for ln in parser.flush():
+                        put(_Item.from_line(ln))
+            except ModelError as e:
+                got["error"] = e
+            finally:
+                got["ended"], got["end_ms"] = True, _ms(t0)
+                q.put_nowait(None)
+
+        producer = asyncio.create_task(produce(), name=f"skydive-reply-{task.id}")
+
+        def stop_reply() -> None:
+            if not producer.done():
+                producer.cancel()
+
+        rows: list[tuple[_Item, str]] = []
+        prose: list[str] = []
+        acts: list[dict] = []
+        k = 0
+        broken = ""
+        answered: str | None = None
+        obs_id = str(obs.get("obs_id") or "")
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                if item.kind == "prose":
+                    prose.append(item.raw)
                     continue
-                parsed = A.parse_call(call["name"], call["arguments"], frame)
+                if answered is not None:
+                    rows.append((item, "Skipped: the task was answered."))
+                    continue
+                if broken or k >= limit:
+                    why = broken or f"at most {limit} action(s) run from one reply"
+                    rows.append((item, f"Skipped: {why}. Look at the new observation."))
+                    stop_reply()
+                    continue
+                if task.stop_requested:
+                    raise asyncio.CancelledError()
+                if task.inbox:
+                    broken = "the user sent a correction"
+                    st.next_obs = None
+                    rows.append((item, "Skipped: the user sent a correction meanwhile. Read it and look again."))
+                    stop_reply()
+                    continue
+                parsed = item.parsed or A.Parsed("error", text="unreadable")
                 if parsed.kind == "error":
-                    tool_result(f"Not done, invalid call: {parsed.text}")
-                    plan_broken = True
+                    rows.append((item, f"Not done, invalid call: {parsed.text}"))
+                    broken = "an earlier line was invalid"
+                    stop_reply()
                     continue
                 if parsed.kind == "answer":
-                    if acted_since_look:
-                        tool_result("Not accepted yet: an action ran after your last look. Check the new observation, then answer again.")
-                        note = "Check that the task is really done before answering."
-                        plan_broken = True
+                    if st.acted_since_look:
+                        rows.append((item, "Not accepted yet: an action ran after your last look. "
+                                           "Check the new observation, then answer again."))
+                        st.note = "Check that the task is really done before answering."
+                        broken = "the answer came before a fresh look"
+                        stop_reply()
                         continue
-                    tool_result("Answer delivered to the user.")
-                    return self._finish(task, "done", answer=parsed.text)
+                    rows.append((item, "Answer delivered to the user."))
+                    answered = parsed.text
+                    stop_reply()
+                    continue
                 if parsed.kind == "ask":
-                    got = await self._wait_user(task, parsed.text)
-                    if got is None:
+                    stop_reply()  # the rest of the plan waits for the answer
+                    reply_text = await self._wait_user(task, parsed.text)
+                    if reply_text is None:
                         if task.stop_requested:
                             raise asyncio.CancelledError()
-                        return self._finish(task, "failed", error="no answer from the user")
-                    tool_result(f"The user answered: {got}")
-                    plan_broken = True  # look again before acting on the answer
+                        rows.append((item, "No answer from the user."))
+                        self._history_turn(history, rows, got, prose, lines_mode)
+                        return ("failed", "", "no answer from the user")
+                    rows.append((item, f"The user answered: {reply_text}"))
+                    broken = "you asked the user"
+                    st.next_obs = None
                     continue
-                if final_round:
-                    tool_result("Not done: this task has no actions left. Answer with what you have.")
-                    plan_broken = True
+                if st.final_round:
+                    rows.append((item, "Not done: this task has no actions left. Answer with what you have."))
+                    broken = "no actions left"
+                    stop_reply()
                     continue
                 action = parsed.action or {}
                 key = _action_key(action)
-                if key == last_key and stuck >= REPEAT_FAIL - 1:
-                    return self._finish(task, "failed", error="the same action kept repeating without any change on screen")
+                if key == st.last_key and st.stuck >= REPEAT_FAIL - 1:
+                    stop_reply()
+                    rows.append((item, "Not run: the same action kept repeating without any change on screen."))
+                    self._history_turn(history, rows, got, prose, lines_mode)
+                    return ("failed", "", "the same action kept repeating without any change on screen")
+                last_one = (k + 1 >= limit or action.get("kind") in LOOK_AFTER
+                            or (got["ended"] and q.qsize() <= 1))
+                want = {"shot": True, "max_elems": 150} if last_one else None
+                t_act = time.monotonic()
                 try:
-                    # The hands answer every act; while one waits for a person's approval the link extends this
-                    # deadline (api.py), so a slow approval is not a timeout.
-                    res = await hands.act(task.id, str(obs.get("obs_id") or ""), action,
-                                          why=(reply.content or "")[:200], timeout=ACT_TIMEOUT_S)
+                    res = await self._act(hands, task.id, obs_id, action, why=item.raw[:200],
+                                          chain=k if self._chains_ok else 0, observe=want)
                 except (HandsGone, asyncio.TimeoutError) as e:
                     why = "the laptop disconnected" if isinstance(e, HandsGone) else "the laptop did not answer in time"
-                    tool_result(f"Unknown: {why}, so this step may or may not have happened. Look at the next observation.")
+                    rows.append((item, f"Unknown: {why}, so this step may or may not have happened. "
+                                       "Look at the next observation."))
                     task.actions += 1
-                    plan_broken = True
-                    acted_since_look = True
+                    st.acted_since_look = True
+                    st.next_obs = None
+                    broken = why
+                    stop_reply()
                     continue
+                error = str(res.get("error") or "")
+                if k > 0 and (error == "stale observation" or error.startswith("chain broken")):
+                    if error == "stale observation":
+                        self._chains_ok = False  # this laptop runs one act per look (an older hands daemon)
+                    rows.append((item, f"Skipped: the laptop wants a fresh look first ({error})."))
+                    broken = "the laptop wants a fresh look"
+                    st.next_obs = res.get("obs") if isinstance(res.get("obs"), dict) else None
+                    stop_reply()
+                    continue
+                k += 1
                 task.actions += 1
-                acted_since_look = True
-                tool_result(result_text(res))
-                self._log("skydive.action", {"task": task.id, "n": task.steps, "action": action, "result": res})
+                st.acted_since_look = True
+                rows.append((item, result_text(res)))
+                acts.append({"k": k - 1, "kind": action.get("kind"), "at_ms": round((t_act - t0) * 1000, 1),
+                             "rtt_ms": _ms(t_act), "status": res.get("status"), "observe": bool(want),
+                             "hands": res.get("clocks") or {}})
+                self._log("skydive.action", {"task": task.id, "n": task.steps, "action": action,
+                                             "result": {k2: v for k2, v in res.items() if k2 != "obs"}})
                 status = res.get("status")
                 if status == "stopped":
                     task.stop_requested = True
                     raise asyncio.CancelledError()
+                st.next_obs = res.get("obs") if isinstance(res.get("obs"), dict) else None
                 changed = res.get("changed") or {}
                 if status != "done" or changed.get("url") or changed.get("new_tab") or changed.get("dialog"):
-                    plan_broken = True
-                no_change = status != "done" or not any(changed.get(k) for k in ("url", "dom", "pixels", "new_tab", "dialog"))
-                stuck = stuck + 1 if (key == last_key and no_change) else (1 if no_change else 0)
-                last_key = key
-                if stuck >= REPEAT_WARN:
-                    note = "You have repeated the same action without any change on screen. Try something different."
+                    broken = "the screen changed or an earlier step did not go as planned"
+                    stop_reply()
+                no_change = status != "done" or not any(changed.get(k2) for k2 in ("url", "dom", "pixels", "new_tab", "dialog"))
+                st.stuck = st.stuck + 1 if (key == st.last_key and no_change) else (1 if no_change else 0)
+                st.last_key = key
+                if st.stuck >= REPEAT_WARN:
+                    st.note = "You have repeated the same action without any change on screen. Try something different."
+        finally:
+            stop_reply()
+            await asyncio.gather(producer, return_exceptions=True)
+        while not q.empty():  # lines that arrived after the reply was stopped
+            item = q.get_nowait()
+            if item is not None and item.kind == "call":
+                rows.append((item, "Skipped: an earlier step ended this reply. Look at the new observation."))
+        clocks.update(ttft_ms=got["first_ms"], first_cmd_ms=got["first_cmd_ms"], model_ms=got["end_ms"],
+                      turn_ms=_ms(t0), acts=acts, llama=_llama_timings(got["timings"]), wire=self.wire,
+                      chained=k, finish=got["finish"])
+        self._log("skydive.step", {"task": task.id, "n": task.steps,
+                                   "thought": (got["reasoning"] or got["content"])[-1200:],
+                                   "calls": [{"name": it.name, "arguments": str(it.arguments)[:500]} for it, _ in rows],
+                                   "shot_id": shot_id, "url": obs.get("url", ""), "title": obs.get("title", ""),
+                                   "model_s": round((got["end_ms"] or 0) / 1000, 2), "usage": got["usage"],
+                                   "clocks": clocks})
+        self._write_clocks(task, clocks)
+        err = got["error"]
+        if err is not None and not acts and answered is None:
+            # The model failed before anything ran: wait for a restarting server, then look again.
+            if st.model_waits < MODEL_RETRIES and await self.model_health() != "ready":
+                st.model_waits += 1
+                history.pop()  # the observation: a fresh one follows
+                if await self._wait_model(task):
+                    return None
+            return ("failed", "", str(err))
+        if task.inbox and not acts and answered is None:  # the user corrected the task while the model was writing
+            history.pop()
+            return None
+        if not rows:
+            st.nudges += 1
+            if st.nudges > MAX_NUDGES:
+                return ("failed", "", "the model stopped calling tools" if not lines_mode
+                        else "the model stopped writing command lines")
+            if lines_mode:
+                history.append({"role": "assistant", "content": got["content"] or "(empty reply)"})
+                said = f" You wrote: {prose[-1][:160]!r}." if prose else ""
+                history.append({"role": "user", "content": "Your reply had no command lines." + said +
+                                " Reply with command lines only (or `answer \"...\"` if the task is done)."})
+            else:
+                history.append({"role": "user", "content": "Call a tool to continue (or `answer` if the task is done)."})
+            return None
+        st.nudges = 0
+        self._history_turn(history, rows, got, prose, lines_mode)
+        if got["cut"]:
+            st.note = (f"Your last reply was cut off, so its unfinished last line {got['cut'][:80]!r} did not run. "
+                       "Keep replies shorter.")
+        if err is not None:
+            st.note = "The model's reply broke off; the lines that ran are listed. Look at this screen and go on."
+        if answered is not None:
+            return ("done", answered, "")
+        return None
 
+    def _history_turn(self, history: list[dict], rows: list[tuple["_Item", str]], got: dict, prose: list[str],
+                      lines_mode: bool) -> None:
+        """The reply and what became of each of its actions, as the model will read them next turn."""
+        if lines_mode:
+            history.append({"role": "assistant", "content": "\n".join(it.raw for it, _ in rows) or got["content"],
+                            "_lines": [it.raw for it, _ in rows]})
+            history.append(P.lines_results([(it.raw, text) for it, text in rows]))
+            return
+        answered = {it.call_id: text for it, text in rows}
+        calls = got["calls"]
+        history.append({"role": "assistant", "content": got["content"] or "",
+                        "tool_calls": [{"id": c["id"], "type": "function",
+                                        "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]})
+        for c in calls:
+            history.append({"role": "tool", "tool_call_id": c["id"],
+                            "content": answered.get(c["id"], "Skipped: an earlier step ended this reply.")})
+
+    def _write_clocks(self, task: Task, clocks: dict) -> None:
+        if not self.clocks_log:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.clocks_log) or ".", exist_ok=True)
+            with open(self.clocks_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": round(time.time(), 3), "task": task.id, "n": task.steps, **clocks}) + "\n")
+        except OSError as e:
+            log.warning("could not write the clocks log: %s", e)
+
+
+@dataclass
+class _LoopState:
+    final_round: bool = False  # the action limit was reached: one more look, and only an answer is accepted
+    acted_since_look: bool = False
+    nudges: int = 0
+    last_key: str = ""
+    stuck: int = 0
+    note: str = ""
+    model_waits: int = 0
+    next_obs: dict | None = None  # a look the hands sent inside the last result
+
+
+@dataclass
+class _Item:
+    """One command of a reply, from a tool call or a line, with its parse."""
+    kind: str  # "call" | "prose"
+    raw: str
+    name: str = ""
+    arguments: str = ""
+    call_id: str = ""
+    parsed: A.Parsed | None = None
+
+    @classmethod
+    def from_line(cls, ln: A.Line) -> "_Item":
+        return cls(kind=ln.kind, raw=ln.raw, name=ln.name, arguments=ln.arguments, parsed=ln.parsed)
+
+
+def _ms(t0: float) -> float:
+    return round((time.monotonic() - t0) * 1000, 1)
+
+
+def _llama_timings(t: dict) -> dict:
+    """The parts of llama-server's `timings` worth keeping per step (prompt cache hits, prefill, decode)."""
+    keys = ("cache_n", "prompt_n", "prompt_ms", "predicted_n", "predicted_ms", "predicted_per_second")
+    return {k: t[k] for k in keys if k in (t or {})}
