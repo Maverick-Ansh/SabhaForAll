@@ -926,9 +926,11 @@ class SkydiveManager:
                         else "the model stopped writing command lines")
             if lines_mode:
                 history.append({"role": "assistant", "content": got["content"] or "(empty reply)"})
-                said = f" You wrote: {prose[-1][:160]!r}." if prose else ""
-                history.append({"role": "user", "content": "Your reply had no command lines." + said +
-                                " Reply with command lines only (or `answer \"...\"` if the task is done)."})
+                text = " ".join(" ".join(prose).split())[:600]
+                hint = (f' If that was meant for the user, send it as one line: answer {json.dumps(text, ensure_ascii=False)}'
+                        if text else "")
+                history.append({"role": "user", "content": "Your reply had no command lines, so nothing ran and the user saw "
+                                "nothing." + hint + " Otherwise reply with command lines only."})
             else:
                 history.append({"role": "user", "content": "Call a tool to continue (or `answer` if the task is done)."})
             return None

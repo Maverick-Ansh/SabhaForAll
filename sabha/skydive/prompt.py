@@ -62,6 +62,7 @@ dialog accept | dialog dismiss | dialog accept "text"
 wait 1.5 | wait 3 "text to wait for"
 ask "question for the user"
 answer "what you did and what you saw"
+To tell the user anything (the answer to a question, what you found, that the task is done or cannot be done), write it as answer "..." on its own line. Plain text is never shown to the user.
 """
 
 
