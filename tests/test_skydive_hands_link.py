@@ -1283,3 +1283,338 @@ def test_stop_during_gap_wait_cancels_action_without_dispatching(tmp_path: Path,
             await hub.close()
 
     asyncio.run(run())
+
+
+def test_chain_happy_path_skips_gap_and_runs_policy_approval(tmp_path: Path):
+    """Chain k=0..5 succeeds on one obs_id, skips min_action_gap_s for k>=1, and still runs policy/approval."""
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Search"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, min_action_gap_s=1.0)
+        daemon.config.accept_ui_tasks = True
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+
+            await hub.send({"t": "task.start", "id": "r1", "task": {"id": "t_chain", "text": "chain test", "origin": "ui"}})
+            grant = await hub.recv_until(lambda f: f.get("t") == "task.grant" and f.get("re") == "r1")
+            assert grant["granted"] is True
+
+            await hub.send({"t": "observe", "id": "o1", "task": "t_chain", "shot": False})
+            obs = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == "o1")
+            oid = obs["obs_id"]
+
+            # Run 6 chained actions (k=0..5) on the same obs_id.
+            # k=0, 1, 3, 4, 5 are allow; k=2 triggers a local approval ("Submit" button).
+            t0 = time.monotonic()
+            for k in range(6):
+                if k == 2:
+                    browser.target["name"] = "Submit"
+                    action = {"kind": "click", "id": 1}
+                    await hub.send({"t": "act", "id": f"ac_{k}", "task": "t_chain", "obs_id": oid, "chain": k, "action": action})
+                    ask = await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == f"ac_{k}")
+                    await asyncio.sleep(0.03)
+                    assert daemon.decide_approval(ask["approval"]["id"], "approve")
+                    res = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == f"ac_{k}")
+                    assert res["status"] == "done", res
+                    assert res["clocks"]["approval_ms"] >= 15
+                    assert res["clocks"]["gap_ms"] == 0
+                else:
+                    browser.target["name"] = "Search"
+                    action = {"kind": "scroll", "dx": 0, "dy": 50 + k}
+                    await hub.send({"t": "act", "id": f"ac_{k}", "task": "t_chain", "obs_id": oid, "chain": k, "action": action})
+                    res = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == f"ac_{k}")
+                    assert res["status"] == "done", res
+                    assert res["clocks"]["gap_ms"] == 0
+            elapsed = time.monotonic() - t0
+            # min_action_gap_s is 1.0s; 5 gaps would take >=5s if not skipped for k>=1.
+            assert elapsed < 1.5, f"chain k>=1 must skip min_action_gap_s, took {elapsed:.2f}s"
+            assert len(browser.act_calls) == 6
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_chain_refusals_all_cases(tmp_path: Path):
+    """Verify every chain refusal case in docs/SKYDIVE.md 3.5 returns failed with 'chain broken: <why>'."""
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Search"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, min_action_gap_s=0.0)
+        daemon.config.accept_ui_tasks = True
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+
+            async def _grant(tid: str) -> None:
+                await hub.send({"t": "task.start", "id": f"rs_{tid}", "task": {"id": tid, "text": tid, "origin": "ui"}})
+                g = await hub.recv_until(lambda f: f.get("t") == "task.grant" and f.get("re") == f"rs_{tid}")
+                assert g["granted"] is True
+
+            async def _obs(tid: str, oid_req: str) -> str:
+                await hub.send({"t": "observe", "id": oid_req, "task": tid, "shot": False})
+                o = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == oid_req)
+                return str(o["obs_id"])
+
+            async def _act(req_id: str, tid: str, oid: str, action: dict[str, Any], chain: int = 0, **extra: Any) -> dict[str, Any]:
+                frame: dict[str, Any] = {"t": "act", "id": req_id, "task": tid, "obs_id": oid, "chain": chain, "action": action}
+                frame.update(extra)
+                await hub.send(frame)
+                return await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == req_id)
+
+            await _grant("t_ref")
+
+            # 1. Gap in k: starting at k=1 without k=0.
+            oid = await _obs("t_ref", "o_gap0")
+            n_before = len(browser.act_calls)
+            r = await _act("a_start1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 50}, chain=1)
+            assert r["status"] == "failed" and r["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 2. Gap in k: k=0 then k=2.
+            oid = await _obs("t_ref", "o_gap2")
+            assert (await _act("a_k0", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 50}, chain=0))["status"] == "done"
+            n_before = len(browser.act_calls)
+            r = await _act("a_k2", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 50}, chain=2)
+            assert r["status"] == "failed" and r["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 3. k > 5 (k=6 after k=0..5).
+            oid = await _obs("t_ref", "o_lim")
+            for k in range(6):
+                assert (await _act(f"a_lim_{k}", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 10 + k}, chain=k))["status"] == "done"
+            n_before = len(browser.act_calls)
+            r = await _act("a_lim_6", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 99}, chain=6)
+            assert r["status"] == "failed" and r["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 4. Non-done k-1 (blocked by policy).
+            oid = await _obs("t_ref", "o_blk")
+            r0 = await _act("a_blk0", "t_ref", oid, {"kind": "navigate", "url": "http://127.0.0.1:47900/"}, chain=0)
+            assert r0["status"] == "blocked"
+            n_before = len(browser.act_calls)
+            r1 = await _act("a_blk1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 50}, chain=1)
+            assert r1["status"] == "failed" and r1["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 4b. Non-done k-1 (denied by user on local approval).
+            oid = await _obs("t_ref", "o_den")
+            browser.target["name"] = "Submit"
+            await hub.send({"t": "act", "id": "a_den0", "task": "t_ref", "obs_id": oid, "chain": 0, "action": {"kind": "click", "id": 99}})
+            ask_den = await hub.recv_until(lambda f: f.get("t") == "approval.ask" and f.get("re") == "a_den0")
+            assert daemon.decide_approval(ask_den["approval"]["id"], "deny")
+            r0_den = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a_den0")
+            assert r0_den["status"] == "denied"
+            browser.target["name"] = "Search"
+            n_before = len(browser.act_calls)
+            r1_den = await _act("a_den1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 55}, chain=1)
+            assert r1_den["status"] == "failed" and r1_den["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 5. Non-done k-1 (failed in browser).
+            oid = await _obs("t_ref", "o_fail")
+            orig_act = browser.act
+
+            async def _fail_once(action: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "failed", "detail": "page changed", "changed": {"url": False, "dom": False, "pixels": False, "dialog": False, "new_tab": None}, "error": "page changed"}
+
+            browser.act = _fail_once  # type: ignore[method-assign]
+            r0 = await _act("a_fail0", "t_ref", oid, {"kind": "click", "id": 1}, chain=0)
+            assert r0["status"] == "failed"
+            browser.act = orig_act  # type: ignore[method-assign]
+            n_before = len(browser.act_calls)
+            r1 = await _act("a_fail1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 50}, chain=1)
+            assert r1["status"] == "failed" and r1["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 6. URL change, new_tab, or dialog on k-1 breaks chain.
+            for idx, (field, val) in enumerate((("url", True), ("new_tab", "T2"), ("dialog", True))):
+                oid = await _obs("t_ref", f"o_chg_{field}")
+
+                async def _chg_act(action: dict[str, Any], _f=field, _v=val) -> dict[str, Any]:
+                    res = await orig_act(action)
+                    res["changed"][_f] = _v
+                    return res
+
+                browser.act = _chg_act  # type: ignore[method-assign]
+                r0 = await _act(f"a_chg0_{field}", "t_ref", oid, {"kind": "click", "id": 10 + idx}, chain=0)
+                assert r0["status"] == "done"
+                browser.act = orig_act  # type: ignore[method-assign]
+                n_before = len(browser.act_calls)
+                r1 = await _act(f"a_chg1_{field}", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 50}, chain=1)
+                assert r1["status"] == "failed" and r1["error"].startswith("chain broken: "), (field, r1)
+                assert len(browser.act_calls) == n_before
+
+            # 7. Observe in between k=0 and k=1 breaks chain (both standalone observe and observe inside act).
+            oid = await _obs("t_ref", "o_mid0")
+            assert (await _act("a_mid0", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 21}, chain=0))["status"] == "done"
+            _oid2 = await _obs("t_ref", "o_mid1")
+            n_before = len(browser.act_calls)
+            r1 = await _act("a_mid1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 21}, chain=1)
+            assert r1["status"] == "failed" and r1["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # Observe inside act at k=0 also replaces obs_id so k=1 with old obs_id fails.
+            oid = await _obs("t_ref", "o_in0")
+            r0 = await _act("a_in0", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 22}, chain=0, observe={"shot": False})
+            assert r0["status"] == "done" and "obs" in r0
+            n_before = len(browser.act_calls)
+            r1 = await _act("a_in1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 22}, chain=1)
+            assert r1["status"] == "failed" and r1["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+
+            # 8. Agent Chrome relaunch between k=0 and k=1 breaks chain.
+            oid = await _obs("t_ref", "o_rel0")
+            assert (await _act("a_rel0", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 23}, chain=0))["status"] == "done"
+            browser.is_running = False  # triggers _ensure_browser relaunch
+            n_before = len(browser.act_calls)
+            r1 = await _act("a_rel1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 23}, chain=1)
+            assert r1["status"] == "failed" and r1["error"].startswith("chain broken: ")
+            assert "relaunch" in r1["error"]
+            assert len(browser.act_calls) == n_before
+
+            # 9. STOP between k=0 and k=1: returns stopped while latched, and chain broken after resume.
+            oid = await _obs("t_ref", "o_stp0")
+            assert (await _act("a_stp0", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 24}, chain=0))["status"] == "done"
+            await daemon.trigger_stop(notify_hub=False)
+            n_before = len(browser.act_calls)
+            r_stp = await _act("a_stp1", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 20}, chain=1)
+            assert r_stp["status"] == "stopped"
+            assert len(browser.act_calls) == n_before
+
+            daemon.resume()
+            r_post = await _act("a_stp2", "t_ref", oid, {"kind": "scroll", "dx": 0, "dy": 20}, chain=1)
+            assert r_post["status"] == "failed" and r_post["error"].startswith("chain broken: ")
+            assert len(browser.act_calls) == n_before
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_observe_inside_act_and_clocks_on_result_and_log(tmp_path: Path):
+    """Verify observe inside act attaches obs (except stopped / ungranted), registers obs_id,
+    never logs obs/b64, and every result + actions.jsonl entry has all 7 clocks."""
+    async def run() -> None:
+        hub = FakeHub(KEY)
+        await hub.start()
+        browser = FakeBrowser()
+        browser.target["name"] = "Search"
+        daemon = _make_daemon(tmp_path, hub.origin, browser=browser, min_action_gap_s=0.12)
+        daemon.config.accept_ui_tasks = True
+        try:
+            await daemon.start()
+            await asyncio.wait_for(hub.connected_event.wait(), timeout=5.0)
+            await hub.recv_until(lambda f: f.get("t") == "status")
+
+            await hub.send({"t": "task.start", "id": "r1", "task": {"id": "t_obs", "text": "obs in act", "origin": "ui"}})
+            assert (await hub.recv_until(lambda f: f.get("t") == "task.grant" and f.get("re") == "r1"))["granted"] is True
+
+            await hub.send({"t": "observe", "id": "o1", "task": "t_obs", "shot": False})
+            obs1 = await hub.recv_until(lambda f: f.get("t") == "obs" and f.get("re") == "o1")
+
+            # 1. done + observe={"shot": True}: attaches obs, becomes latest obs_id usable for next act!
+            await hub.send({
+                "t": "act", "id": "a1", "task": "t_obs", "obs_id": obs1["obs_id"],
+                "action": {"kind": "scroll", "dx": 0, "dy": 50},
+                "observe": {"shot": True, "max_elems": 50},
+            })
+            res1 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a1")
+            assert res1["status"] == "done"
+            assert "settle_ms" not in res1
+            assert "obs" in res1 and isinstance(res1["obs"], dict)
+            obs_attached = res1["obs"]
+            assert obs_attached["obs_id"] != obs1["obs_id"]
+            assert "t" not in obs_attached and "re" not in obs_attached
+            assert "shot" in obs_attached
+            clocks1 = res1["clocks"]
+            assert set(clocks1.keys()) == {"gap_ms", "check_ms", "approval_ms", "run_ms", "settle_ms", "observe_ms", "total_ms"}
+            assert all(isinstance(v, int) and v >= 0 for v in clocks1.values())
+
+            # 2. Next act uses the attached obs_id (proving it registered as latest obs!) and waits min_action_gap_s.
+            #    Also test blocked + observe: still attaches obs!
+            await hub.send({
+                "t": "act", "id": "a2", "task": "t_obs", "obs_id": obs_attached["obs_id"],
+                "action": {"kind": "navigate", "url": "http://127.0.0.1:47900/"},
+                "observe": {"shot": False},
+            })
+            res2 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a2")
+            assert res2["status"] == "blocked"
+            assert "obs" in res2 and res2["obs"]["obs_id"] != obs_attached["obs_id"]
+
+            # 3. Chain-broken failed + observe: still attaches obs!
+            await hub.send({
+                "t": "act", "id": "a3", "task": "t_obs", "obs_id": obs_attached["obs_id"],
+                "chain": 1,
+                "action": {"kind": "scroll", "dx": 0, "dy": 10},
+                "observe": {"shot": False},
+            })
+            res3 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a3")
+            assert res3["status"] == "failed" and res3["error"].startswith("chain broken: ")
+            assert "obs" in res3
+
+            # 4. Run a normal done act using res3["obs"]["obs_id"] to verify gap_ms > 0 after a1.
+            #    First run one act, then immediately another with obs_id to trigger the 0.12s gap.
+            await hub.send({
+                "t": "act", "id": "a4", "task": "t_obs", "obs_id": res3["obs"]["obs_id"],
+                "action": {"kind": "scroll", "dx": 0, "dy": 20},
+                "observe": {"shot": False},
+            })
+            res4 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a4")
+            assert res4["status"] == "done" and "obs" in res4
+
+            await hub.send({
+                "t": "act", "id": "a5", "task": "t_obs", "obs_id": res4["obs"]["obs_id"],
+                "action": {"kind": "scroll", "dx": 0, "dy": 30},
+                "observe": {"shot": False},
+            })
+            res5 = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a5")
+            assert res5["status"] == "done"
+            assert res5["clocks"]["gap_ms"] >= 80, res5["clocks"]
+
+            # 5. Ungranted task with observe: MUST NOT attach obs.
+            await hub.send({
+                "t": "act", "id": "a_ungr", "task": "t_no_grant", "obs_id": res5["obs"]["obs_id"],
+                "action": {"kind": "scroll", "dx": 0, "dy": 10},
+                "observe": {"shot": False},
+            })
+            res_ungr = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a_ungr")
+            assert res_ungr["status"] == "failed"
+            assert "obs" not in res_ungr
+
+            # 6. Stopped with observe: MUST NOT attach obs.
+            await daemon.trigger_stop(notify_hub=False)
+            await hub.send({
+                "t": "act", "id": "a_stop", "task": "t_obs", "obs_id": res5["obs"]["obs_id"],
+                "action": {"kind": "scroll", "dx": 0, "dy": 10},
+                "observe": {"shot": False},
+            })
+            res_stop = await hub.recv_until(lambda f: f.get("t") == "result" and f.get("re") == "a_stop")
+            assert res_stop["status"] == "stopped"
+            assert "obs" not in res_stop
+            assert "clocks" in res_stop
+
+            # 7. actions.jsonl contains clocks for every act, and NEVER contains obs/shot/b64.
+            raw_log = daemon.config.actions_log_path.read_text(encoding="utf-8")
+            assert '"obs"' not in raw_log
+            assert '"b64"' not in raw_log
+            lines = [json.loads(l) for l in raw_log.splitlines() if l.strip()]
+            act_entries = [e for e in lines if e.get("event") == "act"]
+            assert len(act_entries) >= 6
+            for e in act_entries:
+                assert "clocks" in e
+                assert set(e["clocks"].keys()) == {"gap_ms", "check_ms", "approval_ms", "run_ms", "settle_ms", "observe_ms", "total_ms"}
+        finally:
+            await daemon.stop_daemon()
+            await hub.close()
+
+    asyncio.run(run())

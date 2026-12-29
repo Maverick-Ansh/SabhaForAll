@@ -73,15 +73,15 @@ DUPLICATE_CLICK_RADIUS_PX = 2.0
 SCREENSHOT_TIMEOUT_S = 3.0
 PIXEL_HASH_TIMEOUT_S = 1.5
 NAV_LOAD_TIMEOUT_S = 8.0
-DEFAULT_SETTLE_QUIET_S = 0.6
-DEFAULT_SETTLE_CAP_S = 4.0
-SETTLE_POLL_INTERVAL_S = 0.05
+DEFAULT_SETTLE_QUIET_S = 0.2
+DEFAULT_SETTLE_CAP_S = 1.5
+SETTLE_POLL_INTERVAL_S = 0.03
 SCROLL_MAX_SCREENS = 2.0
 WAIT_MAX_S = 10.0
 
-TYPE_CHAR_DELAY_S = 0.028
-TYPE_CHUNK_THRESHOLD = 80
-CURSOR_MOVE_WAIT_S = 0.20
+TYPE_CHAR_DELAY_S = 0.012
+TYPE_CHUNK_THRESHOLD = 40
+CURSOR_MOVE_WAIT_S = 0.08
 
 DOWNLOAD_HISTORY_MAX = 50
 DOWNLOAD_MAX_CONCURRENT = 3
@@ -344,6 +344,7 @@ class _TabState:
     navigated_event: asyncio.Event = field(default_factory=asyncio.Event)
     nav_started_event: asyncio.Event = field(default_factory=asyncio.Event)
     last_obs: dict[str, Any] | None = None
+    last_pixel_hash: str | None = None
     viewport: tuple[int, int] | None = None
     last_click_point: tuple[float, float] | None = None
     last_blocked: tuple[str, str] | None = None
@@ -1442,6 +1443,7 @@ class AgentBrowser:
             if url:
                 tab.url = url
             tab.last_obs = None
+            tab.last_pixel_hash = None
             tab.last_click_point = None
             tab.navigated_event.set()
 
@@ -1554,6 +1556,7 @@ class AgentBrowser:
         if t.dialog is None:
             dom_obs = await self._call_observer(t, f"observe({int(max_elems)})", timeout=10.0)
             measured: tuple[int, int] | None = None
+            got_meta = False
             if isinstance(dom_obs, dict):
                 elements = dom_obs.get("elements") or []
                 if isinstance(dom_obs.get("viewport"), dict):
@@ -1563,25 +1566,31 @@ class AgentBrowser:
                     if dw > 0 and dh > 0:
                         measured = (dw, dh)
                 frames = dom_obs.get("frames") or frames
-            # Read live URL, title, and CSS viewport directly from the document when unblocked.
-            meta = await self._eval_json(
-                t,
-                "({url: String(location.href || ''), title: String(document.title || ''), "
-                "w: Math.round(Number(window.innerWidth) || 0), h: Math.round(Number(window.innerHeight) || 0)})",
-                timeout=5.0,
-            )
-            if isinstance(meta, dict):
-                if meta.get("url"):
-                    t.url = str(meta["url"])
-                t.title = str(meta.get("title") or "")
-                mw = int(round(float(meta.get("w") or 0)))
-                mh = int(round(float(meta.get("h") or 0)))
-                if mw > 0 and mh > 0:
-                    measured = (mw, mh)
-                for entry in tabs_list:
-                    if entry["id"] == t.id:
-                        entry["url"] = t.url
-                        entry["title"] = t.title
+                if "url" in dom_obs and "title" in dom_obs:
+                    got_meta = True
+                    if dom_obs.get("url"):
+                        t.url = str(dom_obs["url"])
+                    t.title = str(dom_obs.get("title") or "")
+            # Fall back to a separate eval only if the observer didn't return url/title (older mocks).
+            if not got_meta:
+                meta = await self._eval_json(
+                    t,
+                    "({url: String(location.href || ''), title: String(document.title || ''), "
+                    "w: Math.round(Number(window.innerWidth) || 0), h: Math.round(Number(window.innerHeight) || 0)})",
+                    timeout=5.0,
+                )
+                if isinstance(meta, dict):
+                    if meta.get("url"):
+                        t.url = str(meta["url"])
+                    t.title = str(meta.get("title") or "")
+                    mw = int(round(float(meta.get("w") or 0)))
+                    mh = int(round(float(meta.get("h") or 0)))
+                    if mw > 0 and mh > 0:
+                        measured = (mw, mh)
+            for entry in tabs_list:
+                if entry["id"] == t.id:
+                    entry["url"] = t.url
+                    entry["title"] = t.title
             if measured is not None:
                 t.viewport = measured
                 viewport["w"], viewport["h"] = measured
@@ -1590,6 +1599,8 @@ class AgentBrowser:
         shot_error: str | None = None
         if shot:
             shot_obj, shot_error = await self._capture_screenshot(t, timeout=SCREENSHOT_TIMEOUT_S)
+        else:
+            t.last_pixel_hash = None
 
         obs: dict[str, Any] = {
             "tab": t.id,
@@ -2452,7 +2463,7 @@ class AgentBrowser:
             await asyncio.wait_for(tab.dialog_closed_event.wait(), timeout=2.0)
         except TimeoutError:
             tab.dialog = None
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.05)
 
         await self.tabs()
         changed = _empty_changed()
@@ -2544,7 +2555,7 @@ class AgentBrowser:
                 except CDPError:
                     pass
         if tab.dialog is None:
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.03)
 
     async def _poll_mutation_count(self, tab: _TabState, *, timeout: float) -> int | None:
         """Read observer.mutationCount(), racing against dialog opening and swallowing CDP errors."""
@@ -2840,15 +2851,20 @@ class AgentBrowser:
             )
             b64 = res.get("data")
             if not isinstance(b64, str) or not b64:
+                tab.last_pixel_hash = None
                 return None, "empty screenshot data"
+            # Save the pre-scale raw JPEG hash so the next act() can detect pixel changes
+            # without taking a redundant pre-action screenshot.
+            tab.last_pixel_hash = hashlib.sha256(b64.encode("ascii")).hexdigest()
             if self.mode == "window":
                 b64 = await asyncio.to_thread(_fit_jpeg_b64, b64, vw, vh)
             return {"mime": "image/jpeg", "b64": b64, "w": vw, "h": vh}, None
         except (CDPTimeoutError, CDPCommandError, CDPDisconnected, CDPError) as exc:
+            tab.last_pixel_hash = None
             return None, str(exc)
 
     async def _pixel_hash(self, tab: _TabState, scroll_x: float = 0.0, scroll_y: float = 0.0) -> str | None:
-        """Hash a plain low-quality JPEG of the current viewport for pixel-change detection."""
+        """Hash a plain JPEG of the current viewport (matching _capture_screenshot params) for pixel-change detection."""
         assert tab.session is not None
         del scroll_x, scroll_y
         await self._cursor_hide(tab)
@@ -2857,19 +2873,27 @@ class AgentBrowser:
                 "Page.captureScreenshot",
                 {
                     "format": "jpeg",
-                    "quality": 30,
+                    "quality": 70,
                     "fromSurface": True,
                 },
                 timeout=PIXEL_HASH_TIMEOUT_S,
             )
             data = res.get("data")
             if isinstance(data, str) and data:
-                return hashlib.sha256(data.encode("ascii")).hexdigest()
+                digest = hashlib.sha256(data.encode("ascii")).hexdigest()
+                tab.last_pixel_hash = digest
+                return digest
         except CDPError:
             pass
         return None
 
-    async def _snapshot_state(self, tab: _TabState) -> dict[str, Any]:
+    async def _snapshot_state(self, tab: _TabState, *, capture_pixels: bool | None = False) -> dict[str, Any]:
+        """URL, title, DOM mutation count and a pixel hash of the tab.
+
+        capture_pixels: True always takes a fresh screenshot hash; False reuses the hash of the last screenshot
+        when there is one (the observation's, or the last post-action check) and takes one only when there is
+        none, so `changed.pixels` stays truthful for an action chained after one that changed the DOM; None skips
+        pixels (the caller checks them itself)."""
         url = tab.url
         title = tab.title
         dom: int | None = None
@@ -2897,7 +2921,12 @@ class AgentBrowser:
             except CDPError:
                 pass
 
-        pixels = None if tab.dialog is not None else await self._pixel_hash(tab, scroll_x, scroll_y)
+        if tab.dialog is not None or capture_pixels is None:
+            pixels = None
+        elif capture_pixels or tab.last_pixel_hash is None:
+            pixels = await self._pixel_hash(tab, scroll_x, scroll_y)
+        else:
+            pixels = tab.last_pixel_hash
         return {
             "url": url,
             "title": title,
@@ -2913,7 +2942,7 @@ class AgentBrowser:
         *,
         new_tab_id: str | None = None,
     ) -> dict[str, Any]:
-        after = await self._snapshot_state(tab)
+        after = await self._snapshot_state(tab, capture_pixels=None)
         url_changed = after["url"] != before["url"]
         title_changed = after["title"] != before["title"]
         dom_changed = url_changed or (
@@ -2921,12 +2950,18 @@ class AgentBrowser:
             and after["dom"] is not None
             and after["dom"] != before["dom"]
         )
-        pixels_changed = (
-            before["pixels"] is not None
-            and after["pixels"] is not None
-            and after["pixels"] != before["pixels"]
-        )
         dialog_changed = after["dialog"] != before["dialog"]
+
+        if url_changed or dom_changed or dialog_changed or new_tab_id is not None:
+            # A higher-level signal already proved a change: skip the extra pixel-hash screenshot.
+            tab.last_pixel_hash = None
+            pixels_changed = False
+        elif tab.dialog is None and before["pixels"] is not None:
+            after_pixels = await self._pixel_hash(tab)
+            pixels_changed = after_pixels is not None and after_pixels != before["pixels"]
+        else:
+            pixels_changed = False
+
         return {
             "url": url_changed,
             "title": title_changed,

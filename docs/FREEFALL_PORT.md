@@ -516,3 +516,29 @@ Since Astra owns the Google Colab L4 (`sm_89`, 24 GB VRAM) box and is benchmarki
 6. **Optional co-hosted verifier latency (only if planner is `Holo4-27B` Q4 or `Holo-3.1-9B`):**
    - Beside `Holo4-27B` Q4 (~3.5–4 GiB free): can `Qwen2.5-VL-3B-Instruct Q4_K_M` (~2.2 GiB) or `Qwen3-4B Q4_K_M` (~2.5 GiB) co-run on port 8091 without OOM, and what is its JSON-schema decision latency?
    - Beside `Holo-3.1-9B` (~11–14 GiB free): what is the latency of an FP8/Q4 8B decision model (e.g. `Nemotron 3.5 Decision 8B` or `Qwen2.5-VL-7B` Q4) on `sm_89`?
+
+---
+
+## Implementation Status (Hands Side — `docs/SKYDIVE.md` §3.5)
+
+Implemented on the laptop (`hands`) side per `docs/SKYDIVE.md` §3.5 (without modifying brain-side files or `docs/SKYDIVE.md`):
+
+1. **Pace presets (`sabha/skydive/hands/config.py`, `browser.py`, `observer.js`):** Done.
+   - Added `pace = "fast"` (default: `settle_quiet_s=0.2`, `settle_cap_s=1.5`, `min_action_gap_s=0.15`) and `"careful"` (`0.6`, `4.0`, `1.2`) presets with explicit numeric overrides taking precedence; `public_state()` exposes `pace`.
+   - Tightened `_wait_for_settle` polling (`0.03 s`) and post-load/dialog waits (`0.03 s` / `0.05 s`) so quiet pages return promptly.
+   - Sped up window-mode cursor glide (`180 ms -> 80 ms`), click ripple (`320 ms -> 220 ms`), and visible typing (`0.035 s -> 0.012 s` per char, chunk threshold `120 -> 40`) while keeping both visible.
+2. **Cut redundant screenshots & meta round trip (`sabha/skydive/hands/browser.py`, `observer.js`):** Done.
+   - Dropped pre-action `_pixel_hash()` capture; `_snapshot_state()` reuses `tab.last_pixel_hash` recorded during `observe(shot=True)` (hashed from raw unscaled q=70 JPEG bytes before `_fit_jpeg_b64`, matching `_pixel_hash()` quality=70).
+   - `_diff_state()` skips post-action `_pixel_hash()` whenever `url`, `dom`, `dialog`, or `new_tab` already changed (`changed.pixels` stays truthful).
+   - `observer.js:observe()` returns `url` and `title` directly alongside `elements`/`viewport`/`frames`, dropping the extra `_eval_json` round trip in `browser.py:observe()`.
+3. **Chains (`sabha/skydive/hands/daemon.py`):** Done.
+   - Tracks per-observation `last_chain`, `can_continue`, and `break_reason` on `_LatestObs`.
+   - Enforces contiguous `k = 0..5`, refuses violations with `status: "failed"`, `error: "chain broken: <why>"`, skips `min_action_gap_s` for `k >= 1`, and keeps policy, local approvals, `elementFromPoint`, double-click guard, and STOP active on every chained action.
+4. **`observe` inside `act` (`sabha/skydive/hands/daemon.py`):** Done.
+   - Attaches `"obs"` (same body as `obs` without `t`/`re`, with fresh `obs_id` registered as latest for its tab) after action + settle on any status except `stopped` while the task is still granted; never logged to `actions.jsonl`.
+5. **Per-step `clocks` (`sabha/skydive/hands/daemon.py`):** Done.
+   - Attaches `clocks: {gap_ms, check_ms, approval_ms, run_ms, settle_ms, observe_ms, total_ms}` on every `result` frame and logs it in `actions.jsonl` (keeping top-level `settle_ms` off `result`).
+6. **Instant command grammar (`sabha/skydive/hands/instant.py`, `daemon.py`):** Done.
+   - Local zero-model grammar (`scroll`, `page up/down`, `again`/`a little more`, `back`, `forward`, `reload`, `new/next/previous/close tab`, `open <domain or url>`, `zoom in|out|reset`, `press <keys>`) runs locally via `resolve -> policy -> approval -> STOP -> actions.jsonl` when no task is running; non-matches and tasks submitted while busy go to the hub as before.
+7. **Protocol (`sabha/skydive/protocol.py`):** No edits required — `Channel.seal()` / `open()` already pass the optional `chain`, `observe`, `obs`, and `clocks` fields untouched.
+8. **Tests (`tests/test_skydive_browser.py`, `tests/test_skydive_hands_link.py`, `tests/test_skydive_instant.py`):** Added full coverage for pace presets/overrides, screenshot/eval reduction, chain happy path + all refusal cases, `observe` inside `act`, `clocks`, and instant grammar + daemon integration.

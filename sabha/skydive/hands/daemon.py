@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from sabha.skydive import protocol
+from sabha.skydive.hands import instant as instant_cmd
 from sabha.skydive.hands.browser import AgentBrowser
 from sabha.skydive.hands.config import HandsConfig, HandsState
 from sabha.skydive.hands.link import LinkClient
@@ -40,6 +41,7 @@ BROWSER_WATCHDOG_S = 3.0
 RESULT_CACHE_MAX = 500
 RECENT_LOGS_MAX = 200
 MAX_TASKS_KEPT = 100
+MAX_CHAIN_INDEX = 5
 DOWNLOAD_LOG_MAX_PER_MIN = 30
 DOWNLOAD_LOG_WINDOW_S = 60.0
 
@@ -66,6 +68,9 @@ class _LatestObs:
     url: str
     ts: float
     used: bool = False
+    last_chain: int = -1
+    can_continue: bool = True
+    break_reason: str = ""
 
 
 @dataclass
@@ -319,6 +324,10 @@ class HandsDaemon:
             self._stop_event.set()
         self._current_act_task: asyncio.Task[Any] | None = None
         self._current_act_task_id: str = ""
+        self._active_instant_task_id: str = ""
+        self._last_instant_task: asyncio.Task[Any] | None = None
+        self._last_scroll: tuple[float, str, float] | None = None
+        self._instant_visited_sensitive: set[str] = set()
         self._worker_tasks: set[asyncio.Task[Any]] = set()
         self._event_queues: set[asyncio.Queue[dict[str, Any]]] = set()
         self._started = False
@@ -552,6 +561,7 @@ class HandsDaemon:
             "browser_restarts": self._browser_restarts,
             "tabs": self._tab_count(),
             "mode": self.config.mode,
+            "pace": self.config.pace,
             "accept_ui_tasks": bool(self.config.accept_ui_tasks),
             "hub_url_override": self.config.hub_url_override,
             "kaggle_notebook_url": self.config.kaggle_notebook_url,
@@ -628,18 +638,381 @@ class HandsDaemon:
 
     # ------------------------------------------------------------------ user / console actions
 
+    def _has_running_task(self) -> bool:
+        return (
+            bool(self._grants)
+            or self._task_running
+            or bool(self._active_instant_task_id)
+            or any(t.get("state") in ("starting", "running", "waiting_user") for t in self._tasks.values())
+        )
+
     def submit_user_task(self, text: str) -> dict[str, Any]:
         cleaned = (text or "").strip()
         if not cleaned:
             raise ValueError("task text is empty")
         if self.state.stopped:
             raise RuntimeError("STOP is active; press Resume first")
+        if not self._has_running_task():
+            matched = instant_cmd.match(
+                cleaned,
+                last_scroll=self._last_scroll,
+                now=time.monotonic(),
+            )
+            if matched is not None:
+                task_id = "inst_" + secrets.token_hex(6)
+                self._active_instant_task_id = task_id
+                self._record_task({"id": task_id, "text": cleaned, "origin": "instant", "state": "running"})
+                self._broadcast("state", self.public_state())
+                self._last_instant_task = self._spawn(
+                    self._run_instant(task_id, cleaned, matched),
+                    name=f"instant-{task_id}",
+                )
+                return {"instant": True, "task_id": task_id, "text": cleaned}
         if self.link is None or not self.link.connected:
             raise RuntimeError("not connected to hub")
         client_id = "c_" + secrets.token_hex(8)
         self._pending_client_ids.add(client_id)
         self.link.send({"t": "user.task", "text": cleaned, "client_id": client_id})
         return {"client_id": client_id, "text": cleaned}
+
+    async def run_instant(self, text: str) -> dict[str, Any] | None:
+        """Match and run an instant command directly (for tests and local callers).
+
+        Returns the action result dict if matched and run, or None if not matched or a task is running.
+        """
+        cleaned = (text or "").strip()
+        if not cleaned or self._has_running_task():
+            return None
+        matched = instant_cmd.match(
+            cleaned,
+            last_scroll=self._last_scroll,
+            now=time.monotonic(),
+        )
+        if matched is None:
+            return None
+        task_id = "inst_" + secrets.token_hex(6)
+        self._active_instant_task_id = task_id
+        self._record_task({"id": task_id, "text": cleaned, "origin": "instant", "state": "running"})
+        self._broadcast("state", self.public_state())
+        return await self._run_instant(task_id, cleaned, matched)
+
+    async def _run_instant(
+        self,
+        task_id: str,
+        text: str,
+        matched: instant_cmd.InstantMatch,
+    ) -> dict[str, Any]:
+        """Execute a matched instant console command through resolve -> policy -> approval -> act -> log."""
+        t_total0 = time.monotonic()
+        check_ms = 0
+        approval_ms = 0
+        run_ms = 0
+        settle_ms = 0
+        observe_ms = 0
+        req_id = f"inst_{task_id}"
+
+        def _make_clocks() -> dict[str, int]:
+            return {
+                "gap_ms": 0,
+                "check_ms": int(check_ms),
+                "approval_ms": int(approval_ms),
+                "run_ms": int(run_ms),
+                "settle_ms": int(settle_ms),
+                "observe_ms": int(observe_ms),
+                "total_ms": round((time.monotonic() - t_total0) * 1000),
+            }
+
+        def _finish_instant(
+            res: dict[str, Any],
+            log_entry: dict[str, Any],
+            *,
+            task_state: str,
+            broadcast_log: bool = True,
+        ) -> dict[str, Any]:
+            clocks = _make_clocks()
+            res["clocks"] = clocks
+            log_entry["clocks"] = clocks
+            log_entry["source"] = "instant"
+            self._log_action(log_entry)
+            if broadcast_log:
+                self._broadcast("log", self._recent_logs[-1])
+            task_rec: dict[str, Any] = {
+                "id": task_id,
+                "text": text,
+                "origin": "instant",
+                "state": task_state,
+            }
+            if task_state == "done":
+                task_rec["answer"] = str(res.get("detail") or "done")
+            elif res.get("error") or res.get("detail"):
+                task_rec["error"] = str(res.get("error") or res.get("detail"))
+            self._record_task(task_rec)
+            self._broadcast("state", self.public_state())
+            return res
+
+        try:
+            async with self._act_lock:
+                if self.state.stopped:
+                    res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+                    return _finish_instant(
+                        res,
+                        {"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"},
+                        task_state="stopped",
+                    )
+
+                try:
+                    await self._ensure_browser()
+                except _BrowserStartError as exc:
+                    msg = str(exc)
+                    res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+                    return _finish_instant(
+                        res,
+                        {"event": "act", "req_id": req_id, "task": task_id, "decision": "browser_down", "status": "failed", "error": msg},
+                        task_state="failed",
+                    )
+
+                if self.state.stopped:
+                    res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+                    return _finish_instant(
+                        res,
+                        {"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"},
+                        task_state="stopped",
+                    )
+
+                action: dict[str, Any]
+                if matched.kind in ("next_tab", "prev_tab"):
+                    try:
+                        tabs_list = await self.browser.tabs()
+                    except Exception as exc:
+                        msg = f"could not list tabs: {exc}"
+                        res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "decision": "error", "status": "failed", "error": msg},
+                            task_state="failed",
+                        )
+                    if len(tabs_list) <= 1:
+                        res = {"status": "done", "detail": "only one tab is open", "changed": _empty_changed(), "error": ""}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "action": {"kind": "switch_tab"}, "decision": "allow", "status": "done", "detail": "only one tab is open"},
+                            task_state="done",
+                        )
+                    active_idx = next((i for i, t in enumerate(tabs_list) if t.get("active")), 0)
+                    delta = 1 if matched.kind == "next_tab" else -1
+                    target_tid = str(tabs_list[(active_idx + delta) % len(tabs_list)]["id"])
+                    action = {"kind": "switch_tab", "tab": target_tid}
+                else:
+                    action = dict(matched.action or {})
+                    if action.get("kind") == "close_tab" and not action.get("tab"):
+                        active_tid = getattr(self.browser, "active_tab", None)
+                        if active_tid:
+                            action["tab"] = str(active_tid)
+
+                restarts_at_start = self._browser_restarts
+                t_chk0 = time.monotonic()
+                try:
+                    resolved = await self.browser.resolve(action)
+                except Exception as exc:
+                    check_ms += round((time.monotonic() - t_chk0) * 1000)
+                    res = {"status": "failed", "detail": f"resolve failed: {exc}", "changed": _empty_changed(), "error": str(exc)}
+                    return _finish_instant(
+                        res,
+                        {"event": "act", "req_id": req_id, "task": task_id, "action": _sanitize_action(action), "decision": "error", "status": "failed", "error": str(exc)},
+                        task_state="failed",
+                    )
+
+                ctx = PolicyContext(visited_sensitive_domains=set(self._instant_visited_sensitive))
+                decision = self.policy.classify(action, resolved, ctx, allow_origins=self._allow_origins)
+                check_ms += round((time.monotonic() - t_chk0) * 1000)
+
+                safe_action = _sanitize_action(action, resolved)
+                page_url = _sanitize_url(str(resolved.get("url") or ""))
+
+                if decision.kind == "block":
+                    status = "stopped" if self.state.stopped else "blocked"
+                    res = {"status": status, "detail": decision.reason, "changed": _empty_changed(), "error": decision.reason}
+                    return _finish_instant(
+                        res,
+                        {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "block", "reason": decision.reason, "status": status},
+                        task_state="stopped" if status == "stopped" else "failed",
+                    )
+
+                approved_exec_download = False
+                if decision.kind == "ask":
+                    before_ident = _target_identity(resolved)
+                    ap_id = "ap_" + secrets.token_hex(6)
+                    approval_obj = {
+                        "id": ap_id,
+                        "task": task_id,
+                        "action": safe_action,
+                        "action_hash": protocol.action_hash(action),
+                        "reason": decision.reason,
+                        "target": _format_approval_target(action, resolved),
+                        "url": _sanitize_url(str(resolved.get("url") or action.get("url") or "")),
+                        "expires": round(time.time() + self.approval_timeout_s, 1),
+                    }
+                    loop = asyncio.get_running_loop()
+                    pending = _PendingApproval(
+                        id=ap_id,
+                        req_id=req_id,
+                        task_id=task_id,
+                        approval=approval_obj,
+                        future=loop.create_future(),
+                    )
+                    self._pending_approvals[ap_id] = pending
+                    self._broadcast("approval.ask", approval_obj)
+                    self._broadcast("state", self.public_state())
+
+                    t_ap0 = time.monotonic()
+                    try:
+                        outcome = await asyncio.wait_for(pending.future, timeout=self.approval_timeout_s)
+                    except TimeoutError:
+                        outcome = "expired"
+                    finally:
+                        self._pending_approvals.pop(ap_id, None)
+                    approval_ms += round((time.monotonic() - t_ap0) * 1000)
+
+                    done_decision = "deny" if outcome == "stopped" else outcome
+                    self._broadcast("approval.done", {"id": ap_id, "decision": done_decision})
+                    self._broadcast("state", self.public_state())
+
+                    if outcome == "stopped" or self.state.stopped:
+                        res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "ask", "approval": "stopped", "reason": decision.reason, "status": "stopped"},
+                            task_state="stopped",
+                        )
+                    if outcome != "approve":
+                        detail = f"denied by user ({decision.reason})" if outcome == "deny" else "no answer"
+                        err = "denied" if outcome == "deny" else "no answer"
+                        res = {"status": "denied", "detail": detail, "changed": _empty_changed(), "error": err}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "ask", "approval": outcome, "reason": decision.reason, "status": "denied"},
+                            task_state="failed",
+                        )
+
+                    # Re-resolve target right before executing after approval.
+                    t_rechk0 = time.monotonic()
+                    try:
+                        await self._ensure_browser()
+                    except _BrowserStartError as exc:
+                        check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                        msg = str(exc)
+                        res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "browser_down", "status": "failed", "error": msg},
+                            task_state="failed",
+                        )
+                    if self.state.stopped:
+                        check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                        res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "stopped", "status": "stopped"},
+                            task_state="stopped",
+                        )
+                    if self._browser_restarts != restarts_at_start:
+                        check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                        msg = "the page changed after approval"
+                        res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "ask", "approval": "invalidated_page_changed", "reason": decision.reason, "status": "failed"},
+                            task_state="failed",
+                        )
+                    try:
+                        resolved_after = await self.browser.resolve(action)
+                    except Exception as exc:
+                        check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                        msg = f"resolve after approval failed: {exc}"
+                        res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": str(exc)}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "error", "status": "failed", "error": str(exc)},
+                            task_state="failed",
+                        )
+                    check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                    if _target_identity(resolved_after) != before_ident:
+                        msg = "the page changed after approval"
+                        res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+                        return _finish_instant(
+                            res,
+                            {"event": "act", "req_id": req_id, "task": task_id, "url": _sanitize_url(str(resolved_after.get("url") or "")), "action": safe_action, "decision": "ask", "approval": "invalidated_page_changed", "reason": decision.reason, "status": "failed"},
+                            task_state="failed",
+                        )
+                    if decision.reason.startswith("executable download"):
+                        approved_exec_download = True
+
+                if self.state.stopped:
+                    res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+                    return _finish_instant(
+                        res,
+                        {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "stopped", "status": "stopped"},
+                        task_state="stopped",
+                    )
+
+                if approved_exec_download:
+                    allow_fn = getattr(self.browser, "allow_executable_download", None)
+                    if callable(allow_fn):
+                        allow_fn(task_id, seconds=30.0)
+
+                t_run0 = time.monotonic()
+                act_task = asyncio.create_task(self.browser.act(action), name=f"instant-act-{task_id}")
+                self._current_act_task = act_task
+                self._current_act_task_id = task_id
+                try:
+                    res = await act_task
+                except asyncio.CancelledError:
+                    if self.state.stopped or self._active_instant_task_id != task_id:
+                        res = {"status": "stopped", "detail": "stopped during execution", "changed": _empty_changed(), "error": "stopped"}
+                    else:
+                        raise
+                except Exception as exc:
+                    res = {"status": "failed", "detail": str(exc), "changed": _empty_changed(), "error": str(exc)}
+                finally:
+                    if self._current_act_task is act_task:
+                        self._current_act_task = None
+                        self._current_act_task_id = ""
+                act_elapsed_ms = round((time.monotonic() - t_run0) * 1000)
+                settle_ms = int(res.get("settle_ms") or 0)
+                run_ms = max(0, act_elapsed_ms - settle_ms)
+
+                if res.get("status") == "done":
+                    if matched.scroll is not None:
+                        self._last_scroll = (time.monotonic(), matched.scroll[0], matched.scroll[1])
+                    kind = str(action.get("kind") or "")
+                    if kind in ("navigate", "new_tab"):
+                        nav_url = str(action.get("url") or "")
+                        sens = self.policy.match_sensitive_domain(nav_url)
+                        if sens:
+                            host = (urlsplit(nav_url).hostname or "").lower()
+                            if host:
+                                self._instant_visited_sensitive.add(host)
+                            self._instant_visited_sensitive.add(sens)
+
+                act_log: dict[str, Any] = {
+                    "event": "act",
+                    "req_id": req_id,
+                    "task": task_id,
+                    "url": page_url,
+                    "action": safe_action,
+                    "decision": decision.kind,
+                    "reason": decision.reason,
+                    "status": res.get("status"),
+                    "detail": str(res.get("detail") or ""),
+                    "error": res.get("error", ""),
+                }
+                if "settle_ms" in res:
+                    act_log["settle_ms"] = res["settle_ms"]
+                final_state = "done" if res.get("status") == "done" else ("stopped" if res.get("status") == "stopped" else "failed")
+                return _finish_instant(res, act_log, task_state=final_state)
+        finally:
+            if self._active_instant_task_id == task_id:
+                self._active_instant_task_id = ""
 
     def send_user_message(self, text: str, task_id: str | None = None) -> None:
         cleaned = (text or "").strip()
@@ -685,6 +1058,9 @@ class HandsDaemon:
                 off.future.set_result((False, "STOP is active"))
 
         self._grants.clear()
+        for o in self._latest_obs.values():
+            o.can_continue = False
+            o.break_reason = "STOP occurred"
 
         # Abort launcher if running.
         if self.launcher is not None and hasattr(self.launcher, "abort"):
@@ -703,6 +1079,11 @@ class HandsDaemon:
         grant = self._grants.pop(task_id, None)  # first, so nothing new of this task can start
         if grant is not None:
             grant.stop_event.set()
+        if self._active_instant_task_id == task_id:
+            self._active_instant_task_id = ""
+        for o in self._latest_obs.values():
+            o.can_continue = False
+            o.break_reason = "STOP occurred"
         self._revoke_exec_download(task_id)
         act_task = self._current_act_task
         if act_task is not None and not act_task.done() and self._current_act_task_id == task_id:
@@ -965,6 +1346,47 @@ class HandsDaemon:
         if self.link is not None:
             self.link.send({"t": "stop.ack", "re": req_id, "stopped": True})
 
+    async def _capture_and_register_obs(
+        self,
+        task_id: str,
+        *,
+        tab: str | None = None,
+        shot: bool = True,
+        max_elems: int = 150,
+    ) -> dict[str, Any]:
+        """Observe `tab` (or active tab), register its new `obs_id`, update console live view, and return the obs body."""
+        obs = await self.browser.observe(tab=tab, shot=shot, max_elems=max_elems)
+        grant = self._grants.get(task_id)
+        if grant is not None:
+            dl_since_fn = getattr(self.browser, "downloads_since", None)
+            if callable(dl_since_fn):
+                obs["downloads"] = dl_since_fn(grant.granted_at, limit=10)
+
+        obs_id = "o_" + secrets.token_hex(8)
+        tab_id = str(obs.get("tab") or tab or "T1")
+        self._latest_obs[tab_id] = _LatestObs(
+            obs_id=obs_id,
+            tab=tab_id,
+            url=str(obs.get("url") or ""),
+            ts=float(obs.get("ts") or time.time()),
+            used=False,
+            last_chain=-1,
+            can_continue=True,
+            break_reason="",
+        )
+
+        # Keep latest screenshot in memory for the local console's live view (never logged to disk).
+        shot_obj = obs.get("shot")
+        if isinstance(shot_obj, dict) and isinstance(shot_obj.get("b64"), str):
+            try:
+                self._last_screenshot = base64.b64decode(shot_obj["b64"])
+                self._last_screenshot_ts = time.time()
+            except ValueError:
+                pass
+
+        self._broadcast("obs", {"tab": tab_id, "url": _sanitize_url(str(obs.get("url") or "")), "ts": self._last_screenshot_ts})
+        return {"obs_id": obs_id, **obs}
+
     async def _handle_observe(self, frame: dict[str, Any]) -> None:
         req_id = str(frame.get("id") or "")
         task_id = str(frame.get("task") or "")
@@ -997,7 +1419,7 @@ class HandsDaemon:
             tab = None
 
         try:
-            obs = await self.browser.observe(tab=tab, shot=shot, max_elems=max_elems)
+            obs_body = await self._capture_and_register_obs(task_id, tab=tab, shot=shot, max_elems=max_elems)
         except Exception as exc:
             self._send_error(req_id, f"observe failed: {exc}")
             return
@@ -1006,40 +1428,16 @@ class HandsDaemon:
             self._send_error(req_id, "stopped", status="stopped")
             return
 
-        grant = self._grants.get(task_id)
-        if grant is not None:
-            dl_since_fn = getattr(self.browser, "downloads_since", None)
-            if callable(dl_since_fn):
-                obs["downloads"] = dl_since_fn(grant.granted_at, limit=10)
-
-        obs_id = "o_" + secrets.token_hex(8)
-        tab_id = str(obs.get("tab") or tab or "T1")
-        self._latest_obs[tab_id] = _LatestObs(
-            obs_id=obs_id,
-            tab=tab_id,
-            url=str(obs.get("url") or ""),
-            ts=float(obs.get("ts") or time.time()),
-            used=False,
-        )
-
-        # Keep latest screenshot in memory for the local console's live view (never logged to disk).
-        shot_obj = obs.get("shot")
-        if isinstance(shot_obj, dict) and isinstance(shot_obj.get("b64"), str):
-            try:
-                self._last_screenshot = base64.b64decode(shot_obj["b64"])
-                self._last_screenshot_ts = time.time()
-            except ValueError:
-                pass
-
         if self.link is not None:
-            self.link.send({"t": "obs", "re": req_id, "obs_id": obs_id, **obs})
-        self._broadcast("obs", {"tab": tab_id, "url": _sanitize_url(str(obs.get("url") or "")), "ts": self._last_screenshot_ts})
+            self.link.send({"t": "obs", "re": req_id, **obs_body})
 
     async def _handle_act(self, frame: dict[str, Any]) -> None:
         req_id = str(frame.get("id") or "")
         task_id = str(frame.get("task") or "")
         obs_id = str(frame.get("obs_id") or "")
         action = frame.get("action")
+        chain = frame.get("chain", 0)
+        observe_spec = frame.get("observe")
 
         # Fast-path idempotency cache hit: never re-execute a repeated request id.
         if req_id and req_id in self._result_cache:
@@ -1052,7 +1450,14 @@ class HandsDaemon:
                 self._send_result(req_id, self._result_cache[req_id])
                 return
 
-            result = await self._execute_act_locked(req_id, task_id, obs_id, action)
+            result = await self._execute_act_locked(
+                req_id,
+                task_id,
+                obs_id,
+                action,
+                chain=chain,
+                observe_spec=observe_spec,
+            )
             if req_id:
                 self._cache_result(req_id, result)
             self._send_result(req_id, result)
@@ -1099,32 +1504,114 @@ class HandsDaemon:
         task_id: str,
         obs_id: str,
         action: Any,
+        *,
+        chain: Any = 0,
+        observe_spec: Any = None,
     ) -> dict[str, Any]:
+        t_total0 = time.monotonic()
+        gap_ms = 0
+        check_ms = 0
+        approval_ms = 0
+        run_ms = 0
+        settle_ms = 0
+        observe_ms = 0
+
+        want_observe = isinstance(observe_spec, dict) or observe_spec is True
+        obs_shot = bool(observe_spec.get("shot", True)) if isinstance(observe_spec, dict) else True
+        obs_max_elems = int(observe_spec.get("max_elems", 150)) if isinstance(observe_spec, dict) else 150
+
+        async def _finish(
+            res: dict[str, Any],
+            log_entry: dict[str, Any] | None = None,
+            *,
+            broadcast_log: bool = False,
+        ) -> dict[str, Any]:
+            nonlocal observe_ms
+            if (
+                want_observe
+                and res.get("status") != "stopped"
+                and not self.state.stopped
+                and task_id in self._grants
+                and getattr(self.browser, "is_running", False)
+            ):
+                t_obs0 = time.monotonic()
+                try:
+                    obs_body = await self._capture_and_register_obs(
+                        task_id,
+                        tab=None,
+                        shot=obs_shot,
+                        max_elems=obs_max_elems,
+                    )
+                except Exception as exc:
+                    log.debug("observe inside act failed: %s", exc)
+                    obs_body = None
+                observe_ms = round((time.monotonic() - t_obs0) * 1000)
+                if obs_body is not None and not self.state.stopped and task_id in self._grants:
+                    res["obs"] = obs_body
+
+            clocks = {
+                "gap_ms": int(gap_ms),
+                "check_ms": int(check_ms),
+                "approval_ms": int(approval_ms),
+                "run_ms": int(run_ms),
+                "settle_ms": int(settle_ms),
+                "observe_ms": int(observe_ms),
+                "total_ms": round((time.monotonic() - t_total0) * 1000),
+            }
+            res["clocks"] = clocks
+            if log_entry is not None:
+                log_entry["clocks"] = clocks
+                self._log_action(log_entry)
+                if broadcast_log:
+                    self._broadcast("log", self._recent_logs[-1])
+            return res
+
+        # 0. Parse chain index (docs/SKYDIVE.md 3.5).
+        raw_chain = 0 if chain is None else chain
+        if isinstance(raw_chain, bool) or not isinstance(raw_chain, int) or raw_chain < 0:
+            msg = "chain broken: invalid chain index"
+            return await _finish(
+                {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg},
+                {"event": "act", "req_id": req_id, "task": task_id, "decision": "chain_broken", "status": "failed", "error": msg},
+            )
+        chain_idx = raw_chain
+
         # 1. STOP latch check.
         if self.state.stopped:
             res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
-            self._log_action({"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"})
-            return res
+            return await _finish(
+                res,
+                {"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"},
+            )
 
         # 2. Task grant check.
         grant = self._grants.get(task_id)
         if grant is None:
-            res = {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
-            self._log_action({"event": "act", "req_id": req_id, "task": task_id, "decision": "reject", "status": "failed", "error": "task not granted"})
-            return res
+            msg = "chain broken: task ended or not granted" if chain_idx >= 1 else "task not granted"
+            res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+            return await _finish(
+                res,
+                {"event": "act", "req_id": req_id, "task": task_id, "decision": "reject", "status": "failed", "error": msg},
+            )
 
         if not isinstance(action, dict) or not action.get("kind"):
-            return {"status": "failed", "detail": "invalid action", "changed": _empty_changed(), "error": "invalid action"}
+            msg = "invalid action"
+            return await _finish(
+                {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg},
+                {"event": "act", "req_id": req_id, "task": task_id, "decision": "invalid", "status": "failed", "error": msg},
+            )
 
         # 2.5. Ensure managed Chrome is running before checking obs_id or resolving targets.
         # If Chrome died and relaunches here, _latest_obs is cleared so any pre-relaunch obs_id
-        # fails step 3 with "stale observation".
+        # fails step 3 with "stale observation" (chain 0) or "chain broken: agent Chrome relaunched" (chain >= 1).
+        restarts_before_ensure = self._browser_restarts
         try:
             await self._ensure_browser()
         except _BrowserStartError as exc:
             msg = str(exc)
             res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
-            self._log_action(
+            return await _finish(
+                res,
                 {
                     "event": "act",
                     "req_id": req_id,
@@ -1133,22 +1620,27 @@ class HandsDaemon:
                     "decision": "browser_down",
                     "status": "failed",
                     "error": msg,
-                }
+                },
             )
-            return res
+        relaunched_now = self._browser_restarts != restarts_before_ensure
 
         if self.state.stopped:
             res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
-            self._log_action({"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"})
-            return res
+            return await _finish(
+                res,
+                {"event": "act", "req_id": req_id, "task": task_id, "decision": "stopped", "status": "stopped"},
+            )
         if task_id not in self._grants:
-            res = {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
-            self._log_action({"event": "act", "req_id": req_id, "task": task_id, "decision": "reject", "status": "failed", "error": "task not granted"})
-            return res
+            msg = "chain broken: task ended or not granted" if chain_idx >= 1 else "task not granted"
+            res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+            return await _finish(
+                res,
+                {"event": "act", "req_id": req_id, "task": task_id, "decision": "reject", "status": "failed", "error": msg},
+            )
 
         restarts_at_obs = self._browser_restarts
 
-        # 3. Observation freshness & one-act-per-observation check (SKYDIVE.md 3.4).
+        # 3. Observation freshness & chain check (SKYDIVE.md 3.4 & 3.5).
         kind = str(action.get("kind") or "")
         if kind in ("switch_tab", "close_tab", "new_tab"):
             target_tab = str(getattr(self.browser, "active_tab", None) or "")
@@ -1157,59 +1649,137 @@ class HandsDaemon:
         latest = self._latest_obs.get(target_tab) if target_tab else None
         if latest is None and not target_tab and len(self._latest_obs) == 1:
             latest = next(iter(self._latest_obs.values()))
-        if not obs_id or latest is None or latest.obs_id != obs_id or latest.used:
-            res = {
-                "status": "failed",
-                "detail": "stale observation",
-                "changed": _empty_changed(),
-                "error": "stale observation",
-            }
-            self._log_action(
+
+        if chain_idx > MAX_CHAIN_INDEX:
+            msg = f"chain broken: chain index {chain_idx} exceeds limit (max {MAX_CHAIN_INDEX})"
+            return await _finish(
+                {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg},
                 {
                     "event": "act",
                     "req_id": req_id,
                     "task": task_id,
                     "action": _sanitize_action(action),
-                    "decision": "stale_obs",
+                    "chain": chain_idx,
+                    "decision": "chain_broken",
                     "status": "failed",
-                }
+                    "error": msg,
+                },
             )
-            return res
 
-        # Consume this observation atomically so a second act cannot reuse it.
-        latest.used = True
+        if chain_idx == 0:
+            if not obs_id or latest is None or latest.obs_id != obs_id or latest.used:
+                res = {
+                    "status": "failed",
+                    "detail": "stale observation",
+                    "changed": _empty_changed(),
+                    "error": "stale observation",
+                }
+                return await _finish(
+                    res,
+                    {
+                        "event": "act",
+                        "req_id": req_id,
+                        "task": task_id,
+                        "action": _sanitize_action(action),
+                        "decision": "stale_obs",
+                        "status": "failed",
+                    },
+                )
+            # Consume this observation atomically; chain may continue only if this act finishes cleanly.
+            latest.used = True
+            latest.last_chain = 0
+            latest.can_continue = False
+            latest.break_reason = "previous action did not complete"
+        else:
+            why_broken = ""
+            if relaunched_now:
+                why_broken = "agent Chrome relaunched"
+            elif not obs_id:
+                why_broken = "missing obs_id"
+            elif latest is None:
+                # Check if obs_id belonged to a previous tab before a new_tab/switch_tab changed active_tab.
+                other = next((o for o in self._latest_obs.values() if o.obs_id == obs_id), None)
+                if other is not None and other.break_reason:
+                    why_broken = other.break_reason
+                elif self._browser_restarts > 0:
+                    why_broken = "agent Chrome relaunched"
+                else:
+                    why_broken = "observation is no longer current"
+            elif latest.obs_id != obs_id:
+                why_broken = "a newer observation replaced this one"
+            elif latest.last_chain < 0:
+                why_broken = f"expected chain 0, got {chain_idx}"
+            elif chain_idx != latest.last_chain + 1:
+                why_broken = f"expected chain {latest.last_chain + 1}, got {chain_idx}"
+            elif not latest.can_continue:
+                why_broken = latest.break_reason or "previous action ended the chain"
 
-        # 4. Resolve target in live browser.
+            if why_broken:
+                msg = f"chain broken: {why_broken}"
+                return await _finish(
+                    {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg},
+                    {
+                        "event": "act",
+                        "req_id": req_id,
+                        "task": task_id,
+                        "action": _sanitize_action(action),
+                        "chain": chain_idx,
+                        "decision": "chain_broken",
+                        "status": "failed",
+                        "error": msg,
+                    },
+                )
+            latest.last_chain = chain_idx
+            latest.can_continue = False
+            latest.break_reason = "previous action did not complete"
+
+        # 4. Resolve target in live browser + 5. Classify action with policy.
+        t_chk0 = time.monotonic()
         try:
             resolved = await self.browser.resolve(action)
         except Exception as exc:
-            return {
-                "status": "failed",
-                "detail": f"resolve failed: {exc}",
-                "changed": _empty_changed(),
-                "error": str(exc),
-            }
+            check_ms += round((time.monotonic() - t_chk0) * 1000)
+            latest.break_reason = "previous action failed to resolve"
+            return await _finish(
+                {
+                    "status": "failed",
+                    "detail": f"resolve failed: {exc}",
+                    "changed": _empty_changed(),
+                    "error": str(exc),
+                },
+                {
+                    "event": "act",
+                    "req_id": req_id,
+                    "task": task_id,
+                    "action": _sanitize_action(action),
+                    "decision": "error",
+                    "status": "failed",
+                    "error": str(exc),
+                },
+            )
 
-        # 5. Classify action with policy.
         decision = self.policy.classify(
             action,
             resolved,
             grant.policy_ctx,
             allow_origins=self._allow_origins,
         )
+        check_ms += round((time.monotonic() - t_chk0) * 1000)
 
         safe_action = _sanitize_action(action, resolved)
         page_url = _sanitize_url(str(resolved.get("url") or ""))
 
         if decision.kind == "block":
             status = "stopped" if self.state.stopped else "blocked"
+            latest.break_reason = f"previous action was {status}"
             res = {
                 "status": status,
                 "detail": decision.reason,
                 "changed": _empty_changed(),
                 "error": decision.reason,
             }
-            self._log_action(
+            return await _finish(
+                res,
                 {
                     "event": "act",
                     "req_id": req_id,
@@ -1219,10 +1789,9 @@ class HandsDaemon:
                     "decision": "block",
                     "reason": decision.reason,
                     "status": status,
-                }
+                },
+                broadcast_log=True,
             )
-            self._broadcast("log", self._recent_logs[-1])
-            return res
 
         # 6. Local approval flow when decision == "ask".
         approved_exec_download = False
@@ -1253,12 +1822,14 @@ class HandsDaemon:
             self._broadcast("approval.ask", approval_obj)
             self._broadcast("state", self.public_state())
 
+            t_ap0 = time.monotonic()
             try:
                 outcome = await asyncio.wait_for(pending.future, timeout=self.approval_timeout_s)
             except TimeoutError:
                 outcome = "expired"
             finally:
                 self._pending_approvals.pop(ap_id, None)
+            approval_ms += round((time.monotonic() - t_ap0) * 1000)
 
             done_decision = "deny" if outcome == "stopped" else outcome
             if self.link is not None:
@@ -1267,8 +1838,10 @@ class HandsDaemon:
             self._broadcast("state", self.public_state())
 
             if outcome == "stopped" or self.state.stopped:
+                latest.break_reason = "STOP is active"
                 res = {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
-                self._log_action(
+                return await _finish(
+                    res,
                     {
                         "event": "act",
                         "req_id": req_id,
@@ -1279,18 +1852,19 @@ class HandsDaemon:
                         "approval": "stopped",
                         "reason": decision.reason,
                         "status": "stopped",
-                    }
+                    },
                 )
-                return res
 
             if outcome == "deny":
+                latest.break_reason = "previous action was denied"
                 res = {
                     "status": "denied",
                     "detail": f"denied by user ({decision.reason})",
                     "changed": _empty_changed(),
                     "error": "denied",
                 }
-                self._log_action(
+                return await _finish(
+                    res,
                     {
                         "event": "act",
                         "req_id": req_id,
@@ -1301,19 +1875,20 @@ class HandsDaemon:
                         "approval": "deny",
                         "reason": decision.reason,
                         "status": "denied",
-                    }
+                    },
+                    broadcast_log=True,
                 )
-                self._broadcast("log", self._recent_logs[-1])
-                return res
 
             if outcome != "approve":
+                latest.break_reason = "previous action approval expired"
                 res = {
                     "status": "denied",
                     "detail": "no answer",
                     "changed": _empty_changed(),
                     "error": "no answer",
                 }
-                self._log_action(
+                return await _finish(
+                    res,
                     {
                         "event": "act",
                         "req_id": req_id,
@@ -1324,47 +1899,60 @@ class HandsDaemon:
                         "approval": "expired",
                         "reason": decision.reason,
                         "status": "denied",
-                    }
+                    },
+                    broadcast_log=True,
                 )
-                self._broadcast("log", self._recent_logs[-1])
-                return res
 
-            # Wait for any remaining per-task minimum gap before re-resolving so the re-resolve stays fresh.
-            if not await self._wait_action_gap(grant):
-                detail = "STOP is active" if self.state.stopped else "stopped"
-                res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
-                self._log_action(
-                    {
-                        "event": "act",
-                        "req_id": req_id,
-                        "task": task_id,
-                        "url": page_url,
-                        "action": safe_action,
-                        "decision": "stopped",
-                        "status": "stopped",
-                    }
-                )
-                return res
+            # Wait for any remaining per-task minimum gap before re-resolving (skipped for chained actions k >= 1).
+            if chain_idx == 0:
+                t_gap0 = time.monotonic()
+                gap_ok = await self._wait_action_gap(grant)
+                gap_ms += round((time.monotonic() - t_gap0) * 1000)
+                if not gap_ok:
+                    detail = "STOP is active" if self.state.stopped else "stopped"
+                    res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
+                    return await _finish(
+                        res,
+                        {
+                            "event": "act",
+                            "req_id": req_id,
+                            "task": task_id,
+                            "url": page_url,
+                            "action": safe_action,
+                            "decision": "stopped",
+                            "status": "stopped",
+                        },
+                    )
 
             # Re-resolve right before executing the approved action (SKYDIVE.md 5.2).
+            t_rechk0 = time.monotonic()
             try:
                 await self._ensure_browser()
             except _BrowserStartError as exc:
+                check_ms += round((time.monotonic() - t_rechk0) * 1000)
                 msg = str(exc)
-                return {
-                    "status": "failed",
-                    "detail": msg,
-                    "changed": _empty_changed(),
-                    "error": msg,
-                }
+                return await _finish(
+                    {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg},
+                    {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "browser_down", "status": "failed", "error": msg},
+                )
             if self.state.stopped:
-                return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+                check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                return await _finish(
+                    {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"},
+                    {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "stopped", "status": "stopped"},
+                )
             if task_id not in self._grants:
-                return {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
+                check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                return await _finish(
+                    {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"},
+                    {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "reject", "status": "failed", "error": "task not granted"},
+                )
             if self._browser_restarts != restarts_at_obs:
+                check_ms += round((time.monotonic() - t_rechk0) * 1000)
                 msg = "the page changed after approval"
                 res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
-                self._log_action(
+                return await _finish(
+                    res,
                     {
                         "event": "act",
                         "req_id": req_id,
@@ -1375,24 +1963,29 @@ class HandsDaemon:
                         "approval": "invalidated_page_changed",
                         "reason": decision.reason,
                         "status": "failed",
-                    }
+                    },
+                    broadcast_log=True,
                 )
-                self._broadcast("log", self._recent_logs[-1])
-                return res
             try:
                 resolved_after = await self.browser.resolve(action)
             except Exception as exc:
-                return {
-                    "status": "failed",
-                    "detail": f"resolve after approval failed: {exc}",
-                    "changed": _empty_changed(),
-                    "error": str(exc),
-                }
+                check_ms += round((time.monotonic() - t_rechk0) * 1000)
+                return await _finish(
+                    {
+                        "status": "failed",
+                        "detail": f"resolve after approval failed: {exc}",
+                        "changed": _empty_changed(),
+                        "error": str(exc),
+                    },
+                    {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "error", "status": "failed", "error": str(exc)},
+                )
+            check_ms += round((time.monotonic() - t_rechk0) * 1000)
             after_ident = _target_identity(resolved_after)
             if after_ident != before_ident:
                 msg = "the page changed after approval"
                 res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
-                self._log_action(
+                return await _finish(
+                    res,
                     {
                         "event": "act",
                         "req_id": req_id,
@@ -1403,62 +1996,95 @@ class HandsDaemon:
                         "approval": "invalidated_page_changed",
                         "reason": decision.reason,
                         "status": "failed",
-                    }
+                    },
+                    broadcast_log=True,
                 )
-                self._broadcast("log", self._recent_logs[-1])
-                return res
 
             if decision.reason.startswith("executable download"):
                 approved_exec_download = True
 
-        # 7. Execute action in browser (enforcing per-task minimum gap; cancellation-safe for STOP).
-        if not await self._wait_action_gap(grant):
-            detail = "STOP is active" if self.state.stopped else "stopped"
-            res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
-            self._log_action(
-                {
-                    "event": "act",
-                    "req_id": req_id,
-                    "task": task_id,
-                    "url": page_url,
-                    "action": safe_action,
-                    "decision": "stopped",
-                    "status": "stopped",
-                }
-            )
-            return res
+        # 7. Execute action in browser (enforcing per-task minimum gap for chain == 0; skipped for k >= 1).
+        if chain_idx == 0:
+            t_gap0 = time.monotonic()
+            gap_ok = await self._wait_action_gap(grant)
+            gap_ms += round((time.monotonic() - t_gap0) * 1000)
+            if not gap_ok:
+                detail = "STOP is active" if self.state.stopped else "stopped"
+                res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
+                return await _finish(
+                    res,
+                    {
+                        "event": "act",
+                        "req_id": req_id,
+                        "task": task_id,
+                        "url": page_url,
+                        "action": safe_action,
+                        "decision": "stopped",
+                        "status": "stopped",
+                    },
+                )
+        else:
+            if self.state.stopped or task_id not in self._grants or grant.stop_event.is_set():
+                detail = "STOP is active" if self.state.stopped else "stopped"
+                res = {"status": "stopped", "detail": detail, "changed": _empty_changed(), "error": "stopped"}
+                return await _finish(
+                    res,
+                    {
+                        "event": "act",
+                        "req_id": req_id,
+                        "task": task_id,
+                        "url": page_url,
+                        "action": safe_action,
+                        "decision": "stopped",
+                        "status": "stopped",
+                    },
+                )
 
         if self.state.stopped:
-            return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+            return await _finish(
+                {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"},
+                {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "stopped", "status": "stopped"},
+            )
 
         try:
             await self._ensure_browser()
         except _BrowserStartError as exc:
             msg = str(exc)
-            return {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+            return await _finish(
+                {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg},
+                {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "browser_down", "status": "failed", "error": msg},
+            )
         if self.state.stopped:
-            return {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"}
+            return await _finish(
+                {"status": "stopped", "detail": "STOP is active", "changed": _empty_changed(), "error": "stopped"},
+                {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "stopped", "status": "stopped"},
+            )
         if task_id not in self._grants:
-            return {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"}
+            return await _finish(
+                {"status": "failed", "detail": "task not granted", "changed": _empty_changed(), "error": "task not granted"},
+                {"event": "act", "req_id": req_id, "task": task_id, "url": page_url, "action": safe_action, "decision": "reject", "status": "failed", "error": "task not granted"},
+            )
         if self._browser_restarts != restarts_at_obs:
-            res = {"status": "failed", "detail": "stale observation", "changed": _empty_changed(), "error": "stale observation"}
-            self._log_action(
+            msg = "chain broken: agent Chrome relaunched" if chain_idx >= 1 else "stale observation"
+            res = {"status": "failed", "detail": msg, "changed": _empty_changed(), "error": msg}
+            return await _finish(
+                res,
                 {
                     "event": "act",
                     "req_id": req_id,
                     "task": task_id,
                     "action": safe_action,
-                    "decision": "stale_obs",
+                    "decision": "chain_broken" if chain_idx >= 1 else "stale_obs",
                     "status": "failed",
-                }
+                },
             )
-            return res
 
         if approved_exec_download:
             allow_fn = getattr(self.browser, "allow_executable_download", None)
             if callable(allow_fn):
                 allow_fn(task_id, seconds=30.0)
 
+        t_run0 = time.monotonic()
         act_task = asyncio.create_task(self.browser.act(action), name=f"browser-act-{req_id}")
         self._current_act_task = act_task
         self._current_act_task_id = task_id
@@ -1496,11 +2122,37 @@ class HandsDaemon:
                 self._current_act_task = None
                 self._current_act_task_id = ""
             grant.last_action_ended_at = time.monotonic()
+        act_elapsed_ms = round((time.monotonic() - t_run0) * 1000)
+        settle_ms = int(res.get("settle_ms") or 0)
+        run_ms = max(0, act_elapsed_ms - settle_ms)
+
+        # Update chain continuation eligibility (docs/SKYDIVE.md 3.5).
+        changed = res.get("changed") if isinstance(res.get("changed"), dict) else {}
+        if res.get("status") != "done":
+            latest.can_continue = False
+            latest.break_reason = f"previous action returned {res.get('status') or 'failed'}"
+        elif changed.get("url"):
+            latest.can_continue = False
+            latest.break_reason = "previous action changed the URL"
+        elif changed.get("new_tab"):
+            latest.can_continue = False
+            latest.break_reason = "previous action opened a new tab"
+        elif changed.get("dialog"):
+            latest.can_continue = False
+            latest.break_reason = "previous action opened a dialog"
+        elif kind in ("switch_tab", "close_tab"):
+            latest.can_continue = False
+            latest.break_reason = "previous action changed tabs"
+        elif self._browser_restarts != restarts_at_obs:
+            latest.can_continue = False
+            latest.break_reason = "agent Chrome relaunched"
+        else:
+            latest.can_continue = True
+            latest.break_reason = ""
 
         # Update per-task policy context counters and sensitive-domain visits.
         grant.policy_ctx.record_action(_action_signature(action))
         if res.get("status") == "done":
-            kind = str(action.get("kind") or "")
             if kind in ("navigate", "new_tab"):
                 nav_url = str(action.get("url") or "")
                 sens = self.policy.match_sensitive_domain(nav_url)
@@ -1529,6 +2181,7 @@ class HandsDaemon:
             "task": task_id,
             "url": page_url,
             "action": safe_action,
+            "chain": chain_idx,
             "decision": decision.kind,
             "reason": decision.reason,
             "status": res.get("status"),
@@ -1537,9 +2190,7 @@ class HandsDaemon:
         }
         if "settle_ms" in res:
             act_log["settle_ms"] = res["settle_ms"]
-        self._log_action(act_log)
-        self._broadcast("log", self._recent_logs[-1])
-        return res
+        return await _finish(res, act_log, broadcast_log=True)
 
     # ------------------------------------------------------------------ wire replies & logging
 
@@ -1552,16 +2203,19 @@ class HandsDaemon:
     def _send_result(self, req_id: str, result: dict[str, Any]) -> None:
         if self.link is None:
             return
-        self.link.send(
-            {
-                "t": "result",
-                "re": req_id,
-                "status": result.get("status", "failed"),
-                "detail": result.get("detail", ""),
-                "changed": result.get("changed") or _empty_changed(),
-                "error": result.get("error", ""),
-            }
-        )
+        frame: dict[str, Any] = {
+            "t": "result",
+            "re": req_id,
+            "status": result.get("status", "failed"),
+            "detail": result.get("detail", ""),
+            "changed": result.get("changed") or _empty_changed(),
+            "error": result.get("error", ""),
+        }
+        if "clocks" in result:
+            frame["clocks"] = result["clocks"]
+        if "obs" in result:
+            frame["obs"] = result["obs"]
+        self.link.send(frame)
 
     def _send_error(self, req_id: str, error: str, *, status: str | None = None) -> None:
         if self.link is None:
@@ -1574,6 +2228,7 @@ class HandsDaemon:
     def _log_action(self, record: dict[str, Any]) -> None:
         entry = {"ts": round(time.time(), 3), **record}
         # Guarantee no screenshot blob ever hits disk.
+        entry.pop("obs", None)
         entry.pop("shot", None)
         entry.pop("b64", None)
         self._recent_logs.append(entry)

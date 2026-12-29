@@ -35,10 +35,19 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x1
 DEFAULT_CONSOLE_PORT = 47900
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_DOWNLOAD_MAX_MB = 1024
-DEFAULT_SETTLE_QUIET_S = 0.6
-DEFAULT_SETTLE_CAP_S = 4.0
-DEFAULT_MIN_ACTION_GAP_S = 1.2
+DEFAULT_PACE = "fast"
+PACE_PRESETS: dict[str, tuple[float, float, float]] = {
+    "fast": (0.2, 1.5, 0.15),
+    "careful": (0.6, 4.0, 1.2),
+}
+DEFAULT_SETTLE_QUIET_S, DEFAULT_SETTLE_CAP_S, DEFAULT_MIN_ACTION_GAP_S = PACE_PRESETS[DEFAULT_PACE]
 MAX_USED_CLIENT_IDS = 500
+
+
+def pace_defaults(pace: str) -> tuple[float, float, float]:
+    """Return `(settle_quiet_s, settle_cap_s, min_action_gap_s)` for a pace preset."""
+    key = str(pace or DEFAULT_PACE).strip().lower()
+    return PACE_PRESETS.get(key, PACE_PRESETS[DEFAULT_PACE])
 
 
 def default_config_dir() -> Path:
@@ -219,9 +228,21 @@ class HandsConfig:
     kaggle_notebook_url: str = ""
     show_actions: bool = True
     download_max_mb: int | float = DEFAULT_DOWNLOAD_MAX_MB
-    settle_quiet_s: float = DEFAULT_SETTLE_QUIET_S
-    settle_cap_s: float = DEFAULT_SETTLE_CAP_S
-    min_action_gap_s: float = DEFAULT_MIN_ACTION_GAP_S
+    pace: str = DEFAULT_PACE
+    settle_quiet_s: float | None = None
+    settle_cap_s: float | None = None
+    min_action_gap_s: float | None = None
+
+    def __post_init__(self) -> None:
+        p = str(self.pace or DEFAULT_PACE).strip().lower()
+        self.pace = p if p in PACE_PRESETS else DEFAULT_PACE
+        pq, pc, pg = PACE_PRESETS[self.pace]
+        if self.settle_quiet_s is None:
+            self.settle_quiet_s = pq
+        if self.settle_cap_s is None:
+            self.settle_cap_s = pc
+        if self.min_action_gap_s is None:
+            self.min_action_gap_s = pg
 
     @property
     def config_path(self) -> Path:
@@ -263,7 +284,8 @@ class HandsConfig:
         self.key_stored = protect_secret(key_hex.strip().lower())
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        pq, pc, pg = PACE_PRESETS[self.pace]
+        out: dict[str, Any] = {
             "key": self.key_stored,
             "ntfy_server": self.ntfy_server,
             "hub_url_override": self.hub_url_override,
@@ -275,10 +297,15 @@ class HandsConfig:
             "kaggle_notebook_url": self.kaggle_notebook_url,
             "show_actions": self.show_actions,
             "download_max_mb": self.download_max_mb,
-            "settle_quiet_s": self.settle_quiet_s,
-            "settle_cap_s": self.settle_cap_s,
-            "min_action_gap_s": self.min_action_gap_s,
+            "pace": self.pace,
         }
+        if self.settle_quiet_s != pq:
+            out["settle_quiet_s"] = self.settle_quiet_s
+        if self.settle_cap_s != pc:
+            out["settle_cap_s"] = self.settle_cap_s
+        if self.min_action_gap_s != pg:
+            out["min_action_gap_s"] = self.min_action_gap_s
+        return out
 
     def save(self) -> None:
         if not self.console_token:
@@ -324,6 +351,10 @@ class HandsConfig:
             dl_max_f = float(DEFAULT_DOWNLOAD_MAX_MB)
         download_max_mb: int | float = int(dl_max_f) if dl_max_f.is_integer() else dl_max_f
 
+        raw_pace = str(raw.get("pace") or DEFAULT_PACE).strip().lower()
+        pace = raw_pace if raw_pace in PACE_PRESETS else DEFAULT_PACE
+        pq, pc, pg = PACE_PRESETS[pace]
+
         cfg = cls(
             config_dir=cdir,
             data_dir=ddir,
@@ -338,9 +369,10 @@ class HandsConfig:
             kaggle_notebook_url=str(raw.get("kaggle_notebook_url") or "").strip(),
             show_actions=bool(raw.get("show_actions", True)),
             download_max_mb=download_max_mb,
-            settle_quiet_s=_parse_nonneg_float(raw.get("settle_quiet_s"), DEFAULT_SETTLE_QUIET_S),
-            settle_cap_s=_parse_nonneg_float(raw.get("settle_cap_s"), DEFAULT_SETTLE_CAP_S),
-            min_action_gap_s=_parse_nonneg_float(raw.get("min_action_gap_s"), DEFAULT_MIN_ACTION_GAP_S),
+            pace=pace,
+            settle_quiet_s=_parse_nonneg_float(raw.get("settle_quiet_s"), pq),
+            settle_cap_s=_parse_nonneg_float(raw.get("settle_cap_s"), pc),
+            min_action_gap_s=_parse_nonneg_float(raw.get("min_action_gap_s"), pg),
         )
         if create and need_save:
             cfg.save()

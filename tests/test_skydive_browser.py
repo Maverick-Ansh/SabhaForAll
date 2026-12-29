@@ -1115,7 +1115,7 @@ def test_window_vs_headless_device_metrics_and_pixel_hash_no_clip_scale(tmp_path
             shots = [p for m, p in sess.sent if m == "Page.captureScreenshot"]
             assert len(shots) == 1
             assert "clip" not in shots[0]
-            assert shots[0] == {"format": "jpeg", "quality": 30, "fromSurface": True}
+            assert shots[0] == {"format": "jpeg", "quality": 70, "fromSurface": True}
 
         await b_win.close()
         await b_hl.close()
@@ -2182,31 +2182,59 @@ def test_hands_side_scroll_capped_at_two_screens(tmp_path: Path):
 def test_pace_config_defaults_and_persistence(tmp_path: Path):
     from sabha.skydive.hands.config import HandsConfig
 
+    # Default pace is "fast".
     cfg = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=True)
-    assert cfg.settle_quiet_s == pytest.approx(0.6)
-    assert cfg.settle_cap_s == pytest.approx(4.0)
-    assert cfg.min_action_gap_s == pytest.approx(1.2)
+    assert cfg.pace == "fast"
+    assert cfg.settle_quiet_s == pytest.approx(0.2)
+    assert cfg.settle_cap_s == pytest.approx(1.5)
+    assert cfg.min_action_gap_s == pytest.approx(0.15)
 
-    cfg.settle_quiet_s = 0.0
-    cfg.settle_cap_s = 2.5
-    cfg.min_action_gap_s = 0.75
-    cfg.save()
+    # Careful preset applies the careful table values.
+    raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+    raw["pace"] = "careful"
+    cfg.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    careful = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=False)
+    assert careful.pace == "careful"
+    assert careful.settle_quiet_s == pytest.approx(0.6)
+    assert careful.settle_cap_s == pytest.approx(4.0)
+    assert careful.min_action_gap_s == pytest.approx(1.2)
+
+    # Explicit overrides win over the preset and persist across save/load.
+    careful.settle_quiet_s = 0.0
+    careful.settle_cap_s = 2.5
+    careful.min_action_gap_s = 0.75
+    careful.save()
 
     reloaded = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=False)
+    assert reloaded.pace == "careful"
     assert reloaded.settle_quiet_s == pytest.approx(0.0)
     assert reloaded.settle_cap_s == pytest.approx(2.5)
     assert reloaded.min_action_gap_s == pytest.approx(0.75)
 
-    # Negative values fall back to defaults.
-    raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+    # Negative values fall back to the active preset ("careful" here).
+    raw = json.loads(careful.config_path.read_text(encoding="utf-8"))
     raw["settle_quiet_s"] = -1.0
     raw["settle_cap_s"] = -2.0
     raw["min_action_gap_s"] = -0.5
-    cfg.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    careful.config_path.write_text(json.dumps(raw), encoding="utf-8")
     reloaded2 = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=False)
+    assert reloaded2.pace == "careful"
     assert reloaded2.settle_quiet_s == pytest.approx(0.6)
     assert reloaded2.settle_cap_s == pytest.approx(4.0)
     assert reloaded2.min_action_gap_s == pytest.approx(1.2)
+
+    # Unknown pace falls back to "fast", and explicit overrides still win.
+    raw = json.loads(careful.config_path.read_text(encoding="utf-8"))
+    raw["pace"] = "turbo"
+    raw["settle_quiet_s"] = 0.35
+    raw.pop("settle_cap_s", None)
+    raw.pop("min_action_gap_s", None)
+    careful.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded3 = HandsConfig.load(config_dir=tmp_path / "cfg", data_dir=tmp_path / "data", create=False)
+    assert reloaded3.pace == "fast"
+    assert reloaded3.settle_quiet_s == pytest.approx(0.35)
+    assert reloaded3.settle_cap_s == pytest.approx(1.5)
+    assert reloaded3.min_action_gap_s == pytest.approx(0.15)
 
 
 def test_fetch_guard_google_account_main_frame_vs_subframe_and_gmail(tmp_path: Path):
@@ -2325,3 +2353,171 @@ def test_window_screenshot_is_scaled_from_device_pixels_to_css_size():
     assert _fit_jpeg_b64(same, 1280, 665) == same
     # Not an image: unchanged, never an error.
     assert _fit_jpeg_b64("bm90IGFuIGltYWdl", 1280, 665) == "bm90IGFuIGltYWdl"
+
+
+def test_cut_redundant_screenshots_and_observer_meta_roundtrip(tmp_path: Path):
+    """Verify: 0 pre-act screenshots, 0 post-act screenshots when DOM/URL changed,
+    truthful changed.pixels when only pixels change, and 0 extra meta eval when observer returns url/title."""
+    async def run() -> None:
+        b, _cdp, sess = await _make_fake_browser(tmp_path, mode="headless", show_actions=False)
+        try:
+            mut_count = {"n": 0}
+            shot_data = {"b64": "AAAA"}
+            orig_send = sess.send
+
+            async def _patched_send(method: str, params=None, timeout=15.0):
+                sess.sent.append((method, params or {}))
+                if method == "Page.captureScreenshot":
+                    return {"data": shot_data["b64"]}
+                if method == "Runtime.evaluate":
+                    expr = (params or {}).get("expression", "")
+                    if "window.__skydive.observe(" in expr:
+                        return {
+                            "result": {
+                                "value": {
+                                    "url": "https://example.com/app",
+                                    "title": "App Title",
+                                    "viewport": {"w": sess.viewport[0], "h": sess.viewport[1]},
+                                    "elements": [
+                                        {"id": 1, "tag": "button", "role": "button", "name": "Go", "box": [10, 10, 80, 30]},
+                                    ],
+                                    "frames": [],
+                                }
+                            }
+                        }
+                    if "window.__skydive.mutationCount()" in expr:
+                        return {"result": {"value": mut_count["n"]}}
+                    if "window.__skydive.describe(1)" in expr:
+                        return {"result": {"value": {"id": 1, "tag": "button", "role": "button", "name": "Go", "visible": True}}}
+                    if "window.__skydive.scrollIntoViewIfNeeded(1)" in expr:
+                        return {"result": {"value": [10, 10, 80, 30]}}
+                    if "window.__skydive.elementAt(" in expr:
+                        return {"result": {"value": {"id": 1, "tag": "button", "role": "button", "name": "Go"}}}
+                if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased":
+                    # Simulate a click that mutates the DOM.
+                    mut_count["n"] += 1
+                # Delegate to original handler without duplicating sess.sent entry.
+                sess.sent.pop()
+                return await orig_send(method, params, timeout=timeout)
+
+            sess.send = _patched_send  # type: ignore[method-assign]
+
+            # 1. observe(shot=True) uses url/title directly from observer.js (no extra location.href eval)
+            #    and captures exactly 1 screenshot.
+            sess.sent.clear()
+            obs = await b.observe(shot=True)
+            assert obs["url"] == "https://example.com/app"
+            assert obs["title"] == "App Title"
+            shots = [p for m, p in sess.sent if m == "Page.captureScreenshot"]
+            assert len(shots) == 1
+            meta_evals = [
+                p for m, p in sess.sent
+                if m == "Runtime.evaluate" and "location.href" in str(p.get("expression", ""))
+            ]
+            assert meta_evals == [], f"expected 0 extra meta evals, got {meta_evals}"
+
+            # 2. click that mutates DOM: 0 screenshots during act() (no pre-act, no post-act).
+            sess.sent.clear()
+            res_click = await b.act({"kind": "click", "id": 1})
+            assert res_click["status"] == "done"
+            assert res_click["changed"]["dom"] is True
+            assert res_click["changed"]["pixels"] is False
+            shots_during_click = [p for m, p in sess.sent if m == "Page.captureScreenshot"]
+            assert shots_during_click == [], f"expected 0 screenshots on DOM-changing click, got {shots_during_click}"
+
+            # 3. observe(shot=True), then scroll with NO DOM change and IDENTICAL image:
+            #    0 pre-act screenshots, 1 post-act pixel hash -> changed.pixels == False.
+            await b.observe(shot=True)
+            sess.sent.clear()
+            res_scroll_same = await b.act({"kind": "scroll", "direction": "down", "amount": 0.5})
+            assert res_scroll_same["status"] == "done"
+            assert res_scroll_same["changed"]["dom"] is False
+            assert res_scroll_same["changed"]["pixels"] is False
+            shots_scroll_1 = [p for m, p in sess.sent if m == "Page.captureScreenshot"]
+            assert len(shots_scroll_1) == 1
+            assert shots_scroll_1[0]["quality"] == 70
+
+            # 4. scroll with NO DOM change and DIFFERENT image bytes:
+            #    0 pre-act screenshots, 1 post-act pixel hash -> changed.pixels == True.
+            shot_data["b64"] = "BBBB"
+            sess.sent.clear()
+            res_scroll_diff = await b.act({"kind": "scroll", "direction": "down", "amount": 0.5})
+            assert res_scroll_diff["status"] == "done"
+            assert res_scroll_diff["changed"]["dom"] is False
+            assert res_scroll_diff["changed"]["pixels"] is True
+            shots_scroll_2 = [p for m, p in sess.sent if m == "Page.captureScreenshot"]
+            assert len(shots_scroll_2) == 1
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_fast_settle_returns_promptly_once_quiet(tmp_path: Path):
+    import time
+
+    async def run() -> None:
+        # AgentBrowser defaults match the "fast" preset (0.2s quiet, 1.5s cap).
+        default_b = AgentBrowser(profile_dir=tmp_path / "defaults", mode="headless")
+        assert default_b.settle_quiet_s == pytest.approx(0.2)
+        assert default_b.settle_cap_s == pytest.approx(1.5)
+
+        b, _cdp, _sess = await _make_fake_browser(tmp_path, mode="headless", show_actions=False)
+        try:
+            b.settle_quiet_s = 0.2
+            b.settle_cap_s = 1.5
+            tab = await b._get_tab("T1")
+            t0 = time.monotonic()
+            settle_ms = await b._wait_for_settle(tab)
+            elapsed = time.monotonic() - t0
+            assert settle_ms >= 150
+            assert elapsed < 0.65, f"fast settle took too long on quiet page: {elapsed:.3f}s"
+
+            # Explicit shorter override returns even faster.
+            b.settle_quiet_s = 0.05
+            t1 = time.monotonic()
+            settle_ms2 = await b._wait_for_settle(tab)
+            elapsed2 = time.monotonic() - t1
+            assert settle_ms2 >= 35
+            assert elapsed2 < 0.35, f"overridden settle took too long: {elapsed2:.3f}s"
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_chained_action_after_a_dom_change_still_checks_pixels(tmp_path: Path):
+    """The pre-action pixel hash is reused only when one exists: after an action that changed the DOM (which
+    clears it), the next action takes its own, so a scroll chained after typing still reports changed.pixels."""
+    from sabha.skydive.hands.browser import AgentBrowser, _TabState
+
+    browser = AgentBrowser(profile_dir=tmp_path / "agent")
+    tab = _TabState(id="T1", target_id="t1")
+    shots: list[int] = []
+
+    async def fake_eval(t, expr, timeout=3.0):
+        return {"url": "https://example.com/", "title": "x", "sx": 0, "sy": 0}
+
+    async def fake_observer(t, call, timeout=3.0):
+        return 7  # the DOM does not change
+
+    async def fake_pixel_hash(t, sx=0.0, sy=0.0):
+        shots.append(1)
+        h = f"h{len(shots)}"  # every screenshot differs: the page scrolled
+        t.last_pixel_hash = h
+        return h
+
+    browser._eval_json = fake_eval
+    browser._call_observer = fake_observer
+    browser._pixel_hash = fake_pixel_hash
+
+    async def main():
+        tab.last_pixel_hash = None  # cleared by the previous (DOM-changing) action
+        before = await browser._snapshot_state(tab)
+        assert before["pixels"] == "h1" and len(shots) == 1  # no hash to reuse: one screenshot taken
+        changed = await browser._diff_state(tab, before)
+        assert changed["pixels"] is True and changed["dom"] is False
+        again = await browser._snapshot_state(tab)
+        assert again["pixels"] == "h2" and len(shots) == 2  # reused the post-action hash, no new screenshot
+
+    asyncio.run(main())

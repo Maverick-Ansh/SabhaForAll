@@ -634,6 +634,8 @@
     );
 
     return {
+      url: String(location.href || ""),
+      title: String(document.title || ""),
       elements,
       viewport: {
         w: vw,
@@ -932,7 +934,7 @@
       wrap.style.pointerEvents = "none";
       wrap.style.willChange = "transform";
       wrap.style.transform = "translate3d(0px, 0px, 0)";
-      wrap.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+      wrap.style.transition = "transform 80ms cubic-bezier(0.22, 1, 0.36, 1)";
 
       const svgNS = "http://www.w3.org/2000/svg";
       const svg = document.createElementNS(svgNS, "svg");
@@ -1023,7 +1025,7 @@
         cursorHost.style.display = "block";
         void cursorWrap.offsetWidth;
       }
-      cursorWrap.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+      cursorWrap.style.transition = "transform 80ms cubic-bezier(0.22, 1, 0.36, 1)";
       cursorWrap.style.transform = `translate3d(${nx}px, ${ny}px, 0)`;
       cursorLastX = nx;
       cursorLastY = ny;
@@ -1053,7 +1055,7 @@
             { transform: `translate3d(${nx}px, ${ny}px, 0) scale(0.3)`, opacity: 0.9 },
             { transform: `translate3d(${nx}px, ${ny}px, 0) scale(1.8)`, opacity: 0 },
           ],
-          { duration: 320, easing: "ease-out", fill: "forwards" }
+          { duration: 220, easing: "ease-out", fill: "forwards" }
         );
       } else {
         cursorRipple.style.transform = `translate3d(${nx}px, ${ny}px, 0) scale(1)`;
