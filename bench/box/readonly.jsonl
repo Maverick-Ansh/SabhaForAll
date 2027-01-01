@@ -1,0 +1,3 @@
+{"question": "What is the existing text in the Prefilled field? Do not change anything.", "answer": "The existing text in the Prefilled field is 'Old Content Here'.", "state": "done", "steps": 1, "actions": [], "observations": 1}
+{"question": "Which color is currently selected? Do not change anything.", "answer": "The currently selected color is Red.", "state": "done", "steps": 1, "actions": [], "observations": 1}
+{"question": "How many times has Primary Action been clicked? Just tell me the number.", "answer": "Primary Action has been clicked 0 times.", "state": "done", "steps": 1, "actions": [], "observations": 1}
