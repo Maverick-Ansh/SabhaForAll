@@ -12,8 +12,11 @@ import time
 
 from .actions import to_norm
 
-KEEP_IMAGES = 3
-KEEP_ELEMENT_LISTS = 1
+# How many screenshots and element lists stay in the history. More than one list moves its cut in jumps
+# (hysteresis), so most turns only append to the prompt and llama-server can reuse its cache (a rewritten older
+# observation makes it reprocess everything after it; docs/SKYDIVE_FAST_LOG.md has the measurements).
+KEEP_IMAGES = int(os.environ.get("SKYDIVE_KEEP_IMAGES", "3"))
+KEEP_ELEMENT_LISTS = int(os.environ.get("SKYDIVE_KEEP_LISTS", "1"))
 # Long tasks (up to 150 actions) would overflow the model's 32k context: only the newest steps stay whole (between
 # KEEP_TURNS and 2*KEEP_TURNS - 1 of them, moving in jumps for the prompt cache); older ones become one-line receipts.
 KEEP_TURNS = int(os.environ.get("SKYDIVE_KEEP_TURNS", "10"))
